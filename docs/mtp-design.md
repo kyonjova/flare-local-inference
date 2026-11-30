@@ -18,29 +18,11 @@ Ignition prepares the recipe's learned drafter unless `--no-mtp` is given.
 `--no-mtp-adaptive-verification` selects fixed-width verification as the
 default policy. `flare run` accepts `--mtp-draft-tokens` within the core's
 prepared capacities and selects the policy with `--mtp-adaptive-verification`
-or `--no-mtp-adaptive-verification`.
-`flare run CORE --history-drafts` augments Qwen's learned MTP proposals
-with continuations from shared decoded history. `--no-history-drafts` disables
-that augmentation. History drafting defaults to off and is selected at startup;
-Ignition exports no history preference. It requires speculative graphs that
-declare copy-token inputs, which only the `qwen3.8-flash` MTP graphs do. Both
-settings use the same captured
-MTP graphs and buffers. Native `ignition debug-serve` accepts the same
-options.
+or `--no-mtp-adaptive-verification`. Native `ignition debug-serve` accepts the
+same options.
 
-With copying enabled, each loaded model retains the most recent 65,536 committed
-generated tokens across requests in a host-memory ring. Exact eight-token and four-token indexes
-match the active request's suffix, preferring eight-token matches and then the
-most recent occurrence. They return up to seven observed continuation tokens.
-Per-response links preserve sequence boundaries under interleaving and
-preemption. Prompt ingestion, prefix restores, and disk checkpoints do not
-populate the ring; only validated completion outputs, including accepted drafts
-and target samples, extend it. Rejected proposals and failed completions do not.
-The ring survives request completion and is discarded when the model unloads.
-Queries may use prompt context without inserting it into the shared corpus.
-
-The design combines adaptive verification budgets, native MTP proposals and
-continuations copied from shared decoded history. Compact recurrent commit is
+The design combines adaptive verification budgets and native MTP proposals.
+Compact recurrent commit is
 implemented for Qwen. Token trees are designed, not implemented. A
 separately trained parallel drafter is optional; it is not needed to use the
 checkpoint's MTP weights.
@@ -131,7 +113,6 @@ With concurrency four and the default depth, batches one, two, and four each
 capture draft counts `{5,4,3,2,1,0}`.
 The shared native controller selects among the available counts. All ranks
 sample identical gathered distributions with identical device RNG state.
-History-copy proposals are not part of the GLM recipe.
 
 Target KDA layers retain one recurrent checkpoint per verification input.
 Commit selects the accepted checkpoint and convolution suffix. Indexed
@@ -189,11 +170,14 @@ packed targets may use fewer than `B*W` rows. Selecting a lower positive draft
 depth requires a captured producer at that depth; loading never relabels its `D`.
 A confidence-producing speculative operation captures proposal generation,
 fresh-confidence prefix allocation, target verification, and commit in one CUDA graph. The proposal
-backbone executes the full configured block. Before submission, cohort and target
-capacity selection use historical joint prefix survival and measured complete-round
-cost. Inside the graph, fresh confidence selects causal prefixes under the frozen
-host ceilings and physical capacity `P`. Verification outcomes update historical
-survival separately from these confidence forecasts.
+backbone executes the full configured block. Before submission, cohort and target capacity selection use historical joint
+prefix survival—calibrated per depth against observed verification outcomes and
+adjusted on crowded GPU-allocated packed rounds for the GPU allocator's
+empirical cross-lane order-statistic surplus—together with measured
+complete-round cost. Inside the graph, fresh confidence selects causal prefixes
+under the frozen host ceilings and physical capacity `P`. Verification outcomes
+update historical survival and per-depth calibration without mutating the
+stored per-request confidence forecasts.
 
 ## A speculative round is a state transaction
 
@@ -291,10 +275,10 @@ compact recurrence requires complete-round measurements.
 
 ## Graph catalog, control and scheduling
 
-The chain catalog has request capacities `B` at each power of two from one
-through the padded concurrency limit (`batch_capacities` in
-`ignition/components/capacity.py`) and integer verification
-widths `1 <= W <= K_max + 1`, where `K=W-1`.
+The chain catalog has request capacities `B` from Ignition's preparation catalog
+(`batch_capacities` in `ignition/components/capacity.py`, currently
+`1, 2, 4, 6, 8, 12, 16, 24, 32, 64` through the padded concurrency limit;
+Helios enumerates whatever valid batch capacities a loaded core declares) and integer verification widths `1 <= W <= K_max + 1`, where `K=W-1`.
 Each recipe's `PreparationConfig.speculative_widths` lists the prepared widths; its largest entry is
 `K_max + 1`, and its default gives five drafts for Qwen and GLM.
 `speculative_shapes` in the same module selects the captured shapes: width one
@@ -420,23 +404,44 @@ frames, each containing one `int64` record per prepared request slot with
 16 metadata fields and the core-defined number of token fields.
 Each record contains request
 identity, token counters, terminal status, emitted/offered/accepted counts,
-copy-source bits, draft-cache position, verification width, and padded token IDs. Confidence, logprob, survival, and
+reserved compatibility bits, draft-cache position, verification width, and padded token IDs. Confidence, logprob, survival, and
 readiness outputs use the same
 frame index. A frame remains owned until its transfer and host consumption
 finish. Ordinary decode uses the same two-frame completion contract.
 
-Copy-only grammar rounds clone tentative native grammar states and upload a
-mask for each copied prefix, including the target bonus position. Rust advances
-the committed grammar with only the accepted tokens. MTP proposals are generated
-on the device; grammar-constrained MTP requests use width one until the runtime
-can provide valid masks for those conditional prefixes. Host-evaluated custom
-stops also use width one. Graphs consume GPU-owned pending tokens; host
-acknowledgments govern publication and reuse of the resulting continuation.
-Prefix publication cannot include unacknowledged continuation tokens. One grammar mask reused across draft positions is invalid. Such rounds
-remain single in-flight until the native grammar state and uploaded masks are ready.
-Multi-token custom stops similarly require ordered matching across token and
-round boundaries, retaining candidate checkpoints until the selected stopping
-prefix is known.
+MTP proposals are generated
+on the device; grammar-constrained MTP requests use width one while device
+grammar masks are active because the
+runtime does not provide valid masks for those device-generated conditional
+prefixes. One grammar mask reused across draft positions is invalid.
+Device-constrained rounds require a step-level feedback barrier
+across the executor window until the native grammar state and uploaded masks
+are ready.
+
+While a grammar-constrained request is inside an open reasoning region declared
+by its output envelope (including reasoning opened after a constrained recipient
+or content-header frame), the runtime runs without device grammar masks so the
+request uses full speculative widths and two-frame executor pipelining without a
+feedback barrier. On completion, the runtime validates each emitted token
+against the request grammar on the host without recomputing the full vocabulary
+mask. When a token closes reasoning or is rejected by the grammar, the runtime
+suppresses any trailing overshoot tokens in that burst, cancels the live slot so
+any queued second frame drains without emitting output or publishing a terminal
+snapshot, syncs the vocabulary mask at the exact boundary prefix, and readmits
+the continuation with device grammar masking enabled.
+
+Host-evaluated custom stops (stop strings and stop token sequences) participate
+in multi-token speculative rounds and two-frame executor pipelining without a
+feedback barrier. On completion, the runtime inspects each accepted burst in
+token order, halts on the first matching stop sequence or stop string,
+suppresses trailing burst tokens, subtracts those skipped tokens from the
+completion's reported generated-token count, and cancels the request. Any
+already-queued second frame drains cleanly without emitting further output or
+publishing a terminal snapshot before releasing the slot's resources. Graphs
+consume GPU-owned pending tokens; host acknowledgments govern publication and
+reuse of the resulting continuation. Prefix publication cannot include
+unacknowledged continuation tokens.
+
 The tool/schema union grammar described in the
 [core design](core-design.md#integration-and-remaining-work) must use the same
 candidate-mask mechanism. Grammar acceptance tests require at least one accepted
@@ -460,10 +465,7 @@ residual `max(p-q,0)`, or sample the target bonus distribution after full
 acceptance. `q` must be the distribution that actually generated the proposal.
 The target distribution reflects temperature, penalties, grammar and
 top-k/top-p/min-p filtering at each conditional prefix. The proposal may use a
-different filter when its retained `q` describes the actual draw. A copied token
-has a point-mass proposal law:
-`q(copy_token)=1`, with zero mass elsewhere. Copy substitutions use that law
-at every temperature, including when replacing a native MTP proposal.
+different filter when its retained `q` describes the actual draw.
 
 Temperature must be positive. Requests use the checkpoint's sampling defaults
 unless explicit values override them. Target distributions use the same
@@ -503,15 +505,13 @@ logit ties; comparisons use measured operator bounds and repeatability.
 ## Adaptive policy and operator extensions
 
 The controller selects bounded captured widths from completed-round token counts
-and measured round cost. Copied request continuations use the same verification
-budget as MTP proposals. Token trees, which are designed and not implemented,
+and measured round cost. Token trees, which are designed and not implemented,
 require parent-indexed GDN, convolution, PLE and QSA histories.
 
 ## Implementation status and acceptance
 
 Implemented for Qwen: token-vector completions
-(`ignition/components/completion.py`), copy proposals from shared decoded
-history (`helios/src/scheduler/decoded_history.rs`), the MTP loader and decoder
+(`ignition/components/completion.py`), the MTP loader and decoder
 (`ignition/recipes/qwen38/mtp_weights.py` and `mtp.py`), adaptive width
 selection (`helios/src/scheduler/`), and the compact recurrent commit
 (`PreparedGDNCommit`). Designed, not implemented: token trees. Each mechanism
@@ -524,11 +524,10 @@ must satisfy these requirements:
   Record actual token IDs, EOS behavior and workload identities. CUDA
   completion events with timing disabled do not provide a GPU timeline; use
   explicit timing instrumentation or correlated profiler traces.
-- **Copy transaction and ABI.** Bounded vector completions, verification-row
-  logits, state selection and persistent outputs use public operators, with
-  host-supplied history continuations alongside learned MTP proposals. Qualify
-  every accepted count and prefix publication. Stochastic history verification
-  uses a point-mass proposal distribution at each copied token. Requests
+- **Speculative transaction and ABI.** Bounded vector completions, verification-row
+  logits, state selection and persistent outputs use public operators with
+  learned MTP proposals. Qualify
+  every accepted count and prefix publication. Requests
   requiring per-token host decisions use the scheduler's width-one constrained
   execution path.
 - **MTP weights and arithmetic.** The loader preserves the W4A16 experts and

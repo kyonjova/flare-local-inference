@@ -34,11 +34,14 @@ pub struct Prompt {
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
+    pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
+    /// Output framing used to track open reasoning while `grammar` is active.
+    pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
@@ -48,20 +51,19 @@ pub struct Prompt {
 
 #[derive(Clone)]
 pub struct ReasoningCut {
-    pub close: u32,
+    /// Forced token sequence emitted when reasoning is still open at the cap
+    /// (the contract's close token, optionally followed by silent text-frame
+    /// opener control tokens such as TMLv0 `<|message_model|><|content_text|>`).
+    pub close: Vec<u32>,
     /// Output tokens available after the budget pass.
     pub after: u32,
     pub output: Option<crate::output::OutputConfig>,
 }
 
 impl Prompt {
-    fn has_host_stops(&self) -> bool {
-        !self.stop_sequences.is_empty() || !self.stop_strings.is_empty()
-    }
-
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
-        // optional observation. A reasoning cut's forced token is part of `after`.
+        // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
@@ -209,6 +211,11 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    /// Device grammar-enforcement mode when `prompt.grammar` is present.
+    /// `None` derives the initial mode from `prompt.grammar_reasoning`;
+    /// `Some(true)` validates reasoning tokens on the host so speculation and
+    /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
+    grammar_reasoning_mode: Option<bool>,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -243,14 +250,36 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    fn speculative_grammar_reasoning(&self) -> bool {
+        self.prompt.grammar.is_some()
+            && self.grammar_reasoning_mode.unwrap_or_else(|| {
+                self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                })
+            })
+    }
+
+    fn allow_reasoning_reentry(&self) -> bool {
+        self.prompt.grammar.is_some()
+            && self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
+                matches!(
+                    out.syntax.tools.as_ref().map(|t| t.kind),
+                    Some(
+                        crate::model::contract::ToolParserKind::Atem
+                            | crate::model::contract::ToolParserKind::TmlJson
+                    )
+                )
+            })
+    }
+
     fn spec(&self) -> RequestSpec {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
-            grammar_constrained: self.prompt.grammar.is_some(),
-            host_stops: self.prompt.has_host_stops(),
+            grammar_constrained: self.prompt.grammar.is_some()
+                && !self.speculative_grammar_reasoning(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
         }
@@ -387,10 +416,9 @@ struct Active<'a> {
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
 }
 
-/// Output accounting and decoded tail retained across admissions.
+/// Output accounting retained across admissions.
 #[derive(Clone, Copy, Default)]
 struct Carried {
-    decoded_sequence: crate::scheduler::decoded_history::DecodedSequence,
     prompt_tokens: Option<usize>,
     reused_prompt_tokens: Option<u64>,
     generated_tokens: u32,
@@ -408,6 +436,52 @@ fn continuation_seed(seed: u64, generated: u32) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
+}
+
+/// Drops trailing generated tokens (at indices `>= prompt_tokens`) that form an
+/// incomplete multi-byte UTF-8 suffix (`Utf8Error::error_len().is_none()`).
+/// Valid characters—including a legitimately generated literal U+FFFD—are preserved.
+fn trim_incomplete_utf8_tail(
+    frontend: &crate::frontend::Frontend,
+    tokens: &mut Vec<u32>,
+    prompt_tokens: usize,
+) {
+    if tokens.len() <= prompt_tokens {
+        return;
+    }
+    // A UTF-8 character is at most 4 bytes, so an incomplete suffix spans at most 3 bytes.
+    let window_start = tokens.len().saturating_sub(8).max(prompt_tokens);
+    let mut raw = Vec::new();
+    let mut token_ends = Vec::with_capacity(tokens.len() - window_start);
+    for &token in &tokens[window_start..] {
+        let Ok(bytes) = frontend.token_bytes(token) else {
+            return;
+        };
+        raw.extend_from_slice(bytes);
+        token_ends.push(raw.len());
+    }
+    let mut pos = 0;
+    let mut incomplete_start = None;
+    while pos < raw.len() {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(_) => break,
+            Err(error) => {
+                pos += error.valid_up_to();
+                match error.error_len() {
+                    Some(len) => pos += len,
+                    None => {
+                        incomplete_start = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(start) = incomplete_start
+        && let Some(offset) = token_ends.iter().position(|&end| end > start)
+    {
+        tokens.truncate(window_start + offset);
+    }
 }
 
 /// The output state of a preempted request whose history waits for readmission.
@@ -550,11 +624,14 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
-        metrics.history_drafts = config.history_drafts;
         metrics.engram = manifest
             .engram
             .as_ref()
             .map(|binding| binding.shared.stats());
+        metrics.persistent_worker = manifest
+            .persistent_workers
+            .first()
+            .and_then(crate::execution::PersistentWorkerDescriptor::reader);
         let metrics = Arc::new(metrics);
         metrics.scheduler_trace.configure(&manifest.graphs);
         let worker_metrics = metrics.clone();
@@ -610,18 +687,6 @@ impl ModelRuntime {
                         _ => Ok(()),
                     })
                     .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
-                    .and_then(|()| {
-                        scheduler.proposal_source(worker_config.speculative_proposal_source)
-                    })
-                    .and_then(|()| {
-                        if worker_config.history_drafts
-                            || worker_config.speculative_proposal_source == crate::scheduler::speculation::ProposalSource::Copy
-                        {
-                            scheduler.enable_history_drafts()
-                        } else {
-                            Ok(())
-                        }
-                    })
                     .and_then(|()| {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
@@ -681,13 +746,14 @@ impl ModelRuntime {
                     .offload
                     .as_ref()
                     .and_then(|binding| binding.take())
-                    .map(|prepared| {
-                        if let Some(warning) =
-                            prepared.intake_warning(worker_config.limits.max_active)
-                        {
+                    .map(|(prepared, gpu_cubins)| {
+                        if let Some(rank) = prepared.geometry.first() {
+                            worker_metrics.codec_placement(rank.placement);
+                        }
+                        if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
-                        crate::offload::open(prepared)
+                        crate::offload::open(prepared, gpu_cubins)
                     })
                     .transpose()
                 {
@@ -803,6 +869,9 @@ impl ModelRuntime {
     pub(super) fn metrics_handle(&self) -> Arc<super::metrics::Metrics> {
         self.metrics.clone()
     }
+    pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
+        self.metrics.persistent_worker_snapshot()
+    }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
@@ -906,6 +975,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                grammar_reasoning_mode: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -1130,7 +1200,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan(executor.outstanding())?;
+            let (step, planned) = self.plan()?;
             progress |= planned;
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
@@ -1171,7 +1241,7 @@ impl<'a> Worker<'a> {
                     }
                     thread::yield_now();
                 } else {
-                    self.scheduler.idle()?;
+                    self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
                         Ok(request) => self.enqueue(request),
@@ -1185,6 +1255,14 @@ impl<'a> Worker<'a> {
     }
 
     fn idle_wait(&self) -> std::time::Duration {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.scheduler.stats().inbound_waiting > 0
+        {
+            return std::time::Duration::from_micros(50);
+        }
         let now = std::time::Instant::now();
         if self
             .pending
@@ -1225,7 +1303,12 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+            begin_pool_lookup(
+                &mut self.scheduler,
+                store.as_mut(),
+                &self.config.contract.core_parameters,
+                incoming,
+            );
         }
     }
 
@@ -1251,6 +1334,15 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
+        clear_active_entry(
+            &mut self.active,
+            &mut self.admissions,
+            &mut self.preparing_image,
+            slot,
+        )
+    }
+
     fn complete_image_preparation(&mut self) -> Result<bool> {
         let mut progress = false;
         loop {
@@ -1270,7 +1362,9 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|active| active.request == handle)
             else {
-                self.preparing_image = None;
+                if self.preparing_image == Some(handle) {
+                    self.preparing_image = None;
+                }
                 continue;
             };
             match prepared {
@@ -1284,8 +1378,7 @@ impl<'a> Worker<'a> {
                 Err(error) => {
                     self.preparing_image = None;
                     self.scheduler.cancel(handle)?;
-                    let active = self.active[slot].take().unwrap();
-                    self.admissions[slot] = None;
+                    let active = self.clear_active_slot(slot).unwrap();
                     active.incoming.fail(error);
                 }
             }
@@ -1332,10 +1425,7 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.active[slot].take().unwrap();
-                if active.prepared_image.is_some() {
-                    self.preparing_image = None;
-                }
+                let active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
@@ -1345,7 +1435,6 @@ impl<'a> Worker<'a> {
                 });
                 self.scheduler.cancel(active.request)?;
                 self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                self.admissions[slot] = None;
                 progress = true;
             }
         }
@@ -1355,7 +1444,12 @@ impl<'a> Worker<'a> {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                    begin_pool_lookup(
+                        &mut self.scheduler,
+                        store.as_mut(),
+                        &self.config.contract.core_parameters,
+                        incoming,
+                    );
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
@@ -1399,7 +1493,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(store) = self.store.as_mut().filter(|store| store.pooled()) {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming);
+                begin_pool_lookup(
+                    &mut self.scheduler,
+                    store.as_mut(),
+                    &self.config.contract.core_parameters,
+                    &mut incoming,
+                );
             }
             if incoming.awaits_pool(std::time::Instant::now()) {
                 match parked {
@@ -1413,6 +1512,7 @@ impl<'a> Worker<'a> {
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let spec = incoming.spec();
+            let grammar_constrained = spec.grammar_constrained;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let admission = if let Some(store) =
@@ -1423,6 +1523,8 @@ impl<'a> Worker<'a> {
                     store.as_mut(),
                     incoming.pool_lookup.as_ref(),
                     spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
                     incoming.pool_plan.as_ref(),
                     checkpoint_accounting,
                     self.prefill_rate,
@@ -1436,7 +1538,13 @@ impl<'a> Worker<'a> {
                     handle
                 })
             } else {
-                admit_with_checkpoint_accounting(&mut self.scheduler, spec, checkpoint_accounting)
+                admit_with_checkpoint_accounting(
+                    &mut self.scheduler,
+                    spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
+                    checkpoint_accounting,
+                )
             };
             let handle = match admission {
                 Ok(handle) => handle,
@@ -1507,6 +1615,7 @@ impl<'a> Worker<'a> {
                 handle,
                 &incoming.prompt,
                 incoming.prompt.ignore_eos,
+                grammar_constrained,
             )?);
             let parked = match parked {
                 Some(parked) => parked,
@@ -1527,20 +1636,34 @@ impl<'a> Worker<'a> {
                     last_token: None,
                     carried: Carried::default(),
                     checkpoint_accounting: Default::default(),
-                    reasoning: incoming.prompt.reasoning_cut.as_mut().map(|cut| {
-                        super::output::Decoder::new(
-                            self.frontend,
-                            &self.config.eos_token_ids,
-                            cut.output.take(),
-                        )
-                    }),
+                    reasoning: incoming
+                        .prompt
+                        .reasoning_cut
+                        .as_mut()
+                        .map(|cut| {
+                            super::output::Decoder::new(
+                                self.frontend,
+                                &self.config.eos_token_ids,
+                                cut.output
+                                    .take()
+                                    .or_else(|| incoming.prompt.grammar_reasoning.clone()),
+                            )
+                        })
+                        .or_else(|| {
+                            incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                                super::output::Decoder::new(
+                                    self.frontend,
+                                    &self.config.eos_token_ids,
+                                    Some(output.clone()),
+                                )
+                            })
+                        }),
                     held_logprobs: VecDeque::new(),
                 },
             };
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
-            self.scheduler.resume_decoded_sequence(handle, parked.carried.decoded_sequence)?;
             if !pending_pool_answer {
                 incoming.pool_lookup = None;
                 incoming.pool_plan = None;
@@ -1708,9 +1831,7 @@ impl<'a> Worker<'a> {
         if kind == GraphKind::Speculative {
             self.metrics.speculative_completed(
                 measured_step.batch_capacity, measured_step.token_capacity,
-                if self.config.speculative_proposal_source == crate::scheduler::speculation::ProposalSource::Mtp {
-                    measured_step.draft_tokens
-                } else { 0 },
+                measured_step.draft_tokens,
                 completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
                 &completion.records,
             );
@@ -1745,21 +1866,108 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+        for token in &generated {
+            burst_counts[token.request.slot as usize] += 1;
+        }
+        struct GrammarTransition {
+            slot: usize,
+            handle: RequestHandle,
+            exact_len: usize,
+            emitted: u32,
+            remaining: u32,
+            speculative_reasoning: bool,
+            drop_reasoning: bool,
+        }
         let mut stopped = Vec::new();
+        let mut transitions: Vec<GrammarTransition> = Vec::new();
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
-            if stopped.contains(&token.request) {
+            if stopped.contains(&token.request)
+                || transitions.iter().any(|t| t.handle == token.request)
+            {
                 continue;
             }
-            if let Some(request) = self.active[token.request.slot as usize]
+            if let Some(request) = self.active[slot]
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                let speculative_grammar = request.incoming.speculative_grammar_reasoning();
+                if speculative_grammar {
+                    let allowed = match request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_mut()
+                        .unwrap()
+                        .try_advance_unmasked(token.token)
+                    {
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            request.incoming.fail(
+                                ExecutionError::Completion(Failure::caused_by(
+                                    format!("grammar advancement failed: {error}"),
+                                    error,
+                                ))
+                                .into(),
+                            );
+                            stopped.push(token.request);
+                            continue;
+                        }
+                    };
+                    if !allowed {
+                        if let Err(error) = request
+                            .incoming
+                            .prompt
+                            .grammar
+                            .as_mut()
+                            .unwrap()
+                            .sync_mask()
+                        {
+                            request.incoming.fail(
+                                ExecutionError::Completion(Failure::caused_by(
+                                    format!("grammar advancement failed: {error}"),
+                                    error,
+                                ))
+                                .into(),
+                            );
+                            stopped.push(token.request);
+                            continue;
+                        }
+                        let live = self.scheduler.request(token.request)?;
+                        let skipped = burst_counts[slot].saturating_sub(position as u32);
+                        let emitted = live.generated_tokens.saturating_sub(skipped);
+                        let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
+                        let exact_len = live.prompt_tokens + emitted as usize;
+                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                            transitions.push(GrammarTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted,
+                                remaining,
+                                speculative_reasoning: false,
+                                drop_reasoning: false,
+                            });
+                        } else {
+                            request.incoming.fail(Error::execution(
+                                ExecutionError::Completion,
+                                "grammar rejected token with no remaining output capacity",
+                            ));
+                            stopped.push(token.request);
+                        }
+                        continue;
+                    }
+                }
                 request.incoming.observe_token(token.token);
                 request.last_token = Some(token.token);
+                let was_open = request
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open());
                 if let Some(reasoning) = &mut request.reasoning {
                     if let Err(error) = reasoning.push(token.token) {
                         // The budget tracker surfaces errors the client decoder would also report.
@@ -1768,7 +1976,13 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
-                if let Some(grammar) = &mut request.incoming.prompt.grammar {
+                let is_open = request
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open());
+                if !speculative_grammar
+                    && let Some(grammar) = &mut request.incoming.prompt.grammar
+                {
                     if let Err(error) = grammar.advance(token.token) {
                         request.incoming.fail(
                             ExecutionError::Completion(Failure::caused_by(
@@ -1780,7 +1994,7 @@ impl<'a> Worker<'a> {
                         stopped.push(token.request);
                         continue;
                     }
-                    self.admissions[token.request.slot as usize]
+                    self.admissions[slot]
                         .as_mut()
                         .unwrap()
                         .grammar_updated(grammar.mask());
@@ -1821,6 +2035,7 @@ impl<'a> Worker<'a> {
                 if stop {
                     self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     request
                         .incoming
                         .emit(GenerationEvent::Finished {
@@ -1829,7 +2044,7 @@ impl<'a> Worker<'a> {
                                 .prompt_tokens
                                 .unwrap_or(live.prompt_tokens),
                             generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens,
+                                + live.generated_tokens.saturating_sub(skipped),
                             reused_prompt_tokens: request
                                 .carried
                                 .reused_prompt_tokens
@@ -1842,10 +2057,112 @@ impl<'a> Worker<'a> {
                                 .and_then(|s| s.matched().map(str::to_owned)),
                         });
                     stopped.push(token.request);
+                } else if speculative_grammar && !is_open {
+                    let grammar_stopped = request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_ref()
+                        .is_some_and(|grammar| grammar.is_stopped());
+                    let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let emitted = live.generated_tokens.saturating_sub(skipped);
+                    let exact_len = live.prompt_tokens + emitted as usize;
+                    // If reasoning closed on the final token of a thinking-budget pass
+                    // with no overshoot, let `publish()` publish the terminal checkpoint
+                    // and transition with KV reuse.
+                    let let_publish_cut = skipped == 0
+                        && emitted == request.incoming.prompt.max_new_tokens
+                        && request.incoming.prompt.reasoning_cut.is_some();
+                    if !terminating_eos && !grammar_stopped && !let_publish_cut {
+                        let extra = request
+                            .incoming
+                            .prompt
+                            .reasoning_cut
+                            .take()
+                            .map_or(0, |cut| cut.after);
+                        let remaining = request
+                            .incoming
+                            .prompt
+                            .max_new_tokens
+                            .saturating_sub(emitted)
+                            .saturating_add(extra);
+                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                            if let Err(error) = request
+                                .incoming
+                                .prompt
+                                .grammar
+                                .as_mut()
+                                .unwrap()
+                                .sync_mask()
+                            {
+                                request.incoming.fail(
+                                    ExecutionError::Completion(Failure::caused_by(
+                                        format!("grammar advancement failed: {error}"),
+                                        error,
+                                    ))
+                                    .into(),
+                                );
+                                stopped.push(token.request);
+                                continue;
+                            }
+                            let drop_reasoning = !request.incoming.allow_reasoning_reentry();
+                            transitions.push(GrammarTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted,
+                                remaining,
+                                speculative_reasoning: false,
+                                drop_reasoning,
+                            });
+                        }
+                    }
+                } else if !speculative_grammar
+                    && request.incoming.allow_reasoning_reentry()
+                    && !was_open
+                    && is_open
+                {
+                    let grammar_ready = request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_ref()
+                        .is_some_and(|grammar| !grammar.is_stopped() && !grammar.is_accepting());
+                    let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let emitted = live.generated_tokens.saturating_sub(skipped);
+                    let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
+                    let exact_len = live.prompt_tokens + emitted as usize;
+                    if !terminating_eos
+                        && grammar_ready
+                        && remaining > 1
+                        && exact_len + 1 < self.config.limits.max_sequence_tokens
+                    {
+                        transitions.push(GrammarTransition {
+                            slot,
+                            handle: token.request,
+                            exact_len,
+                            emitted,
+                            remaining,
+                            speculative_reasoning: true,
+                            drop_reasoning: false,
+                        });
+                    }
                 }
             }
         }
         self.retire(&stopped)?;
+        for transition in transitions {
+            self.park_grammar_transition(
+                transition.slot,
+                transition.exact_len,
+                transition.emitted,
+                transition.remaining,
+                transition.speculative_reasoning,
+                transition.drop_reasoning,
+            )?;
+        }
         Ok(())
     }
 
@@ -1897,52 +2214,73 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
-                            let close_allowed = request
-                                .incoming
-                                .prompt
-                                .grammar
-                                .as_ref()
-                                .is_none_or(|grammar| grammar.allows(cut.close));
+                            if let Some(grammar) = &mut request.incoming.prompt.grammar {
+                                if let Err(error) = grammar.sync_mask() {
+                                    let handle = request.request;
+                                    request.incoming.fail(
+                                        ExecutionError::Completion(Failure::caused_by(
+                                            format!(
+                                                "thinking_token_budget grammar advancement failed: {error}"
+                                            ),
+                                            error,
+                                        ))
+                                        .into(),
+                                    );
+                                    self.scheduler.cancel(handle)?;
+                                    self.clear_active_slot(slot);
+                                    progress = true;
+                                    continue;
+                                }
+                            }
+                            let close_allowed = !cut.close.is_empty()
+                                && request.incoming.prompt.grammar.as_ref().is_none_or(
+                                    |grammar| cut.close.len() == 1 && grammar.allows(cut.close[0]),
+                                );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
-                            let abandon = forced
-                                && match request
-                                    .close_reasoning(cut.close, &self.config.eos_token_ids)
-                                {
-                                    Ok(stopped) => {
-                                        budget_stop = stopped;
-                                        false
+                            let mut injected = Vec::new();
+                            let mut abandon = false;
+                            if forced {
+                                for token in cut.close {
+                                    match request.close_reasoning(token, &self.config.eos_token_ids)
+                                    {
+                                        Ok(stopped) => {
+                                            injected.push(token);
+                                            if stopped {
+                                                budget_stop = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            request.incoming.fail(error);
+                                            abandon = true;
+                                            break;
+                                        }
                                     }
-                                    Err(error) => {
-                                        request.incoming.fail(error);
-                                        true
-                                    }
-                                };
+                                }
+                            }
                             if forced && !abandon {
-                                self.scheduler
-                                    .record_decoded_token(request.request, cut.close)?;
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, 1, 0, 0, 0, 0);
+                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
                             }
                             if abandon {
-                                self.scheduler.cancel(request.request)?;
-                                self.active[slot] = None;
-                                self.admissions[slot] = None;
+                                let handle = request.request;
+                                self.scheduler.cancel(handle)?;
+                                self.clear_active_slot(slot);
                                 progress = true;
                                 continue;
                             }
-                            let remaining = cut.after - u32::from(forced);
+                            let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
-                                let appended = if forced {
-                                    std::slice::from_ref(&cut.close)
-                                } else {
-                                    &[]
-                                };
+                                if request.incoming.prompt.grammar.is_some() {
+                                    request.incoming.grammar_reasoning_mode = Some(false);
+                                }
+                                let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
                                 progress = true;
                                 continue;
@@ -1960,10 +2298,10 @@ impl<'a> Worker<'a> {
                                     matched
                                 }
                                 Err(error) => {
+                                    let handle = request.request;
                                     request.incoming.fail(error);
-                                    self.scheduler.cancel(request.request)?;
-                                    self.active[slot] = None;
-                                    self.admissions[slot] = None;
+                                    self.scheduler.cancel(handle)?;
+                                    self.clear_active_slot(slot);
                                     progress = true;
                                     continue;
                                 }
@@ -2011,16 +2349,16 @@ impl<'a> Worker<'a> {
                                 },
                             });
                         if user_stop {
-                            self.scheduler.cancel(request.request)?;
-                            self.active[slot] = None;
-                            self.admissions[slot] = None;
+                            let handle = request.request;
+                            self.scheduler.cancel(handle)?;
+                            self.clear_active_slot(slot);
                             progress = true;
                             continue;
                         }
                     }
-                    self.scheduler.finish(request.request)?;
-                    self.active[slot] = None;
-                    self.admissions[slot] = None;
+                    let handle = request.request;
+                    self.scheduler.finish(handle)?;
+                    self.clear_active_slot(slot);
                     progress = true;
                 }
             }
@@ -2058,23 +2396,75 @@ impl<'a> Worker<'a> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let mut tokens = live.tokens().to_vec();
+        if !appended.is_empty() {
+            trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
+        }
         tokens.extend_from_slice(appended);
-        let decoded_sequence = live.decoded_sequence;
-        let (generated, prompt_tokens, reused) = (
-            live.generated_tokens,
-            live.prompt_tokens,
-            live.reused_prompt_tokens(),
-        );
+        let generated = live.generated_tokens;
+        self.park_with_tokens(slot, tokens, generated, remaining, true, None, false)
+    }
+
+    fn park_grammar_transition(
+        &mut self,
+        slot: usize,
+        exact_len: usize,
+        emitted: u32,
+        remaining: u32,
+        speculative_reasoning: bool,
+        drop_reasoning: bool,
+    ) -> Result<()> {
+        let handle = self.active[slot].as_ref().unwrap().request;
+        let live = self.scheduler.request(handle)?;
+        let tokens = live.tokens()[..exact_len].to_vec();
+        self.park_with_tokens(
+            slot,
+            tokens,
+            emitted,
+            remaining,
+            false,
+            Some(speculative_reasoning),
+            drop_reasoning,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_with_tokens(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        generated: u32,
+        remaining: u32,
+        publish_terminal: bool,
+        grammar_reasoning_mode: Option<bool>,
+        drop_reasoning: bool,
+    ) -> Result<()> {
+        let handle = self.active[slot].as_ref().unwrap().request;
+        let live = self.scheduler.request(handle)?;
+        let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
-        self.scheduler.finish(handle)?;
-        let active = self.active[slot].take().unwrap();
-        self.admissions[slot] = None;
+        if publish_terminal {
+            self.scheduler.finish(handle)?;
+        } else {
+            self.scheduler.cancel(handle)?;
+        }
+        let mut active = self.clear_active_slot(slot).unwrap();
+        if drop_reasoning {
+            active.reasoning = None;
+        }
         let mut incoming = active.incoming;
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
+        if let Some(mode) = grammar_reasoning_mode {
+            incoming.grammar_reasoning_mode = Some(mode);
+        }
         incoming.readmitted = true;
+        incoming.blocked = None;
+        incoming.pool_lookup = None;
+        incoming.pool_lookup_started = None;
+        incoming.pool_plan = None;
+        incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
@@ -2087,7 +2477,6 @@ impl<'a> Worker<'a> {
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
             carried: Carried {
-                decoded_sequence,
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
@@ -2104,60 +2493,17 @@ impl<'a> Worker<'a> {
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
+            &mut self.preparing_image,
         )
     }
 
-    fn plan(&mut self, outstanding: usize) -> Result<(Option<ScheduledPlan>, bool)> {
+    fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
         if self.retry_late_pool_answers()? {
             return Ok((None, true));
         }
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let mut progress = false;
-        if self.config.speculative_proposal_source
-            == crate::scheduler::speculation::ProposalSource::Copy
-            && outstanding == 0
-        {
-            let prepared_copy_capacity = self.inputs.as_ref()
-                .ok_or("copy proposals require prepared inputs")?
-                .copy_proposal_capacity(self.config.contract.vocabulary);
-            let copy_capacity = self.config.speculative_widths.iter().copied().max()
-                .unwrap_or(1).saturating_sub(1).min(prepared_copy_capacity);
-            for slot in 0..self.active.len() {
-                let Some(request) = self.active[slot].as_ref() else {
-                    continue;
-                };
-                let live = self.scheduler.request(request.request)?;
-                if live.phase != RequestPhase::Decode || live.copy_proposal().is_some() {
-                    continue;
-                }
-                let proposal = prepare_copy_proposal(
-                    self.scheduler.history_proposal(live.tokens(), if live.host_stops() { 0 } else { copy_capacity }),
-                    live.consumed_tokens,
-                    request.incoming.prompt.grammar.as_ref(),
-                    &self.config.eos_token_ids,
-                );
-                match proposal {
-                    Ok(proposal) => self
-                        .scheduler
-                        .set_copy_proposal(request.request, proposal)?,
-                    Err(error) => {
-                        request.incoming.fail(
-                            ExecutionError::State(Failure::caused_by(
-                                format!("copy grammar preparation failed: {error}"),
-                                error,
-                            ))
-                            .into(),
-                        );
-                        self.scheduler.cancel(request.request)?;
-                        self.active[slot] = None;
-                        self.admissions[slot] = None;
-                        progress = true;
-                    }
-                }
-            }
-        }
-        Ok((self.scheduler.plan(), progress))
+        Ok((self.scheduler.plan(), false))
     }
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
@@ -2570,13 +2916,13 @@ impl<'a> Worker<'a> {
     /// Return a retired request to the front of the queue for another admission.
     fn requeue(&mut self, handle: RequestHandle, host_lookup: bool) {
         let slot = handle.slot as usize;
-        let Some(active) = self.active[slot].take_if(|active| active.request == handle) else {
+        if !self.active[slot]
+            .as_ref()
+            .is_some_and(|active| active.request == handle)
+        {
             return;
-        };
-        self.admissions[slot] = None;
-        if active.prepared_image.is_some() {
-            self.preparing_image = None;
         }
+        let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
         incoming.host_lookup = host_lookup;
         if !host_lookup {
@@ -2698,6 +3044,7 @@ fn serve_export(
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
 ) {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
@@ -2711,7 +3058,11 @@ fn begin_pool_lookup(
     }
     let plan = match incoming.pool_plan.as_ref() {
         Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission(&incoming.spec()),
+        None => scheduler.plan_admission_with_core_parameters(
+            &incoming.spec(),
+            core_parameter_defs,
+            &incoming.prompt.core_parameters,
+        ),
     };
     let Ok(plan) = plan else {
         return;
@@ -2729,9 +3080,15 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission(&spec)?;
+    let plan = scheduler.plan_admission_with_core_parameters(
+        &spec,
+        core_parameter_defs,
+        core_parameters,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -2742,6 +3099,8 @@ fn admit_with_host_store(
     store: &mut dyn flare_selene::HostStore,
     pool_lookup: Option<&flare_selene::pool::LookupTicket>,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     queued_plan: Option<&crate::scheduler::AdmissionPlan>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     prefill_rate: f64,
@@ -2750,7 +3109,11 @@ fn admit_with_host_store(
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
     let plan = match queued_plan {
         Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission(&spec)?,
+        None => scheduler.plan_admission_with_core_parameters(
+            &spec,
+            core_parameter_defs,
+            core_parameters,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -2798,7 +3161,13 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(scheduler, spec, accounting.clone())?;
+                let handle = admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameter_defs,
+                    core_parameters,
+                    accounting.clone(),
+                )?;
                 scheduler.record_host_lookup();
                 return Ok((handle, Some(LookupOutcome::CapacityRejected)));
             }
@@ -2814,8 +3183,14 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(scheduler, spec, Some(admitted_accounting))
-                .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
+            return admit_with_checkpoint_accounting(
+                scheduler,
+                spec,
+                core_parameter_defs,
+                core_parameters,
+                Some(admitted_accounting),
+            )
+            .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
         }
         Ok((admitted.handle, Some(LookupOutcome::Admitted)))
     })();
@@ -2825,11 +3200,30 @@ fn admit_with_host_store(
     result
 }
 
+fn clear_active_entry<'a>(
+    active: &mut [Option<Active<'a>>],
+    admissions: &mut [Option<crate::model::Admission>],
+    preparing_image: &mut Option<RequestHandle>,
+    slot: usize,
+) -> Option<Active<'a>> {
+    admissions[slot] = None;
+    let removed = active[slot].take()?;
+    // When the worker already delivered `prepared_image`, no reply remains in flight to
+    // clear `preparing_image`, so releasing the slot must release the global preparation slot.
+    // When `prepared_image` is `None`, any in-flight worker reply clears `preparing_image`
+    // once drained by `complete_image_preparation`.
+    if removed.prepared_image.is_some() {
+        *preparing_image = None;
+    }
+    Some(removed)
+}
+
 fn cancel_stopped(
     stopped: &[RequestHandle],
     scheduler: &mut RequestScheduler,
     active: &mut [Option<Active<'_>>],
     admissions: &mut [Option<crate::model::Admission>],
+    preparing_image: &mut Option<RequestHandle>,
 ) -> Result<()> {
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
@@ -2837,42 +3231,9 @@ fn cancel_stopped(
             continue;
         }
         scheduler.cancel(handle)?;
-        active[handle.slot as usize] = None;
-        admissions[handle.slot as usize] = None;
+        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
     }
     Ok(())
-}
-
-fn prepare_copy_proposal(
-    (mut ids, mut count): (Vec<i64>, usize),
-    consumed: u64,
-    grammar: Option<&crate::grammar::RequestGrammar>,
-    eos_ids: &[u32],
-) -> Result<crate::scheduler::speculation::CopyProposal> {
-    if count > ids.len() || count > crate::scheduler::speculation::COPY_DRAFT_CAPACITY {
-        return Err("copied-token count exceeds proposal storage".into());
-    }
-    if let Some(end) = ids[..count]
-        .iter()
-        .position(|id| eos_ids.contains(&(*id as u32)))
-    {
-        count = end;
-    }
-    let grammar_masks = if let Some(grammar) = grammar {
-        let tokens: Vec<_> = ids[..count].iter().map(|id| *id as u32).collect();
-        let (legal, masks) = grammar.copy_masks(&tokens)?;
-        count = legal;
-        masks
-    } else {
-        Vec::new()
-    };
-    ids[count..].fill(-1);
-    Ok(crate::scheduler::speculation::CopyProposal {
-        consumed,
-        tokens: ids,
-        count,
-        grammar_masks,
-    })
 }
 
 fn validate_sampling_admissions(
@@ -2940,6 +3301,7 @@ mod tests {
                     top_k: 1,
                     ..Default::default()
                 },
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt: vec![7],
                 data: PromptData {
@@ -3008,17 +3370,6 @@ mod tests {
             step.kind = kind;
             validate_sampling_admissions(&step, &admissions).unwrap();
         }
-    }
-
-    #[test]
-    fn copy_preparation_trims_eos_and_preserves_empty_proposals() {
-        let copy = prepare_copy_proposal((vec![11, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], 3), 11, None, &[12]).unwrap();
-        assert_eq!(copy.count, 1);
-        assert_eq!(copy.tokens, [11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]);
-        assert_eq!(copy.consumed, 11);
-        assert!(copy.grammar_masks.is_empty());
-        let empty = prepare_copy_proposal((vec![-1; 15], 0), 11, None, &[12]).unwrap();
-        assert_eq!((empty.count, empty.tokens), (0, vec![-1; 15]));
     }
 
     #[test]
@@ -3118,7 +3469,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 20,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };
@@ -3195,6 +3545,7 @@ mod tests {
                 conditioned_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
@@ -3204,6 +3555,7 @@ mod tests {
                 prompt_logprobs: false,
                 ignore_eos: false,
                 grammar: None,
+                grammar_reasoning: None,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -3222,6 +3574,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            grammar_reasoning_mode: None,
         };
         (
             incoming,
@@ -3244,7 +3597,11 @@ mod tests {
         prompt.max_new_tokens = 1_000_000;
         assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
-        prompt.reasoning_cut = Some(ReasoningCut { close: 8, after: 20, output: None });
+        prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![8],
+            after: 20,
+            output: None,
+        });
         prompt.prompt_logprobs = true;
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
@@ -3382,7 +3739,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         }
@@ -3417,10 +3773,7 @@ mod tests {
         let mut scheduler = retirement_scheduler();
         scheduler.enable_speculation(&[1, 4]).unwrap();
         scheduler.fixed_speculative_width(Some(4)).unwrap();
-        scheduler
-            .proposal_source(crate::scheduler::speculation::ProposalSource::Copy)
-            .unwrap();
-        let failed = scheduler.admit(retirement_spec(true)).unwrap();
+        let failed = scheduler.admit(retirement_spec(false)).unwrap();
         for (sequence, expected) in [
             (1, GraphKind::Init),
             (2, GraphKind::Prefill),
@@ -3448,19 +3801,6 @@ mod tests {
                 .complete(Fence(sequence), &records, Default::default())
                 .unwrap();
         }
-        let (count, grammar_masks) = grammar.copy_masks(&[1, 2, 3]).unwrap();
-        assert_eq!(count, 3);
-        scheduler
-            .set_copy_proposal(
-                failed,
-                crate::scheduler::speculation::CopyProposal {
-                    consumed: 1,
-                    tokens: vec![1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-                    count,
-                    grammar_masks,
-                },
-            )
-            .unwrap();
         let step = scheduler.plan().unwrap();
         assert_eq!(
             (step.kind, step.token_capacity),
@@ -3485,7 +3825,7 @@ mod tests {
                 emitted_count: 3,
                 offered_drafts: 3,
                 accepted_drafts: 2,
-                draft_cache_consumed: -1,
+                draft_cache_consumed: 3,
                 verification_width: 4,
                 tokens: vec![4, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
                 ..Default::default()
@@ -3529,6 +3869,7 @@ mod tests {
             admissions[handle.slot as usize] = Some(Admission {
                 handle,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 prompt: vec![0],
                 data: PromptData {
@@ -3568,7 +3909,18 @@ mod tests {
         }
         assert_eq!(stopped, [failed; 3]);
         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
-        cancel_stopped(&stopped, &mut scheduler, &mut active, &mut admissions).unwrap();
+        let mut preparing_image = Some(failed);
+        active[failed.slot as usize].as_mut().unwrap().prepared_image =
+            Some(crate::frontend::images::ProcessedImages::default());
+        cancel_stopped(
+            &stopped,
+            &mut scheduler,
+            &mut active,
+            &mut admissions,
+            &mut preparing_image,
+        )
+        .unwrap();
+        assert_eq!(preparing_image, None);
         assert!(scheduler.request(failed).is_err());
         assert!(active[failed.slot as usize].is_none());
         assert!(admissions[failed.slot as usize].is_none());
@@ -3627,6 +3979,7 @@ mod tests {
             &mut scheduler,
             &mut active,
             &mut admissions,
+            &mut None,
         )
         .unwrap();
         assert_eq!(scheduler.stats().retiring_slots, 1);
@@ -3670,22 +4023,12 @@ mod tests {
             &mut scheduler,
             &mut active,
             &mut admissions,
+            &mut None,
         )
         .unwrap_err();
         assert!(matches!(error, Error::Execution(ExecutionError::State(_))));
         assert!(scheduler.request(first).is_err());
         assert!(scheduler.request(second).is_ok());
-    }
-
-    #[test]
-    fn string_and_token_stops_both_require_the_host_stop_scheduler_barrier() {
-        let (mut incoming, _) = stream(4);
-        assert!(!incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.push("END".into());
-        assert!(incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.clear();
-        incoming.prompt.stop_sequences.push(vec![1, 2]);
-        assert!(incoming.prompt.has_host_stops());
     }
 
     #[test]
@@ -3897,7 +4240,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };

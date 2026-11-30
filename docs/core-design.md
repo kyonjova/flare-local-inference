@@ -948,9 +948,12 @@ Preparation proceeds in this order:
 6. After compiler workers exit, materialize final KV storage through
    `capture_forwards`' materialization callback. Bind live tensors and native
    handles, validate guards, and refresh cache-maintenance pointers.
-7. Warm every variant in rank order and capture each rank's graphs. Preserve
-   mutations, aliases, forks, and joins. Freeze storage and retain compiled
-   kernel owners through native drain.
+7. Warm compiled variants and capture each rank's graphs in descending order of
+   largest compiler-planned CUDA allocation (breaking ties by total planned bytes,
+   then catalog order, agreed across ranks by cross-rank maximum request size),
+   with uncompiled variants following in catalog order. Preserve mutations,
+   aliases, forks, and joins. Freeze storage and retain compiled kernel owners
+   through native drain.
 8. Validate the catalog and frontend assets, export the runtime core, and
    close the prepared model. `flare run CORE` loads the exported core.
 
@@ -991,9 +994,9 @@ enum values, invalid storage views, and incompatible input geometry reject loadi
 
 Each selected program's pending-token inputs determine its completion dependency.
 Host-fed pending tokens wait for the preceding completion. Device-fed generation
-declares a persistent read, and initialization, restoration, prefill, scored
-prefill, resume, decode, speculative, and mixed producers declare their state
-writes.
+declares a persistent read, and initialization, restoration, prefill, terminal
+prefill, scored prefill, resume, decode, speculative, and mixed producers declare
+their state writes.
 Each selected graph declares its continuation-row requirement and embedding-table
 resource IDs. A speculative completion cursor references the graph's updated
 history storage and a token lag, or is absent when the graph maintains no draft
@@ -1224,9 +1227,9 @@ program allocates within P. Both paths reserve cache against their full
 submitted lane limits. Confidence producers declare `confidence_width` and write
 FP32 `[2, request_slots, draft_capacity]` completion frames.
 
-Host pending-token, grammar, history, stop, cost-discovery, and phase-transition
-dependencies serialize the affected program. Prefill, scored prefill, mixed,
-resume, vision, and state operations drain the queue. A copy stream transfers
+Host pending-token, grammar, history, cost-discovery, and phase-transition
+dependencies serialize the affected program. Prefill, terminal prefill, scored
+prefill, mixed, resume, vision, and state operations drain the queue. A copy stream transfers
 records behind production events; input staging and completion frames remain
 owned until their fences complete. Tensor-parallel retirement waits for all
 ranks, protecting frame reuse and cancellation cleanup.
@@ -1432,10 +1435,14 @@ to earlier tokens cannot reuse a checkpoint for different tokens.
 
 The scheduler chooses the last eligible complete-message boundary as the request's
 conversation anchor. If no message boundary is eligible, the prompt end is the
-anchor. Anchor retention is best effort and independent of duration estimates.
-Earlier complete-message boundaries compete in reverse message order; a distinct
-prompt end follows them. There is no capture-count limit or allocation of a fixed
-snapshot share to each request.
+anchor. When snapshot storage has zero capacity, the scheduler emits no checkpoint
+cuts. Under a nonzero extra-work fraction, anchor retention is best effort and
+independent of duration estimates; when `scheduler_checkpoint_extra_work_fraction`
+is zero, an interior message boundary is retained as the anchor only if splitting
+prefill there adds zero predicted prefill work, otherwise the prompt end serves as
+the anchor. Earlier complete-message boundaries compete in reverse message order;
+a distinct prompt end follows them. There is no capture-count limit or allocation
+of a fixed snapshot share to each request.
 
 Extra captures use a request-local work allowance. Its prefill component is
 `scheduler_checkpoint_extra_work_fraction` times the estimated uncached prefill
@@ -1443,7 +1450,9 @@ work, with a default fraction of 0.05. An extra endpoint charges the additional
 predicted prefill time caused by splitting its enclosing interval, plus its
 snapshot-copy time. Prefill estimates retain measured costs after expiry, as
 ordinary dispatch does. Unknown prefill costs or unknown or stale snapshot-copy
-costs exclude extras without excluding the anchor. Productive completed decode
+costs exclude extras without excluding the selected anchor; when the fraction is
+zero, unknown prefill costs fall back from an interior message boundary to the
+prompt-end anchor. Productive completed decode
 earns the same fraction of measured decode time for a distinct terminal
 endpoint. A coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not consume this allowance. Preemption
@@ -1553,8 +1562,23 @@ The global allocator compares victims for both snapshot rows and physical page
 backing. A removable checkpoint is an unpinned leaf or an ancestor with exactly
 one child and no direct request pin. Fenced retirement and alias ownership still
 control when its resources can be reused. Optional capture cannot displace an
-equal or higher retention rank. Mandatory execution resources can reclaim any
-eligible rank and revoke unused anchor guards. Host, disk, and remote-store
+equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim lower-rank victims strictly by
+demand-recency order. Optional `Endpoint` captures (prompt-end and ordinary
+terminal endpoints) use the same demand-recency order while bounding cumulative
+protected victim destruction by their marginal token gain beyond their
+already-resident parent checkpoint (or full consumed length when no parent is
+resident): role-preserving single-child interior compactions (`child.role >=
+ancestor.role`, or any `Endpoint` interior compaction) and older non-root
+`Endpoint` leaves remain eligible at zero protected cost, while evicting
+higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
+ancestor into a strictly lower-role child—charges the age-discounted span
+`leaf_tokens / (1 + age)` (where `age` is the demand-epoch distance
+`rank.use_epoch - victim.accessed`). Recent large prefixes are therefore
+preserved against small terminal deltas while older anchors decay and remain
+freely reclaimable by newer requests. Early finish and preemption under
+page pressure still use mandatory reclamation rather than the optional terminal
+capture budget. Mandatory execution resources can reclaim any eligible rank and
+revoke unused anchor guards. Host, disk, and remote-store
 retention keep their independent eviction policies. Local copy-out checks GPU
 headroom before pinning a checkpoint chain for transfer.
 
@@ -1658,9 +1682,8 @@ the contracts established by the preceding stages.
 4. **Agent request lifecycle.** Exercise repeated turns, tool-result append,
    shared-prefix branches, images, grammars, cancellation, and cache pressure
    through HTTP and SSE.
-5. **Speculation.** Validate verification, commit, and vector completions with
-   host-supplied copy proposals before depending on learned drafts. Add MTP
-   feedback and history absorption, then compare fixed depths before adaptive
+5. **Speculation.** Validate verification, commit, vector completions, MTP
+   feedback, and history absorption, then compare fixed depths before adaptive
    width selection. The [MTP design](mtp-design.md) defines the transaction.
 6. **Arithmetic and kernel efficiency.** Remove unjustified tuning constraints
    after calibrated component and continuation checks. Attribute graph cost to
@@ -1671,11 +1694,17 @@ reasoning and tool delimiters. An answer grammar constrains the answer, not
 ordinary function arguments. An active strict function tool constrains its call
 using the declared schema and the core's tool syntax. The output encoder holds
 the call until it has validated the complete arguments; a truncated strict call
-does not publish partial arguments. The composed request grammar is active for
-the entire generation: reasoning, prose, and tool calls. Until that request
-finishes decoding, its MTP width is one and the [native replay loop](#native-replay-loop)
-keeps one step in flight for any decode batch containing it. These constraints
-do not begin or end at a tool delimiter.
+does not publish partial arguments. The composed request grammar validates the entire generation: reasoning, prose,
+and tool calls. While generation is inside an open reasoning region declared by
+the output envelope, the runtime validates emitted tokens on the host without
+device grammar masks, allowing multi-token speculation and two-frame executor
+pipelining; when reasoning closes or a token is rejected by the grammar, the
+runtime truncates any burst overshoot, drains any queued frame, syncs the
+grammar mask, and readmits the continuation with device grammar enforcement.
+While device grammar masking is active (outside open reasoning, including prose
+and tool calls), the request uses MTP width one and the
+[native replay loop](#native-replay-loop) keeps one step in flight for any
+decode batch containing it.
 `tool_choice=required` adds a prompt instruction and requires a completed call
 to a declared tool. Without a grammar it uses ordinary sampling. Named tool
 selection filters the definitions to that tool; it does not by itself enable a

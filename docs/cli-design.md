@@ -3,8 +3,8 @@
 For environment setup and model-specific launch examples, see
 [model preparation and serving](model-preparation.md).
 
-Flare serves the model architectures its recipes support on NVIDIA SM103, SM120,
-and SM121 GPUs. Recipes declare default checkpoints and supported preparation
+Flare serves the model architectures its recipes support on NVIDIA SM87, SM103,
+SM110, SM120, and SM121 GPUs. Recipes declare default checkpoints and supported preparation
 capacities. The command line selects models, GPUs, concurrency, storage, and
 listeners. The engine derives memory and execution geometry from those choices;
 advanced preparation flags expose the explicit overrides listed below.
@@ -16,10 +16,14 @@ Anthropic Messages, stateless Responses, authentication, and client configuratio
 
 - **Intent, not mechanism.** A parameter names a decision only the user can
   make: which GPUs, how many simultaneous requests, where to listen.
-- **The engine is the recipe.** Per-model knowledge lives in `ignition/recipes/`
-  as qualified code. A recipe declares its checkpoints, their pinned revisions,
-  supported tensor-parallel sizes, concurrency range, memory cost model, and
-  template defaults. The command line never needs to know which model it runs.
+- **The engine is the recipe.** Per-model knowledge lives in external recipe
+  packages (such as `hyperflare_recipes/recipes/`), never in core `ignition`.
+  A recipe declares its checkpoints, pinned revisions, supported tensor-parallel
+  sizes, memory cost model, sampling defaults, and a `RecipeParameters` instance
+  declaring its preparation parameters, defaults, bounds, choices, validation
+  rules, and manifest serialization. The command line generates each model's
+  flags and `--help` output from that declaration without embedding model-specific
+  names or flags in core `ignition`.
 - **Derive execution geometry.** Context length, page count, GPU prefix-cache
   size, snapshot slots, graph capacities, worker counts, and body limits follow
   the recipe, host, and selected capacities. Advanced flags override the recipe's
@@ -77,13 +81,16 @@ with no `MODEL`, `export` and `debug-serve` use `defaults.model` from the config
 fail with a usage error if it is unset.
 `bench` uses the explicit model, then `defaults.model`, then `qwen3.8-27b`.
 
-`ignition --help` and preparation-command help list every declared model alias,
-supported tensor-parallel size, and default/maximum draft count. Put an alias or
-declared checkpoint repository before `--help` for its defaults, limits, and
-optional features, for example `ignition export step5-preview-nvfp4 --help`.
-Help reads recipe declarations without loading model dependencies, probing GPUs,
-or downloading checkpoint files. Unknown model aliases suggest a close match
-when one exists.
+`ignition --help` and bare preparation-command help (`ignition export --help`,
+`ignition debug-serve --help`, `ignition bench --help`) show only the universal
+core options and list every declared model alias, supported tensor-parallel
+size, and default/maximum draft count. Put an alias or declared checkpoint
+repository before `--help`—for example `ignition export step5-preview-nvfp4 --help`—to
+dynamically generate that recipe's exact parameter groups, flags, defaults,
+bounds, and choices from its `RecipeParameters` declaration. Help reads recipe
+declarations offline without importing PyTorch, reading configuration files,
+probing GPUs, or downloading checkpoint files. Unknown model aliases suggest a
+close match when one exists.
 
 Ignition exposes preparation and development launch commands. It prints
 preparation progress without a banner. The Rust Flare executable displays the
@@ -115,7 +122,7 @@ flare-cli/target/release/flare run CORE --gpus 0
 flare run [CORE] [flags]               serve locally, join a rank, or launch peer agents
 flare download REPOSITORY [flags]         download a prepared core
 flare inspect CORE|MODEL[@VERSION] [--tensor-parallel N] [--rank N] [--unverified] [--memory-map] [--graphs] [--frontend] [--all] [--json | --plain]
-flare doctor [--gpus N[,N...]] [--json | --plain]  check Linux PCIe TP>1 driver, IOMMU, and ACS settings
+flare doctor [--gpus N[,N...]] [--json | --plain]  check Linux PCIe TP>1 settings and DGX Spark CX7 readiness
 flare agent [--listen IP:PORT]            run this host's rank agent
 flare agent install [--join-code CODE | --accept-first] [--listen IP:PORT]
 flare agent pair HOST... [--code CODE]    pair for --hosts or Orbit launches
@@ -135,6 +142,7 @@ flare orbit dashboard [--cluster NAME]       their live metrics
 flare orbit metrics [--cluster NAME] [--watch]  the same metrics as JSON lines
 flare trust revoke FINGERPRINT [--trust-store PATH]
 flare models list | inspect | download | downloads | select | remove | gc   manage the prepared-model cache
+flare parallax [--url URL] [--interval-ms MS] [--json | --plain]  monitor live Parallax / persistent worker telemetry
 ```
 
 [Local model management](#local-model-management) specifies the `flare models`
@@ -198,12 +206,10 @@ The core records prepared concurrency, the available prefill and speculation
 graphs, and maximum virtual extents for cache storage. `--max-concurrency N`
 and `--mtp-draft-tokens N` select supported reductions at load time;
 `--mtp-adaptive-verification` and `--no-mtp-adaptive-verification` select the
-verification policy. `--history-drafts` enables host history tracking and feeds
-continuations into the captured graphs' history inputs; it does not change the graphs.
-`--no-history-drafts` disables those proposals. Cores exported by Ignition
-record no history preference. Core defaults fill omitted settings; explicit
+verification policy. Core defaults fill omitted settings; explicit
 startup settings win. Execution ABI labels do not gate loading; engine upgrades
-preserve previously supported model cores. Omitted capacity flags use core
+preserve previously supported model cores, ignoring any `COPY_DRAFT` graphs
+present in a core. Omitted capacity flags use core
 defaults. Only selected graphs and required kernels load. Continuation rows and KV pages receive physical
 storage according to those selections and available GPU memory.
 
@@ -397,9 +403,7 @@ cores running through `flare run`.
 
 `export` and `debug-serve` accept the preparation flags below. `export` publishes a
 directory entry in the shared model cache. Listener flags apply only to
-`debug-serve`; native core serving uses `flare run` flags. Development `debug-serve` also
-accepts the runtime `--history-drafts` / `--no-history-drafts` options for native
-serving. `export` accepts neither option, and `--direct` rejects history drafting.
+`debug-serve`; native core serving uses `flare run` flags.
 
 | Flag | Meaning | Default |
 |---|---|---|
@@ -410,7 +414,7 @@ serving. `export` accepts neither option, and `--direct` rejects history draftin
 | `--port N` | Listening port. `debug-serve` only. | `server.port`, else `8000` |
 | `--verbose` | Per-phase detail on stderr | off |
 | `--config PATH` | Configuration file | `~/.config/flare/config.toml` |
-| `--image-concurrency N` | Maximum active image requests, 1 through the concurrency limit; vision recipes only | `image_concurrency` in `[models."MODEL"]`, then `[defaults]`, else the smaller of 4 and the concurrency limit |
+| `--image-concurrency N` | Maximum active image requests, 1 through the concurrency limit; vision recipes declaring `VisionParameters` only | The smaller of 4 and `--max-concurrency` |
 | `--no-weights` | Export only when exact stored-data blobs are cached. `export` only. | Off |
 | `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts. `export` only. | Off |
 | `--publisher-key PATH` | Public publisher profile authenticating the cached weight source; repeatable. `export` only. | Embedded profiles and the local development profile |
@@ -437,60 +441,54 @@ partitions. Their vocabulary map, hash parameters, table geometry, encoding,
 global scale, and shard partitions must match; buffer and event names follow
 the prepared graphs.
 
-Preparation flags are grouped by capacity/compression, speculative decoding,
-and advanced options in `--help`. Recipe values apply when flags are omitted;
-explicit flags take precedence.
+Preparation flags are declared on each recipe's `RecipeParameters` hierarchy and
+grouped in `MODEL --help` by capacity/compression, speculative decoding, and
+advanced options. Core `ignition` owns the universal `RecipeParameters` fields
+(`--max-concurrency`, `--prefill-chunk-size`, `--autotune-effort`,
+`--compile-workers`, `--lock-gpu-clocks`, `--no-compile`, `--roce-ring`,
+`--roce-chain`) and the four Helios `GraphOperation` ABI parameter groups
+(`SpeculationParameters`, `VisionParameters`, `PromptLogprobsParameters`, and
+`MixedPrefillParameters`). Recipes compose additional domain parameter groups
+and subclasses (such as `--expert-scale-compression`, `--online-mxfp8`,
+`--online-mxfp8-scope`, `--native-dense-activations`, `--no-stream-overlap`,
+`--no-context-parallel`, `--dcp-size`, `--draft-head-quantization`,
+`--draft-body-quantization`, `--markov-head-quantization`,
+`--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`,
+`--row-shard-attention`, `--force-moe-decode-a16`, and
+`--shard-hyperconnections`) directly in the recipe package. Passing a flag that
+the selected recipe does not declare fails with a usage error naming the flag
+and alias. Recipe values apply when flags are omitted; explicit flags take
+precedence.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--prefill-chunk-size N` | Most prompt tokens processed in one prefill step, a multiple of 64. A larger chunk reaches a long prompt's first token sooner; while it runs, other active requests wait for their next token. Command line only. | The recipe's chunk |
-| `--mixed-prefill` | Capture mixed prompt/decode graphs alongside separate graphs. Supported by Qwen3.8 Flash with concurrency of at least two, with MTP speculation or without speculation; `--speculative-method dflash2` rejects it. Command line only; a core's catalog is fixed at export, so changing this flag requires re-export. | Disabled |
-| `--prompt-logprobs` | Capture separate scored prefill graphs for raw prompt token logprobs. See [the logprob contract](logprobs-design.md#prompt-scoring). Command line only. | Disabled |
-| `--expert-scale-compression [MODE]` | Losslessly compress routed-expert scales: DeepSeek V4.1 backbone and DSpark MXFP4 scales, Step-5 NVFP4 scales including BF16 experts converted to W4A16, or MiniMax M3.1 Flash NVFP4 scales. `csf` is a compressed scale encoding expanded during execution. Estimated resident GPU weight savings are 3% for DeepSeek V4.1 and 6% for Step-5; the MiniMax M3.1 Flash declaration estimates none. Actual savings depend on encoded scales. A bare flag selects `csf`; `native` disables compression. Retain compressed scales and share expansion scratch across serial layers. | Recipe default: `csf` for DeepSeek V4.1, native otherwise |
-| `--speculative-method {mtp,dflash2}` | Select the recipe's learned proposal method. Flash Next defaults to MTP and also supports its pinned DFlash2 checkpoint; Qwen3.8 dense uses DFlash2; Kimi K3.1 Pro defaults to its DSpark draft and also supports DFlash2. Overrides `[models."MODEL"] speculative_method`, then `[defaults] speculative_method`. The selection is recorded in preparation and rebuild metadata; native serving replays the exported graphs. | Recipe declaration |
-| `--no-mtp` | Disable multi-token speculation: load no draft model, keep no verification rows, and decode one token per step. | Speculation on |
+| `--prefill-chunk-size N` | Most prompt tokens processed in one prefill step, aligned to the recipe's chunk alignment. A larger chunk reaches a long prompt's first token sooner; while it runs, other active requests wait for their next token. Command line only. | The recipe's chunk |
+| `--mixed-prefill` | Capture mixed prompt/decode graphs alongside separate graphs. Available on recipes declaring `MixedPrefillParameters` with concurrency of at least two; speculative methods whose `SpeculativeMethod` sets `mixed_prefill=False` reject it. Command line only; a core's catalog is fixed at export, so changing this flag requires re-export. | Disabled |
+| `--prompt-logprobs` | Capture separate scored prefill graphs for raw prompt token logprobs. Available on recipes declaring `PromptLogprobsParameters`. See [the logprob contract](logprobs-design.md#prompt-scoring). Command line only. | Disabled |
+| `--speculative-method METHOD` | Select the recipe's learned proposal method from the choices declared on `SpeculationParameters.supported_methods`. Command line only. Recorded in `PreparationManifest`; native serving replays the exported graphs. | Recipe declaration |
+| `--no-mtp` | Disable multi-token speculation: load no draft model, keep no verification rows, and decode one token per step. Available on recipes declaring `SpeculationParameters`. | Speculation on |
 | `--mtp-only` | Omit MTP-disabled prefill, decode, maintenance, and mixed graphs during preparation. Retain width-one speculative rounds and vision graphs. Requires positive draft depth; rejects `--no-mtp`. The core cannot load with native `--mtp-draft-tokens 0`. | Capture both execution modes |
-| `--draft-body-quantization {mxfp8}` | Prepare eligible DFlash2 body context, attention latent/query/output, and MLP projections as MXFP8, independently of target conversion and proposal-head precision. Kimi K3.1 Pro requires `--speculative-method dflash2` and positive learned draft depth; DSpark and other recipes reject it. Normalization, convolution, candidate-selector, and absorbed key/value weights retain their precision. Omission preserves checkpoint precision or the existing `online_mxfp8_scope all` behavior. | No additional override |
-| `--draft-head-quantization {nvfp4,mxfp8}` | Prepare a separate proposal vocabulary head while retaining target-head precision. NVFP4 supports DeepSeek V4/V4.1; MXFP8 supports DeepSeek V4.1. Qwen3.8 dense supports both when the source checkpoint head is BF16, including `qwen3.8-27b-qad`; the packed NVIDIA head cannot be converted through this option. Flash Next supports both with `--speculative-method dflash2` and a BF16 target vocabulary head. Kimi K3.1 Pro supports both with `--speculative-method dflash2` only. This does not quantize the draft body. | Checkpoint precision |
-| `--markov-head-quantization {nvfp4,fp8}` | Prepare the draft Markov transition projection as NVFP4 or row-scaled E4M3 FP8. DeepSeek V4 supports NVFP4; DeepSeek V4.1 supports both. Requires positive draft depth. | Checkpoint precision |
-| `--vocabulary-parallel-sampling` | Prepare vocabulary-sharded DSpark proposals and block rejection sampling. DeepSeek V4.1 on four GPUs only; three-GPU preparation rejects it. Requires positive draft depth and recipe sampling defaults without top-k, top-p, or min-p filtering, and rejects `--markov-head-quantization nvfp4`. | Full-vocabulary sampling |
 | `--mtp-draft-tokens N` | Most draft tokens verified in one round; see `MODEL --help` for its limit. Verification capacities cover counts from 0 through `N` within the speculative token capacity. Each complete speculative program records its actual proposal depth independently of target width and aggregate rows. Prefix selection uses measured complete-program cost and completed acceptance or confidence. Zero retains draft state with width-one execution; `--no-mtp` excludes draft weights and state. | Recipe declaration |
-| `--speculative-token-capacity N` | Maximum physical target-token rows in wider speculative graphs; width one covers every request bucket. Applies to every speculative recipe. | Recipe declaration: 32 for Muse Spark and 128 for the other recipes that declare one. Gemma 4 declares none and derives it from concurrency and draft depth (6 at its defaults) |
-| `--speculative-graph-budget N` | Maximum packed round graphs to capture, independently of physical target-token rows. Excludes mandatory width-one and ordinary graphs; requires packed adaptive learned speculation at positive draft depth. Must cover both physical-row endpoints for every eligible request bucket. | 64 for packed recipes |
+| `--speculative-token-capacity N` | Maximum physical target-token rows in wider speculative graphs; width one covers every request bucket. Applies to every recipe declaring `SpeculationParameters`. Command line only. | Recipe declaration (or derived from concurrency and draft depth when omitted) |
+| `--speculative-graph-budget N` | Maximum packed round graphs to capture, independently of physical target-token rows. Excludes mandatory width-one and ordinary graphs; requires packed learned speculation at positive draft depth. Must cover both physical-row endpoints for every eligible request bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 with 128 target rows, or 20 at concurrency 64). Command line only. | Recipe declaration (64 for packed recipes) |
 | `--no-mtp-adaptive-verification` | Default to fixed-width serving. Capture includes every smaller width within the speculative token capacity. GPU confidence allocation requires adaptive selection; host-allocated ragged programs support fixed selection. | Adaptive |
-| `--mla-compute-mode {auto,bf16}` | Constrain DeepSeek V4.1 MLA arithmetic while preserving packed KV storage and autotuning among compatible kernels. | Recipe default: `bf16` for DeepSeek V4.1, `auto` otherwise |
-| `--no-context-parallel` | Keep each rank's attention context whole instead of sharding each page's context across tensor-parallel ranks, which caches fewer tokens. Applies to recipes that declare context-parallel page costs (GLM 5.3, Kimi K3, and Kimi K3.1 Pro); other recipes reject it. | Context sharding where the recipe declares it |
-| `--no-stream-overlap` | Run every concurrent branch (shared experts, projection chains, query chains) serially on the main stream with the same kernels, to diagnose scheduling-dependent faults. Slower. Recipes that run no branches concurrently reject it. | Overlap |
+| `--language-model-only` | Prepare no vision encoder and serve text only, as vLLM's flag of the same name; requests with images are rejected and the encoder's weights, scratch, and graphs become KV pages. Available on recipes whose `VisionParameters` marks a separable encoder. | The recipe's image support |
 | `--autotune-effort off\|default\|audit` | Kernel search effort. Off uses heuristics without races; default races the candidates that pass each kernel family's performance exclusions; audit lifts those exclusions and races every legal candidate, to check that the default search prunes no winners. Overrides `[preparation] autotune_effort`. | Default |
-| `--joint-tuning` | Jointly select DeepSeek V4.1 QKV projection, query normalization, and query expansion plans by timing complete prepared layers across every prefill, decode, packed verification, and draft shape. Requires MXFP8 query normalization and autotuning enabled. Command line only. | off |
-| `--shard-hyperconnections` | Partition Qwen3.8 Flash target and MTP hyperconnection bottlenecks across TP ranks and all-reduce BF16 gate logits before sigmoid. Requires TP2 or TP4. Command line only; changing it requires re-export. | off (replicated) |
-| `--collective-ladder PATH` | JSON file of final joint collective geometries and runtime profiles. Required when the resolved collective tuning policy is `runtime`; rejected with `static`. See [offline ladders](../ignition/preparation/ladders/README.md). | None |
-| `--collective-tuning static\|runtime` | Static autotunes collectives during preparation; runtime uses the required ladder file for final compiled geometry and captures runtime submode/active-CTA selection for eligible BF16 PCIe reductions. Overrides `[preparation] collective_tuning`, then the recipe declaration. | Static |
 | `--lock-gpu-clocks` | Lock each tuning GPU at its maximum supported graphics frequency during b12x and Inductor autotuning, then reset driver clock defaults. Frozen warmup, capture, and serving remain unlocked. Requires root or noninteractive sudo access to `nvidia-smi`. Command line only; inactive with `--autotune-effort off`. | off |
 | `--compile-workers N` | CPU compiler process budget per host, divided among local preparation ranks and bounded by available RAM and device memory. Applies to b12x kernel compilation and complete-forward compilation. Overrides `[preparation] compile_workers`. | Automatic |
 | `--tuning-gpus LIST` | Local kernel-tuning GPUs. Start with the serving GPU list, then append complete replicas of that TP group on matching hardware. Serving TP size stays fixed. Command line only; cannot be combined with multi-host `--ranks`. | Serving GPUs |
 | `--no-compile` | Development only: capture graphs without compiling forwards. A recipe never sets it. | off |
-| `--force-moe-decode-a16` / `--no-force-moe-decode-a16` | Prepare Qwen3.8 Flash NVFP4 target routed experts as one packed weight owner: decode and speculative verification use W4A16 at every token-row count, and separate prefill graphs use calibrated A4. Requires SM120/121, checkpoint activation scales, and rank-local expert intermediate width divisible by 64 (TP1/2). Mixed prefill and other recipes/precisions reject the flag. Shared experts and stored A16 MTP experts retain their precision. Overrides `[preparation] force_moe_decode_a16`; the resolved value is recorded in the plan and core rebuild metadata. | off |
-| `--native-dense-activations` | Replace dense projection `auto` precision with b12x `quantized`: A8 for FP8 weights and A4 for FP4 weights. Explicit recipe precision and routed MoE precision are retained. NVFP4 requires a checkpoint activation global scale; unsupported native paths fail preparation. | Recipe precision |
-| `--online-mxfp8` | Store eligible BF16 projections as MXFP8 while loading. Kimi K3.1 converts fused target KDA inputs by default; `--online-mxfp8-scope all` also converts eligible attention output/latent projections, shared experts, MoE latent projections, and DFlash2 draft projections. Kimi K3 converts KDA projections, MLA latent/gate, query and output projections, shared experts, MoE latent down/up projections, and DSpark context, outputs and MLPs; batched MLA key/value projections retain BF16. Qwen3.8 dense converts target attention/MLP projections and DFlash2 context, attention and MLP projections. Flash Next with `--speculative-method dflash2` converts only DFlash2 projections; target precision is retained. Existing packed weights, normalization, convolutions, selectors and target vocabulary weights retain their precision. Recipes that name no such projections reject it. | Checkpoint precision |
-| `--online-mxfp8-scope SCOPE` | Select a conversion group declared by the recipe. Kimi K3.1 supports `kda-input` and `all`; the broader group changes target as well as DFlash2 draft projection storage. Other recipes retain their declared conversion set. Command line only; requires `--online-mxfp8` for a non-default group. | Recipe scope |
-| `--language-model-only` | Prepare no vision encoder and serve text only, as vLLM's flag of the same name; requests with images are rejected and the encoder's weights, scratch, and graphs become KV pages. Recipes without a separable encoder reject it. | The recipe's image support |
 
-Speculative method, token capacity, and packed graph budget also accept
-configuration-file defaults and model overrides. The remaining speculation
-settings are command-line only. `--no-mtp` excludes explicit speculation flags and model-specific packed
-graph budgets. The `Select GPUs.` startup line states the settings in effect: `up to
-N draft tokens` while verification adapts, `exactly N draft tokens` when it is
-fixed, and `branches serialized` under `--no-stream-overlap`. That flag is also
-recorded in the plan and the exported graph catalog; it changes graph scheduling,
-not kernel selection, so its cores share tuned kernels with overlapped ones.
+Recipe-specific parameters (such as expert scale compression, online MXFP8 conversion, draft quantization, context parallelism, stream overlap, MLA arithmetic, vocabulary-parallel sampling, row-sharded prefill/attention, MoE decode precision, and sharded hyperconnections) are command-line only and documented in `ignition export MODEL --help` and [model preparation](model-preparation.md). Every resolved `RecipeParameters` value serializes directly into `PreparationManifest` (`parameters` and `reproduction_args`), emitting only parameters declared by the selected recipe.
+
+`--no-mtp` excludes explicit speculation flags and any recipe parameters marked `requires_speculation`. The `Select GPUs.` startup line summarizes the active settings emitted by each parameter group's `status_parts` hook (such as `up to N draft tokens`, `exactly N draft tokens`, `branches serialized`, or `expert scales csf`).
 
 Gemma 4 defaults to four concurrent requests and six speculative target-token
 rows, and Muse Spark to four concurrent requests and 32 target-token rows. Other
 recipes default to 32 concurrent requests and 128 target-token rows.
 Qwen3.8 Flash and GLM 5.3 use rectangular catalogs covering five
-drafts through batch 16 and three at batch 32. Step-5's rectangular catalog
-covers its full three-draft depth at batch 32. Qwen3.8 27B, DeepSeek V4/V4.1,
+drafts through batch 16, four at batch 24, and three at batch 32. Step-5's
+rectangular catalog covers its full three-draft depth at batch 32. Qwen3.8 27B, DeepSeek V4/V4.1,
 MiMo V2.6 Pro, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, MiniMax M3.1, and Muse
 Spark use packed catalogs with a default
 budget of 64 round graphs plus width-one continuations. Each recipe selects
@@ -505,8 +503,10 @@ the packed capacity selection. The row cap bounds target work and storage;
 raising it permits longer aggregate prefixes at larger batches. The independent
 graph budget controls catalog density between each batch's smallest wider round
 and its maximum physical extent. Width-one and ordinary graphs do not consume
-that budget. Budgets below the required endpoint count fail during planning;
-budgets above the number of distinct valid capacities capture every capacity.
+that budget. Budgets below the required endpoint count (two per eligible request bucket in
+`BATCH_CAPACITIES`, e.g., 18 at concurrency 32 with 128 target rows) fail during
+planning; budgets above the number of distinct valid capacities capture every
+capacity.
 In export/conversion examples, `CACHE_ENTRY` is the directory path printed by
 `ignition export`. For eight requests with five drafts each, this example limits
 physical target capacity to 24 rows while retaining six-token per-request prefixes:
@@ -537,12 +537,13 @@ are mutually exclusive and require a packed adaptive catalog.
 
 A catalog containing only combined packed rounds and width-one continuations
 allows a runtime row budget below the selected padded batch capacity. Batches
-without a retained combined round use their width-one graphs. For the default
-DeepSeek V4.1 catalog, concurrency 32 with an exact budget of eight retains
-batches 1, 2, and 4 at eight rows each; batches
-8, 16, and 32 retain width-one execution. A maximum budget of eight retains every
-captured combined capacity at or below eight instead. At least one combined
-round must remain, and an uncaptured exact capacity fails selection.
+without a retained combined round use their width-one graphs. For the default DeepSeek V4.1 catalog (concurrency 32, 128 target rows, and 64
+packed graphs across the nine request buckets 1, 2, 4, 6, 8, 12, 16, 24, and 32),
+a maximum budget of eight retains every captured combined capacity at or below
+eight across batches 1, 2, 4, and 6, while batches 8, 12, 16, 24, and 32 retain
+width-one execution. An exact budget of four retains batches 1 and 2 at four
+rows each, while batches 4 through 32 retain width-one execution. At least one
+combined round must remain, and an uncaptured exact capacity fails selection.
 
 Every speculative catalog contains complete generation programs identified by
 B/D/W/P: request capacity, actual proposal draws, per-request target capacity,
@@ -697,9 +698,12 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. The scheduler always considers
-the last eligible message endpoint as a best-effort conversation anchor, even
-when timing estimates are unavailable or the fraction is zero. Earlier messages
+`[server] scheduler_checkpoint_extra_work_fraction`. With a nonzero fraction, the
+scheduler considers the last eligible message endpoint as a best-effort
+conversation anchor even when timing estimates are unavailable; when the fraction
+is zero, an interior message endpoint is used as the anchor only when splitting
+prefill there adds zero predicted prefill work, and otherwise the prompt end acts
+as the anchor. Zero snapshot capacity disables all checkpoint cuts. Earlier messages
 and a distinct prompt end consume the fraction of estimated uncached prefill
 work; a distinct terminal endpoint earns its allowance from completed productive
 decode. Extra work includes snapshot copies and additional prefill caused by
@@ -740,13 +744,14 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
-| `--history-drafts` / `--no-history-drafts` | Augment learned drafts with shared decoded-history continuations; requires enabled speculation and captured history inputs, as Qwen Flash provides | Off; core defaults apply unless overridden |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
 | `--mtp-verification-token-budget N` | Select one exact captured packed verification capacity per batch | All captured capacities |
 | `--mtp-max-verification-token-budget N` | Retain all captured packed verification capacities at or below a total-row ceiling | All captured capacities |
 | `--embedding-table-storage disk\|ram` | PLE and Engram table storage; both modes deliver compact GPU rows | `disk` |
 | `--embedding-table-cache-size SIZE` | Per-host RAM budget for cached disk-backed PLE/Engram rows, including the index, usage counters and miss workspace; accepts sizes such as `1G` or `2GiB`; `0` disables | `4GiB` on discrete GPUs; `1GiB` on unified-memory GPUs such as DGX Spark |
 | `--embedding-table-resident-scales` / `--no-embedding-table-resident-scales` | Keep original embedding scale bytes in host RAM while weights remain on disk; adds to the row-cache budget | Enabled on discrete GPUs; disabled on unified-memory GPUs |
+| `--no-embedding-table-prefetch` | Disable advisory host row-cache warming from graph-published lookahead mailboxes on disk tables | Enabled for disk tables with a row cache when the core declares `prefetch_buffer` |
+| `--lossless-kv-compression off\|cpu\|gpu` | Lossless KV-cache checkpoint compression (`off` raw, `cpu` Zstd `ZKV1`, `gpu` core-embedded pure-CUDA rANS `GKV1`); see [prefix-cache-offload.md](prefix-cache-offload.md#0-lossless-kv-compression). | `[prefix_cache] compression`, otherwise `off` |
 | `--prefix-cache-memory SIZE` | Warm host memory for prefix checkpoints and prepared inputs, such as `16G`; `0` disables warm retention | `[prefix_cache] memory`, otherwise `0` |
 | `--prefix-cache-disk DIR` | Directory for prefix checkpoints and prepared inputs on disk | `[paths] prefix_cache`, otherwise disabled |
 | `--prefix-cache-disk-limit SIZE` | Disk retention limit, such as `100G`; `0` disables | `[prefix_cache] disk_limit`, otherwise 10% of free space |
@@ -766,7 +771,7 @@ favor shorter prefixes. Confidence observations and token acceptance remain
 unchanged. This serving option uses the core's captured graphs and does not enable
 adaptive verification when fixed-width selection is configured.
 
-`--embedding-table-workers 1|2|4|8` controls Windows disk-reader workers.
+`--embedding-table-workers 1|2|4|8` controls disk-reader workers.
 Workers share 128 I/O slots and 8 MiB of direct-read staging per embedding table.
 Windows defaults to four workers; other platforms default to one. Explicit worker
 counts override the default. Large gathers use scoped helper threads, whose startup
@@ -799,6 +804,16 @@ budget. This option needs no re-export and requires disk table storage;
 RAM table storage holds both planes in host memory. The metric
 `flare_engram_resident_scale_bytes` reports the scale allocation separately from
 the row cache.
+
+Disk-backed embedding tables with a nonzero row cache automatically enable
+advisory lookahead warming when the core declares per-table `prefetch_buffer`
+mailboxes. Each table reader snapshots opaque next-chunk row IDs published by
+the captured prefill graph before releasing `engram_ready` and warms the host
+row cache in bounded micro-batches while the GPU computes, yielding immediately
+to any ready or cancelled synchronous gather. Cores without `prefetch_buffer`
+load and serve unchanged without warming. Pass `--no-embedding-table-prefetch`
+to disable advisory warming explicitly. `/metrics` reports
+`flare_engram_prefetch_rows_loaded_total` and `flare_engram_prefetch_errors_total`.
 
 Ignition exports each recipe's canonical model name as its default serving
 alias, such as `DeepSeek-V4.1-Flash`. Checkpoint selectors such as
@@ -844,27 +859,27 @@ under the shared policy in every mode.
 
 `--memory-limit 30g` budgets at most 30 GiB for Flare on each selected GPU,
 including loaded weights, graph and kernel setup, scratch, execution state,
-caches, and runtime headroom. `--memory-limit -30g` leaves at least 30 GiB free
-at startup, in addition to mandatory engine headroom. `--memory-limit 0.8`
-uses 80% of CUDA-visible total memory as Flare's occupied budget; it is not
-80% of the memory currently free. Other processes still constrain the actual
-available supply. Lowercase and uppercase size suffixes use binary units,
-including `G`, `GB`, and `GiB`; occupied and reserve sizes require a suffix.
-Bare numbers must be greater than zero and at most one. Zero, negative
-fractions, nonfinite values, and overflowing sizes are rejected. Both
+and caches. `--memory-limit -30g` leaves 30 GiB free at startup.
+`--memory-limit 0.8` uses 80% of CUDA-visible total memory as Flare's occupied
+budget; it is not 80% of the memory currently free. Other processes still
+constrain the actual available supply. Lowercase and uppercase size suffixes
+use binary units, including `G`, `GB`, and `GiB`; occupied and reserve sizes
+require a suffix. Bare numbers must be greater than zero and at most one. Zero,
+negative fractions, nonfinite values, and overflowing sizes are rejected. Both
 `--memory-limit -30g` and `--memory-limit=-30g` work.
 
-An explicit memory flag replaces the core's serving reserve; the two are
-never subtracted together. Without a flag, an explicitly configured `[memory] reserve`
-replaces the exported reserve; an absent setting preserves the core value.
-Integrated GPUs also count resident host tables, embedding row caches, and
-prefix-cache host pools in the same physical budget. Shared host memory
-is charged once per host. The driver margin, host allowance, and
-system headroom apply under every limit. An occupied cap smaller than known fixed
-resources fails before loading those resources. The loader reconciles observed
-startup consumption after graph upload and before allocating cache backing.
-Discrete occupied/fraction limits use NVIDIA NVML to observe memory before
-CUDA context creation; Linux integrated devices use `MemAvailable` instead.
+An explicit memory flag or configured `[memory] reserve` replaces the default
+serving reserve, driver margin, and integrated-GPU host and system reserves; no
+additional hidden reserve is subtracted on top of an explicit limit. Without an
+explicit limit, the core's serving reserve, driver margin, and (on integrated
+GPUs) host allowance and system headroom apply. Integrated GPUs also count
+resident host tables, embedding row caches, and prefix-cache host pools in the
+same physical budget. Shared host memory is charged once per host. An occupied
+cap smaller than known fixed resources fails before loading those resources.
+The loader reconciles observed startup consumption after graph upload and before
+allocating cache backing. Discrete occupied/fraction limits use NVIDIA NVML to
+observe memory before CUDA context creation; Linux integrated devices use
+`MemAvailable` instead.
 
 These are startup sizing budgets, not OS-enforced quotas. Pools stay fixed
 during serving; Flare does not resize them as other processes allocate memory.
@@ -886,10 +901,14 @@ flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 
 These examples use `ORG/MODEL` as a repository placeholder. Repositories contain
 prepared Flare cores, not source Transformers checkpoints. Hardware variants
-are separate Hugging Face revisions named `ga102`, `gb10`, `gb202`, and `gb300`. Automatic selection
-queries the selected GPUs' PCI device identifiers through NVML without initializing
-CUDA. GB10 selects `gb10`; known GB202 devices, including RTX PRO
-6000 Blackwell, select `gb202`; GB300 selects `gb300`; known GA102 devices select `ga102`. All selected GPUs must belong to the same family.
+are separate Hugging Face revisions named by NVIDIA GPU platform identifier
+(Ampere `ga100`, `ga102`, `ga103`, `ga104`, `ga106`, `ga107`, `ga10b`;
+Blackwell `gb10`, `gb100`, `gb102`, `gb10b`, `gb112`, `gb120`, `gb202`,
+`gb203`, `gb205`, `gb206`, `gb207`, `gb300`). Automatic selection queries the
+selected GPUs' PCI device identifiers through NVML without initializing CUDA,
+falling back to CUDA compute capability for integrated Tegra GPUs (`ga10b`,
+`gb10b`) that report no PCI ID. All selected GPUs must belong to the same
+platform.
 An unknown identifier or a driver unable to report it requires an explicit
 revision. GPU selection follows `CUDA_VISIBLE_DEVICES` for both commands.
 Revision detection runs in a short-lived process so NVML's worker threads cannot
@@ -900,9 +919,10 @@ An explicit GPU list must match the core's local rank count.
 
 An explicit `--revision` overrides `@revision` and hardware detection. It accepts
 a branch, tag, or commit, and permits downloading on a machine without NVIDIA
-hardware. For `gb10`, `gb202`, and `gb300`, the shared CLI and desktop downloader
-tries the corresponding `-tp1` revision if the initial revision lookup returns
-HTTP 404. Flare downloads from the resolved commit and records it under the
+hardware. For any platform revision beginning with `gb`, the shared CLI and
+desktop downloader tries the corresponding `-tp1` revision if the initial revision
+lookup returns HTTP 404; Ampere (`ga*`) revisions are not retried. Flare
+downloads from the resolved commit and records it under the
 requested revision for offline use. Flare excludes SHA-256 blob filenames and
 `*-data-NN-of-NN.safetensors` companions when selecting the primary; multiple
 primaries require `--filename`. Referenced companions resolve from the primary's
@@ -922,7 +942,7 @@ Both commands accept these download options:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--revision REVISION` | Explicit Hub branch, tag, or commit | Recorded model origin, otherwise detected `ga102`, `gb10`, `gb202`, or `gb300` |
+| `--revision REVISION` | Explicit Hub branch, tag, or commit | Recorded model origin, otherwise detected GPU platform revision |
 | `--filename FILE` | Repository-relative prepared core filename | Sole primary `.safetensors` file |
 | `--cache-dir PATH` | Parent for the shared Hugging Face download transport cache | Flare model cache |
 | `--token-file PATH` | File containing a Hub access token (must exist and be non-empty when passed) | `HF_TOKEN`, then `$HF_TOKEN_PATH` / `$HF_HOME/token` / `~/.cache/huggingface/token` when present, otherwise unauthenticated |
@@ -935,6 +955,22 @@ Online acquisition uses the shared Hugging Face transport tree described under
 deployments in the Flare model cache. Repository snapshots are hardlinks into the
 shared blob store, so resolved core files are directly readable and identical
 bytes are stored once. The returned core is a leased Flare cache entry.
+
+For payload-format cores with an unknown signing key, `flare run` and
+`flare download` fetch `publisher.json` from the resolved repository commit and
+verify the signed catalog before requesting import. The terminal disclosure shows
+the fingerprint, namespace, profile URL, publisher identity status, and license.
+Type the exact namespace to import the public profile and resume acquisition. Empty or mismatched
+input cancels import. Unattended acquisition requires an explicit public profile
+through `--publisher-keys PATH`; execution-approval flags do not import keys.
+
+Imported profiles are stored in the trust file's `imported` list, separately from
+execution approvals in `trusted`, and are available to the CLI and desktop client
+when they use the same trust file. Import neither confirms publisher identity nor
+accepts model execution or license terms. `flare run` still requires its separate
+first-use acceptance, and online loads still enforce publisher revocation.
+Existing trust files without `imported` remain readable; binaries that reject
+unknown trust-file fields require a separate trust file after profiles are imported.
 
 When a file is absent from a snapshot, Flare resolves its Hub ETag and size and
 checks them against the blob namespace for that endpoint and repository.
@@ -1311,12 +1347,12 @@ of the core filename and `--served-model-name`. Conflicting concurrency values
 for matching names are rejected unless `--max-concurrency` supplies the value.
 Configured concurrency must fit the core's prepared capacities.
 
-`[publishing]`, `[preparation]`, `defaults.model`, image concurrency, speculative
-graph preparation settings, and the checkpoint, kernel, staging, and toolkit paths
-are preparation settings that native serving does not read. `flare run` requires a core; it does not interpret
-an Ignition recipe alias as a prepared core. `paths.hub_cache` selects only
-the user Hugging Face cache that acquisition reads read-only; it does not select
-prepared-core transport staging or the model cache.
+`[publishing]`, `[preparation]`, `defaults.model`, and the checkpoint, kernel,
+staging, and toolkit paths are preparation settings that native serving does not
+read. `flare run` requires a core; it does not interpret an Ignition recipe
+alias as a prepared core. `paths.hub_cache` selects only the user Hugging Face
+cache that acquisition reads read-only; it does not select prepared-core
+transport staging or the model cache.
 
 Each Orbit node reads its own host configuration when its rank starts; saved group
 options and explicit flags take precedence. `--config` on the controller selects
@@ -1334,14 +1370,10 @@ api_key = ""                      # Empty: no authentication.
 [defaults]
 model = "qwen3.8-flash"
 max_concurrency = 4
-# image_concurrency = 4           # Active image requests; at most max_concurrency.
-# speculative_method = "mtp"      # Flash Next also supports dflash2.
 
 [preparation]
-# force_moe_decode_a16 = false    # Qwen Flash NVFP4: A16 decode/verify, calibrated A4 prefill.
 # compile_workers = 24           # Optional CPU process budget per host.
 # autotune_effort = "default"     # off, default, audit.
-# collective_tuning = "static"    # static, runtime; omitted uses the recipe default.
 # checkpoint_token_file = "~/.config/flare/agent.token"  # Shared token for multi-host preparation.
 
 [memory]
@@ -1352,6 +1384,7 @@ memory = ""                      # Warm checkpoints and CPU inputs; empty or 0: 
 drain_on_shutdown = "off"         # Pooled DRAM persistence: on, off, or a duration.
 disk_limit = ""                  # Empty: 10% of free disk space when disk retention is enabled.
 max_age = "off"                  # Expire host records by time since last use: off or a duration.
+compression = "off"              # Lossless checkpoint compression: off, cpu, or gpu.
 
 [models."qwen3.8-flash"]          # Per-model overrides of [defaults].
 max_concurrency = 2
@@ -1365,24 +1398,18 @@ export_staging = ""               # Rank files an export assembles from; empty: 
 cuda = "/opt/cuda"                # Explicit CUDA toolkit directory for native builds.
 ```
 
-Ignition rejects any section or key outside its schema. Native Flare ignores
-keys it does not use, except in `[prefix_cache]`, where it accepts only `memory`,
-`disk_limit`, `drain_on_shutdown`, and `max_age`.
+Ignition keeps the configuration file schema static and host-oriented, and
+rejects any section or key outside it. `[defaults]` accepts `model` and
+`max_concurrency`; `[models.<alias>]` accepts `max_concurrency`; `[preparation]`
+accepts `compile_workers`, `autotune_effort`, and `checkpoint_token_file`.
+Recipe preparation options—including image concurrency, speculation method,
+token capacity, graph budget, quantization, and layout flags—are controlled by
+the recipe's `RecipeParameters` defaults and explicit command-line flags rather
+than configuration-file keys. Native Flare ignores keys it does not use, except
+in `[prefix_cache]`, where it accepts only `memory`, `disk_limit`,
+`drain_on_shutdown`, `max_age`, and `compression`.
 
 `[models.<alias>]` overrides `[defaults]`; flags override both.
-Both sections accept `speculative_token_capacity`, overridden during preparation
-by `--speculative-token-capacity`. Omitting it uses the recipe declaration when
-supplied: Muse Spark declares 32 target rows, Inkling 2 Mini declares 64, and
-every other speculative recipe except Gemma 4 declares 128.
-Gemma 4 derives the larger of padded concurrency and draft count plus one,
-giving six rows at its defaults.
-Both sections also accept positive integer `speculative_graph_budget`, overridden
-by `--speculative-graph-budget`. Packed recipes declare 64 round graphs.
-The `[defaults]` graph budget applies only to active packed adaptive learned
-speculation; unsupported recipes, `--no-mtp`, and zero draft depth ignore it.
-An explicit flag or model-specific graph budget rejects those incompatible modes.
-Neither capacity setting changes the graphs in an already exported core;
-native exact and maximum verification budgets select only captured capacities.
 
 Default request parameters, meaning the values a request receives for fields
 it does not set, such as thinking, reasoning effort, sampling, and output
@@ -1422,7 +1449,7 @@ Configuration assigns each decision to one owner:
 | Checkpoint and revision | `MODEL`, including a local directory or `org/name@revision` |
 | GPUs and TP size | `--gpus`; rank count follows the selected list |
 | Concurrent requests | `--max-concurrency` |
-| Active image requests and feature slots | `--image-concurrency`, then model/default configuration, otherwise `min(4, max_concurrency)` for vision recipes |
+| Active image requests and feature slots | `--image-concurrency`, otherwise `min(4, max_concurrency)` for vision recipes |
 | Listener | Ignition and native Flare `--host` and `--port` |
 | Context limit | Checkpoint maximum; admission still requires sufficient shared cache capacity |
 | KV pages and GPU prefix-cache rows | Derived from available memory, graph cost, and concurrency |
@@ -1436,7 +1463,6 @@ Configuration assigns each decision to one owner:
 | Weight format, KV precision, page geometry, kernel plans | Checkpoint metadata and recipe preparation |
 | Queue, frontend workers, event capacity, body limit | Concurrency and recipe image limits |
 | Compiler workers | Automatic memory-bounded sizing; `[preparation] compile_workers` or `--compile-workers` overrides |
-| Collective selection | `--collective-tuning`, then `[preparation] collective_tuning`, otherwise the recipe default (`static`) |
 | Kernel search effort | `--autotune-effort`, then `[preparation] autotune_effort`, otherwise `default` |
 | Local tuning replicas | `--tuning-gpus`; independent of serving TP size |
 | CUDA toolkit | `[paths] cuda`, otherwise native build libraries discover the system toolkit |
@@ -1559,7 +1585,8 @@ sampling defaults and request ranges, and per-rank fixed memory and graph counts
 
 The command verifies the signed index using embedded publisher profiles, profiles
 provided with `--publisher-keys` (development cores default to
-`~/.config/flare/development-publisher.json`), and remembered trust-store keys.
+`~/.config/flare/development-publisher.json`), and imported or accepted trust-store
+keys.
 It opens referenced companion files to check their layout, but reads no stored
 weights, decodes no executables, initializes no GPU, and requests no license
 acceptance. Verification uses no network access. `--rank N` selects one rank of a
@@ -1613,8 +1640,7 @@ envelope has format 4 or 6.
 
 ### 5.4 `flare doctor`
 
-Inspect Linux host configuration for multi-GPU tensor-parallel serving over
-PCIe:
+Inspect Linux host readiness for tensor-parallel serving:
 
 ```sh
 flare doctor [--gpus N[,N...]] [--json | --plain]
@@ -1630,8 +1656,7 @@ On Linux PCIe hosts, `flare doctor` verifies:
 
 - `/proc/driver/nvidia/params` sets `EnablePCIERelaxedOrderingMode: 1`,
   `EnableResizableBar: 1`, and `RegistryDwords` entries `ForceP2P=0x11`,
-  `RMForceP2PType=1`, `RMPcieP2PType=2`, `GrdmaPciTopoCheckOverride=1`, and
-  `EnableResizableBar=1`.
+  `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`, and `GrdmaPciTopoCheckOverride=1`.
 - IOMMU is `off` (no active IOMMU groups for the selected GPUs) or in
   passthrough mode (`identity` in `/sys/bus/pci/devices/<bdf>/iommu_group/type`,
   falling back to kernel command-line flags when `type` is absent).
@@ -1641,12 +1666,42 @@ On Linux PCIe hosts, `flare doctor` verifies:
   connecting the selected GPUs (from their lowest common ancestor downward).
   Reading PCIe extended configuration space from
   `/sys/bus/pci/devices/<bdf>/config` requires root (`CAP_SYS_ADMIN`); without
-  it, ACS is reported as `unverified` with a hint to run `sudo flare doctor`.
+  it, ACS is reported as `unverified` and its remediation suggests running
+  `sudo flare doctor`.
 
-`--json` prints the structured report; `--plain` disables terminal styling and
-conflicts with `--json`. The command exits zero when no check fails and
-non-zero when one or more checks fail. On non-Linux hosts, the command reports
-the checks as not applicable and exits zero.
+On Linux GB10 and RTX Spark N1X hosts, `flare doctor` checks the local
+ConnectX-7 fabric for multi-host serving. `--gpus` does not affect this host
+check. PCIe tuning checks are not applicable when exactly one GPU is selected
+on these hosts and are unverified when no GPU is selected or detected.
+
+- PCI identifies the ConnectX-7 physical function (`15b3:1021`) even if its
+  RDMA driver has not bound. The fabric check is not applicable when the
+  adapter is absent.
+- The report uses serving's RoCEv2 GID index and lists the selected
+  ConnectX-7 devices, interface names, IPv4 prefixes, and observed MTUs.
+  One active device with an assigned IPv4 address and RoCEv2 GID is
+  sufficient. The report identifies active devices skipped by discovery.
+- The check warns if there is no driver, active link, or usable IPv4 RoCEv2
+  endpoint. It warns if the address and prefix for a selected device or its
+  MTU cannot be read. It also flags /0 and /32 prefixes, network and broadcast
+  addresses, and overlapping subnets on different interfaces. Two link-local
+  interfaces may share a subnet. Link-local IPv4 requires an LLDP-confirmed
+  direct peer.
+
+Compare the reported Ethernet MTUs with the settings on the intended peers
+and switch.
+NVIDIA's [Spark setup guide](https://build.nvidia.com/spark/connect-multiple-sparks/advance)
+uses MTU 9000 for a direct two-node link and MTU 1500 for ring and switched
+connections. Peer reachability requires a separate check.
+
+The local check passed on four Linux DGX Sparks configured as a switched
+cluster. Each host had two active interfaces on separate IPv4 /24 subnets,
+RoCEv2 GID index 3, and Ethernet MTU 9000.
+
+`--json` prints the structured report. `--plain` disables terminal styling and
+conflicts with `--json`. Check statuses are `pass`, `fail`, `warn`, `unverified`,
+and `not_applicable` in JSON. Only `fail` produces a nonzero exit status. On
+non-Linux hosts, the command reports the checks as not applicable and exits zero.
 
 ## 6. Capacity errors
 
@@ -1767,7 +1822,7 @@ Every recipe declares:
   live state per active request, and a graph-and-scratch estimate for a cold
   host;
 - a prefill chunk and the decode capacities;
-- its speculation settings, whether drafts can be copied from shared decoded history,
+- its speculation settings,
   the draft model's share of weights and pages, and its costs with speculation
   disabled;
 - image limits;
@@ -1834,13 +1889,13 @@ is an error. If the default `cores` directory does not exist and
 moving files. The CLI and desktop use the same resolution.
 
 ```sh
-flare models list [MODEL] [--json]
+flare models list [MODEL] [--json] [--offline]
 flare models inspect CORE|MODEL[@VERSION] [inspection flags]
 flare models download REPOSITORY [download flags]
 flare models select MODEL@VERSION
 flare models remove MODEL@VERSION [--clear-default]
 flare models downloads [--cache-dir PATH] [--json]
-flare models gc [--json] [--downloads [--cache-dir PATH]]
+flare models gc [--prune] [--json] [--downloads [--cache-dir PATH]]
 ```
 
 `flare models download` is an alias for `flare download`, with identical flags,
@@ -1852,11 +1907,23 @@ refuses an entry that any process leases and refuses the selected default unless
 `--clear-default` is given; it never replaces the default with another entry
 silently. `gc` runs the cache's collection pass: it removes abandoned staging
 trees, unreferenced payload objects, and unreferenced logical-resource
-containers under `blobs/legacy/`. It does
-not evict published entries, selected refs, or leased objects. A failed export
-leaves only an abandoned staging tree, which `gc` reclaims; an entry
-published under `models/` is removed only by `models remove`. There is no
+containers under `blobs/legacy/`. Without `--prune`, `gc` does not evict
+published entries, selected refs, or leased objects. A failed export leaves only
+an abandoned staging tree, which `gc` reclaims; an entry published under
+`models/` is removed only by `models remove` or `models gc --prune`. There is no
 automatic reclamation of published entries.
+
+`gc --prune` removes superseded model versions before the collection pass so
+that `gc` reclaims payload objects and legacy containers no longer referenced by
+any remaining entry. Entries whose names follow the timestamped build scheme
+(`<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`) are grouped by model
+and build (`<platform>-tp<N>[+tp<M>...]`) and ordered by timestamp and numeric
+collision ordinal (`-2`, `-3`, ...). Within each `(model, build)` group, the
+newest readable entry is retained and strictly older entries are removed.
+Entries selected as a model's default ref, leased by another process, or named
+outside the timestamped build scheme are preserved, and an unreadable entry
+never displaces a readable entry as the retained anchor. `--prune` never changes
+or clears a model's default ref.
 
 An unlocked staging tree that holds recognizable Hugging Face transport data is
 a resumable download partial, not abandoned export work. `gc` preserves it and
@@ -1972,14 +2039,17 @@ skipped and reported as active. Reclamation:
   per-file lock check; safe inactivity cannot be established. They are reported
   as unverified legacy staging.
 
-`gc --json` adds `preserved_transport_trees` to the ordinary result and, with
-`--downloads`, a `downloads` object containing `present`, `marker`,
-`acquisition_active`, `repository_refs`, `snapshot_files`, `complete_files`, `complete_bytes`,
-`partial_files`, `partial_bytes`, `active_files`, `active_bytes`,
-`quarantined_files`, `quarantined_bytes`, `adopted_files`, `adopted_bytes`,
-`retained`, `legacy_trees`,
-`legacy_bytes`, `legacy_active`, `legacy_unknown_trees`, `legacy_unverified`,
-and `retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
+`gc --json` reports `staging_trees`, `payload_objects`, `legacy_containers`, and
+`preserved_transport_trees`. With `--prune`, it adds a `pruned` object
+containing `removed`, `preserved_default`, `preserved_leased`, and
+`preserved_unrecognized`, each an array of `{model, model_key, version}`
+objects. With `--downloads`, it adds a `downloads` object containing `present`,
+`marker`, `acquisition_active`, `repository_refs`, `snapshot_files`,
+`complete_files`, `complete_bytes`, `partial_files`, `partial_bytes`,
+`active_files`, `active_bytes`, `quarantined_files`, `quarantined_bytes`,
+`adopted_files`, `adopted_bytes`, `retained`, `legacy_trees`, `legacy_bytes`,
+`legacy_active`, `legacy_unknown_trees`, `legacy_unverified`, and
+`retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
 `active_files`, and `active_bytes`.
 
 Inspection is a read-only snapshot: a transfer that starts after a missing lock
@@ -2021,6 +2091,12 @@ tensor-parallel size and serving capacities, and distinct storage figures:
 
 `list` metadata is explicitly unverified: it decodes the manifest to report
 identity, deployments, and capacities without claiming authentication.
+For downloaded versions with acquisition records, `list` checks Hugging Face
+revision metadata. It reports `installed_updated_at` for the installed commit
+and `update_available` for the tracked revision. An available update also has
+`update_commit` and `update_updated_at` when the Hub reports a date. A matching
+deployment already in the cache suppresses the offer. `--offline` skips Hub
+lookups. Dates and uncompleted update checks are reported as unavailable.
 `inspect` resolves `MODEL[@VERSION]` to the selected version while holding its
 lease and then runs the normal core inspection path, so
 `--json`, `--unverified`, `--publisher-keys`, `--trust-store`, `--rank`,

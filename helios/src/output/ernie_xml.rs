@@ -87,6 +87,10 @@ impl super::tagged::ToolDialect for ErnieXml {
         }
         Ok(calls)
     }
+
+    fn parse_eos(_body: &str, _tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Err("unterminated ERNIE XML tool call".into())
+    }
 }
 
 #[cfg(test)]

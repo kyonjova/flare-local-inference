@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser, builder::Typ
 use flare_helios::{
     engram::Storage,
     offload::{
-        PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
+        KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
     runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit},
@@ -47,7 +47,7 @@ pub enum Command {
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
     Inspect(Inspect),
-    /// Check Linux host PCIe, NVIDIA driver, IOMMU, and ACS settings for TP>1 serving.
+    /// Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
     Doctor(Doctor),
     #[command(hide = true)]
     HardwareRevision {
@@ -71,6 +71,33 @@ pub enum Command {
     },
     /// List, inspect, and manage locally prepared models.
     Models(CacheArgs),
+    /// Monitor live Parallax expert-movement and persistent-worker telemetry.
+    #[command(alias = "worker")]
+    Parallax(ParallaxArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ParallaxArgs {
+    /// Serving base URL to poll.
+    #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:8000")]
+    pub url: String,
+
+    /// Polling interval in milliseconds (100..=10000).
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 500,
+        value_parser = clap::value_parser!(u64).range(100..=10_000)
+    )]
+    pub interval_ms: u64,
+
+    /// Print one JSON telemetry snapshot to stdout instead of opening the live dashboard.
+    #[arg(long, conflicts_with = "plain")]
+    pub json: bool,
+
+    /// Print one plain-text telemetry summary instead of opening the live dashboard.
+    #[arg(long)]
+    pub plain: bool,
 }
 
 #[derive(Debug, Args)]
@@ -119,6 +146,10 @@ pub struct CacheList {
     /// Print the listing as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// List the cache without checking Hugging Face for revision dates or updates.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -152,6 +183,10 @@ pub struct CacheDownloads {
 
 #[derive(Debug, Args)]
 pub struct CacheGc {
+    /// Remove non-latest model versions per build before collecting unused storage.
+    #[arg(long)]
+    pub prune: bool,
+
     /// Print the cleanup results as JSON.
     #[arg(long)]
     pub json: bool,
@@ -172,7 +207,7 @@ pub struct CacheGc {
 
 #[derive(Debug, Args, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HubOptions {
-    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, or gb300.
+    /// Hub revision; uses the model origin when cached, otherwise detects the GPU's platform.
     #[arg(long, value_name = "REVISION", help_heading = "Download options")]
     pub revision: Option<String>,
 
@@ -318,6 +353,7 @@ pub struct Download {
     pub gpus: Vec<i32>,
 
     /// Additional publisher verification profiles (JSON); repeatable.
+    /// Interactive acquisition can review and import a profile from the repository.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
     pub publisher_keys: Vec<PathBuf>,
 
@@ -846,6 +882,7 @@ pub struct Run {
 pub struct ServingOptions {
     /// Additional publisher verification profiles (JSON); does not grant execution trust.
     /// Development cores default to ~/.config/flare/development-publisher.json.
+    /// Interactive acquisition can review and import a profile from the repository.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
     pub publisher_keys: Vec<PathBuf>,
     /// Verify stored allocation and table ranges before loading model GPU resources.
@@ -937,6 +974,11 @@ pub struct ServingOptions {
     )]
     pub no_embedding_table_resident_scales: bool,
 
+    /// Disable advisory host row-cache warming from graph-published lookahead mailboxes
+    /// [default: enabled for disk tables with a row cache when the core declares prefetch mailboxes].
+    #[arg(long, help_heading = "Serving options")]
+    pub no_embedding_table_prefetch: bool,
+
     /// Disk workers per embedding table; shares a fixed I/O budget [default: 4 on Windows, 1 elsewhere].
     #[arg(long, value_name = "N", help_heading = "Advanced serving options",
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
@@ -945,22 +987,6 @@ pub struct ServingOptions {
     /// Maximum drafts per round; 0 disables speculation [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
-
-    /// Augment learned drafts with shared decoded history; requires prepared history inputs.
-    #[arg(
-        long,
-        overrides_with = "no_history_drafts",
-        help_heading = "Speculation options"
-    )]
-    pub history_drafts: bool,
-
-    /// Disable shared decoded history proposals.
-    #[arg(
-        long,
-        overrides_with = "history_drafts",
-        help_heading = "Speculation options"
-    )]
-    pub no_history_drafts: bool,
 
     /// Advanced: fix the total verification-row budget, including pending inputs, using
     /// one exact captured packed graph per batch [default: adaptive within captured capacities].
@@ -999,6 +1025,14 @@ pub struct ServingOptions {
     #[arg(long, value_name = "ALPHA", value_parser = verification_alpha,
         help_heading = "Advanced speculation options")]
     pub mtp_adaptive_verification_alpha: Option<f64>,
+
+    /// Compress prefix checkpoints at the VRAM <-> DRAM boundary on CPU (`ZKV1`) or GPU (`GKV1`) [default: prefix_cache.compression, else off].
+    #[arg(
+        long,
+        value_name = "cpu|gpu|off",
+        help_heading = "Prefix cache options"
+    )]
+    pub lossless_kv_compression: Option<KvCompression>,
 
     /// Warm host memory for prefix checkpoints and prepared inputs, e.g. 16G; 0 disables warm retention.
     /// Automatic intake is additional when memory or disk is enabled [default: prefix_cache.memory, else 0].
@@ -1119,6 +1153,9 @@ impl ServingOptions {
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
         }
+        if let Some(mode) = self.lossless_kv_compression {
+            options.extend(["--lossless-kv-compression".into(), mode.to_string()]);
+        }
         if self.verify_weights {
             options.push("--verify-weights".into());
         }
@@ -1127,12 +1164,6 @@ impl ServingOptions {
         }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
-        }
-        if self.history_drafts {
-            options.push("--history-drafts".into());
-        }
-        if self.no_history_drafts {
-            options.push("--no-history-drafts".into());
         }
         if let Some(n) = self.mtp_verification_token_budget {
             options.extend(["--mtp-verification-token-budget".into(), n.to_string()]);
@@ -1174,6 +1205,9 @@ impl ServingOptions {
         }
         if self.no_embedding_table_resident_scales {
             options.push("--no-embedding-table-resident-scales".into());
+        }
+        if self.no_embedding_table_prefetch {
+            options.push("--no-embedding-table-prefetch".into());
         }
         // Every rank keeps its own records under its host's directory; rank zero's store drives
         // all of them, so every rank needs the same settings.
@@ -1226,16 +1260,10 @@ impl ServingOptions {
             } else {
                 None
             },
+            no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
-            history_drafts: if self.history_drafts {
-                Some(true)
-            } else if self.no_history_drafts {
-                Some(false)
-            } else {
-                None
-            },
             mtp_verification_token_budget: self
                 .mtp_verification_token_budget
                 .map(NonZeroUsize::get),
@@ -1251,6 +1279,7 @@ impl ServingOptions {
             },
             device_labels: (!self.gpus.is_empty()).then(|| self.gpus.clone()),
             prefix_cache: PrefixCacheOffload {
+                compression: self.lossless_kv_compression.unwrap_or_default(),
                 memory_bytes: self.prefix_cache_memory,
                 disk: self.prefix_cache_disk.clone(),
                 disk_limit: self.prefix_cache_disk_limit,
@@ -1631,47 +1660,10 @@ mod tests {
         assert_eq!(options.kv_cache_limit, KvCacheLimit::Memory);
         assert_eq!(options.memory_limit, None);
         assert_eq!(options.mtp_draft_tokens, None);
-        assert_eq!(options.history_drafts, None);
         assert_eq!(options.mtp_verification_token_budget, None);
         assert_eq!(options.mtp_max_verification_token_budget, None);
         assert_eq!(options.adaptive_verification, None);
         assert_eq!(options.prefix_cache, PrefixCacheOffload::default());
-    }
-
-    #[test]
-    fn history_flags_override_and_reach_remote_ranks() {
-        for (flags, expected) in [
-            (vec!["--history-drafts"], true),
-            (vec!["--no-history-drafts"], false),
-            (vec!["--history-drafts", "--no-history-drafts"], false),
-            (vec!["--no-history-drafts", "--history-drafts"], true),
-        ] {
-            let mut command = vec!["flare", "run", "model.safetensors"];
-            command.extend(flags);
-            let args = run(&command);
-            assert_eq!(args.load_options().history_drafts, Some(expected));
-            let options = args.rank_options();
-            assert!(
-                options.contains(
-                    &if expected {
-                        "--history-drafts"
-                    } else {
-                        "--no-history-drafts"
-                    }
-                    .to_owned()
-                )
-            );
-            assert!(
-                !options.contains(
-                    &if expected {
-                        "--no-history-drafts"
-                    } else {
-                        "--history-drafts"
-                    }
-                    .to_owned()
-                )
-            );
-        }
     }
 
     #[test]
@@ -1774,6 +1766,7 @@ mod tests {
         assert_eq!(
             options.prefix_cache,
             PrefixCacheOffload {
+                compression: Default::default(),
                 memory_bytes: Some(3 << 29),
                 disk: Some(PathBuf::from("prefixes")),
                 disk_limit: Some(0),
@@ -2239,6 +2232,35 @@ mod tests {
     }
 
     #[test]
+    fn codec_placement_reaches_each_rank_and_defaults_to_off() {
+        let base = ["flare", "run", "model.safetensors"];
+        assert_eq!(
+            run(&base).load_options().prefix_cache.compression,
+            KvCompression::Off
+        );
+        for name in ["cpu", "gpu", "off"] {
+            let mut argv = base.to_vec();
+            argv.extend(["--lossless-kv-compression", name]);
+            let without_tier = run(&argv).load_options().prefix_cache;
+            if name != "off" {
+                assert!(without_tier.validate_compression().is_err());
+            } else {
+                assert!(without_tier.validate_compression().is_ok());
+            }
+            argv.extend(["--prefix-cache-pool", "unix:/run/selene.sock"]);
+            let args = run(&argv);
+            assert!(args.load_options().prefix_cache.validate_compression().is_ok());
+            assert_eq!(args.rank_options(), [
+                "--lossless-kv-compression", name, "--prefix-cache-pool", "unix:/run/selene.sock",
+            ]);
+            assert_eq!(
+                args.load_options().prefix_cache.compression.to_string(),
+                name
+            );
+        }
+    }
+
+    #[test]
     fn prefix_cache_settings_reach_every_rank() {
         let args = run(&[
             "flare",
@@ -2409,6 +2431,7 @@ mod cache_cli_tests {
             "/cache",
             "list",
             "--json",
+            "--offline",
         ]);
         assert_eq!(
             list.core_cache.as_deref(),
@@ -2418,6 +2441,7 @@ mod cache_cli_tests {
             CacheCommand::List(CacheList {
                 model: None,
                 json: true,
+                offline: true,
             }) => {}
             other => panic!("unexpected list command: {other:?}"),
         }
@@ -2473,6 +2497,7 @@ mod cache_cli_tests {
             "flare",
             "models",
             "gc",
+            "--prune",
             "--json",
             "--downloads",
             "--cache-dir",
@@ -2480,15 +2505,85 @@ mod cache_cli_tests {
         ]);
         match gc.command {
             CacheCommand::Gc(CacheGc {
+                prune: true,
                 json: true,
                 downloads: true,
                 cache_dir: Some(cache_dir),
             }) => assert_eq!(cache_dir, PathBuf::from("/downloads")),
             other => panic!("unexpected gc command: {other:?}"),
         }
+        assert!(matches!(
+            parse(&["flare", "models", "gc"]).command,
+            CacheCommand::Gc(CacheGc {
+                prune: false,
+                json: false,
+                downloads: false,
+                cache_dir: None,
+            })
+        ));
         assert!(
             Cli::try_parse_from(["flare", "models", "gc", "--cache-dir", "/downloads"]).is_err(),
             "download cache selection requires --downloads"
+        );
+    }
+
+    #[test]
+    fn parallax_command_parses_flags_and_worker_alias() {
+        let default_cmd = Cli::try_parse_from(["flare", "parallax"]).unwrap();
+        match default_cmd.command {
+            Command::Parallax(args) => {
+                assert_eq!(args.url, "http://127.0.0.1:8000");
+                assert_eq!(args.interval_ms, 500);
+                assert!(!args.json);
+                assert!(!args.plain);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "flare",
+            "parallax",
+            "--url",
+            "http://127.0.0.1:9001",
+            "--interval-ms",
+            "250",
+            "--json",
+        ])
+        .unwrap();
+        match explicit.command {
+            Command::Parallax(args) => {
+                assert_eq!(args.url, "http://127.0.0.1:9001");
+                assert_eq!(args.interval_ms, 250);
+                assert!(args.json);
+                assert!(!args.plain);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let alias = Cli::try_parse_from([
+            "flare",
+            "worker",
+            "--url",
+            "http://10.0.0.2:8000",
+            "--plain",
+        ])
+        .unwrap();
+        match alias.command {
+            Command::Parallax(args) => {
+                assert_eq!(args.url, "http://10.0.0.2:8000");
+                assert!(args.plain);
+                assert!(!args.json);
+            }
+            other => panic!("unexpected alias command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["flare", "parallax", "--interval-ms", "50"]).is_err(),
+            "interval below 100ms must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["flare", "parallax", "--json", "--plain"]).is_err(),
+            "--json and --plain must conflict"
         );
     }
 }

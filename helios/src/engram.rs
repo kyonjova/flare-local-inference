@@ -46,6 +46,8 @@ pub(crate) struct Stats {
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
     disk_complete_ns: AtomicU64,
+    prefetch_rows_loaded: AtomicU64,
+    prefetch_errors: AtomicU64,
 }
 
 impl Stats {
@@ -61,7 +63,7 @@ impl Stats {
             (
                 "gather_nanoseconds_total",
                 "counter",
-                "Wall time inside embedding row gathers.",
+                "Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.",
                 &self.gather_ns,
             ),
             (
@@ -142,6 +144,18 @@ impl Stats {
                 "Cumulative worker wall time processing disk completions and copying rows, excluding completion waits.",
                 &self.disk_complete_ns,
             ),
+            (
+                "prefetch_rows_loaded_total",
+                "counter",
+                "Row-cache misses loaded from disk by advisory warming before a real gather requested them.",
+                &self.prefetch_rows_loaded,
+            ),
+            (
+                "prefetch_errors_total",
+                "counter",
+                "Disk errors ignored by advisory warming; real gathers still report storage failures.",
+                &self.prefetch_errors,
+            ),
         ] {
             let _ = writeln!(
                 text,
@@ -168,6 +182,7 @@ pub(crate) struct Table {
     pub(crate) hashes: String,
     pub(crate) event: String,
     pub(crate) request: Option<String>,
+    pub(crate) prefetch: Option<(String, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,17 +208,82 @@ pub(crate) fn staging_bytes(index: &Index, max_tokens: usize) -> Result<u64> {
     })
 }
 
+pub(crate) fn prefetch_queue_bytes(index: &Index) -> Result<u64> {
+    index.tables.iter().try_fold(0u64, |total, table| {
+        let queue = table
+            .prefetch
+            .as_ref()
+            .map_or(0u64, |&(_, cap)| cap as u64)
+            .checked_mul(std::mem::size_of::<i64>() as u64)
+            .ok_or("embedding prefetch queue exceeds the memory budget")?;
+        total
+            .checked_add(queue)
+            .ok_or_else(|| "embedding prefetch queue exceeds the memory budget".into())
+    })
+}
+
 struct Staging {
     data: PinnedHost,
     ready: PinnedHost,
     error: Mutex<Option<Error>>,
 }
+
+struct WorkerFrame<'a> {
+    data: usize,
+    data_bytes: usize,
+    ready: &'a AtomicU32,
+    error: &'a Mutex<Option<Error>>,
+}
+
 impl Staging {
-    fn signal(&self, generation: u32) {
-        unsafe { &*(self.ready.address() as *const AtomicU32) }
-            .store(generation, Ordering::Release);
+    fn worker_frame(&self, data_bytes: usize) -> WorkerFrame<'_> {
+        WorkerFrame {
+            data: self.data.address(),
+            data_bytes,
+            ready: unsafe { &*(self.ready.address() as *const AtomicU32) },
+            error: &self.error,
+        }
     }
 }
+
+impl WorkerFrame<'_> {
+    fn signal(&self, generation: u32) {
+        self.ready.store(generation, Ordering::Release);
+    }
+}
+#[derive(Clone, Copy)]
+struct AdvisoryMailbox {
+    address: usize,
+    count: usize,
+    flag: usize,
+    max_rows: usize,
+}
+
+impl AdvisoryMailbox {
+    /// Snapshot advisory row IDs published for `sequence` into `out`.
+    ///
+    /// Safety relies on the reader-thread serialization: this copy completes before
+    /// `buffers.signal(job.generation)` releases the consuming graph, and every participating
+    /// rank must retire that graph before the next submission can launch the producer and
+    /// overwrite the mapped-host mailbox. The mailbox is not separately registered in
+    /// `State::prepare`/`finish`; `CachedReader::warm` clamps every copied ID against plane
+    /// bounds and drops negatives.
+    fn snapshot(self, sequence: u64, out: &mut Vec<i64>) {
+        out.clear();
+        let ready = unsafe { &*(self.flag as *const AtomicU64) };
+        if ready.load(Ordering::Acquire) != sequence {
+            return;
+        }
+        let raw_count = unsafe { std::ptr::read_volatile(self.count as *const i64) };
+        if raw_count <= 0 {
+            return;
+        }
+        let count = (raw_count as usize).min(self.max_rows);
+        let slice = unsafe { std::slice::from_raw_parts(self.address as *const i64, count) };
+        out.extend_from_slice(slice);
+    }
+}
+
 enum Requests {
     Host(Vec<i64>),
     Device {
@@ -211,6 +291,7 @@ enum Requests {
         flag: usize,
         sequence: u64,
         rows: usize,
+        advisory: Option<AdvisoryMailbox>,
     },
 }
 impl Requests {
@@ -218,6 +299,18 @@ impl Requests {
         match self {
             Self::Host(ids) => ids.len(),
             Self::Device { rows, .. } => *rows,
+        }
+    }
+    fn is_ready(&self, cancelled: &AtomicBool) -> bool {
+        if cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        match self {
+            Self::Host(_) => true,
+            Self::Device { flag, sequence, .. } => {
+                let ready = unsafe { &*(*flag as *const AtomicU64) };
+                ready.load(Ordering::Acquire) == *sequence
+            }
         }
     }
     fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
@@ -228,6 +321,7 @@ impl Requests {
                 flag,
                 sequence,
                 rows,
+                ..
             } => {
                 let ready = unsafe { &*(flag as *const AtomicU64) };
                 while ready.load(Ordering::Acquire) != sequence {
@@ -242,11 +336,183 @@ impl Requests {
     }
 }
 const STAGING_FRAMES: usize = 2;
+/// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
+const WARM_BATCH_ROWS: usize = 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReaderAction {
+    Gather,
+    Warm,
+    WaitReady,
+    BlockRecv,
+    Exit,
+}
+
+fn next_reader_action(
+    held: &mut Option<Job>,
+    receiver: &mpsc::Receiver<Job>,
+    has_warm_work: bool,
+    cancelled: &AtomicBool,
+) -> ReaderAction {
+    if held.is_none() {
+        match receiver.try_recv() {
+            Ok(job) => *held = Some(job),
+            Err(mpsc::TryRecvError::Disconnected) => return ReaderAction::Exit,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if held
+        .as_ref()
+        .is_some_and(|job| job.requests.is_ready(cancelled))
+    {
+        return ReaderAction::Gather;
+    }
+    if has_warm_work && !cancelled.load(Ordering::Acquire) {
+        return ReaderAction::Warm;
+    }
+    if held.is_some() {
+        ReaderAction::WaitReady
+    } else {
+        ReaderAction::BlockRecv
+    }
+}
 
 struct Job {
     frame: usize,
     generation: u32,
     requests: Requests,
+}
+
+fn commit_gathered_misses(
+    reader: &mut reader::Reader,
+    buffers: &WorkerFrame<'_>,
+    stop: &AtomicBool,
+    pending_warm: &mut Vec<i64>,
+    warm_cursor: &mut usize,
+) {
+    if stop.load(Ordering::Acquire) {
+        reader.clear_pending_commit();
+        return;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.commit_misses();
+    }))
+    .is_err()
+    {
+        pending_warm.clear();
+        *warm_cursor = 0;
+        *buffers
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some("Engram reader panicked".into());
+        stop.store(true, Ordering::Release);
+    }
+}
+
+fn run_reader_worker(
+    reader: &mut reader::Reader,
+    planes: [Plane; 2],
+    prefetch_cap: usize,
+    warm_batch: usize,
+    frames: [WorkerFrame<'_>; STAGING_FRAMES],
+    receiver: &mpsc::Receiver<Job>,
+    stop: &AtomicBool,
+) {
+    let row_bytes = planes.iter().map(|plane| plane.row_bytes).sum::<usize>();
+    let warm_batch = warm_batch.max(1);
+    let mut held: Option<Job> = None;
+    let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
+    let mut warm_cursor = 0usize;
+    loop {
+        match next_reader_action(
+            &mut held,
+            receiver,
+            warm_cursor < pending_warm.len(),
+            stop,
+        ) {
+            ReaderAction::Gather => {
+                let job = held.take().unwrap();
+                // Any unconsumed advisory tail from the previous step is superseded.
+                pending_warm.clear();
+                warm_cursor = 0;
+                // Each frame stays owned until every rank retires its consuming graph.
+                // The reader alone writes its data before publishing the ready flag.
+                let buffers = &frames[job.frame];
+                let advisory = match job.requests {
+                    Requests::Device {
+                        sequence,
+                        advisory: Some(mailbox),
+                        ..
+                    } if prefetch_cap != 0 => Some((sequence, mailbox)),
+                    _ => None,
+                };
+                let output_bytes = job.requests.rows() * row_bytes;
+                assert!(output_bytes <= buffers.data_bytes);
+                let output = unsafe {
+                    std::slice::from_raw_parts_mut(buffers.data as *mut u8, output_bytes)
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if stop.load(Ordering::Acquire) {
+                        return Err("n-gram request cancelled".into());
+                    }
+                    let ids = job.requests.read(stop)?;
+                    reader.gather_into_output(&planes, &ids, output)
+                }))
+                .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+                let has_pending_misses = match result {
+                    Ok(pending) => {
+                        if let Some((sequence, mailbox)) = advisory {
+                            // Copy advisory IDs before the consuming graph can
+                            // advance and overwrite the mailbox.
+                            mailbox.snapshot(sequence, &mut pending_warm);
+                        }
+                        pending
+                    }
+                    Err(error) => {
+                        output.fill(0);
+                        *buffers
+                            .error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                        stop.store(true, Ordering::Release);
+                        false
+                    }
+                };
+                // Release failed reads too, so shutdown can drain the graph.
+                buffers.signal(job.generation);
+                if has_pending_misses {
+                    commit_gathered_misses(
+                        reader,
+                        buffers,
+                        stop,
+                        &mut pending_warm,
+                        &mut warm_cursor,
+                    );
+                }
+            }
+            ReaderAction::Warm => {
+                let end = (warm_cursor + warm_batch).min(pending_warm.len());
+                // Advisory warming is best-effort and never poisons a staging frame.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reader.warm(&planes, &pending_warm[warm_cursor..end])
+                }));
+                warm_cursor = end;
+                if warm_cursor >= pending_warm.len() {
+                    pending_warm.clear();
+                    warm_cursor = 0;
+                }
+            }
+            ReaderAction::WaitReady => {
+                std::hint::spin_loop();
+            }
+            ReaderAction::BlockRecv => match receiver.recv() {
+                Ok(job) => held = Some(job),
+                Err(_) => break,
+            },
+            ReaderAction::Exit => break,
+        }
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct State {
@@ -345,6 +611,7 @@ impl Shared {
         cache_bytes: u64,
         workers: usize,
         resident_scales: bool,
+        prefetch: bool,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -379,7 +646,16 @@ impl Shared {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(index, readers, ranks, max_tokens, context, device, stats)
+        Self::with_readers(
+            index,
+            readers,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            stats,
+            prefetch,
+        )
     }
 
     fn with_readers(
@@ -390,6 +666,7 @@ impl Shared {
         context: usize,
         device: i32,
         stats: Arc<Stats>,
+        prefetch: bool,
     ) -> Result<Arc<Self>> {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
@@ -414,38 +691,29 @@ impl Shared {
             let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
             let buffers = staging.clone();
             let planes = table.planes;
-            let row_bytes = planes.iter().map(|p| p.row_bytes).sum::<usize>();
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
+            let prefetch_cap = if prefetch {
+                table.prefetch.as_ref().map_or(0, |&(_, cap)| cap)
+            } else {
+                0
+            };
+            let warm_batch = WARM_BATCH_ROWS
+                .min(max_tokens.saturating_mul(table.heads))
+                .max(1);
             let worker = thread::Builder::new()
                 .name(format!("flare-{}", table.event))
                 .spawn(move || {
-                    while let Ok(job) = receiver.recv() {
-                        // Each frame stays owned until every rank retires its consuming graph.
-                        // The reader alone writes its data before publishing the ready flag.
-                        let buffers = &buffers[job.frame];
-                        let output = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                buffers.data.address() as *mut u8,
-                                job.requests.rows() * row_bytes,
-                            )
-                        };
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if stop.load(Ordering::Acquire) {
-                                return Err("n-gram request cancelled".into());
-                            }
-                            let ids = job.requests.read(&stop)?;
-                            reader.gather(&planes, &ids, output)
-                        }))
-                        .unwrap_or_else(|_| Err("Engram reader panicked".into()));
-                        if let Err(error) = result {
-                            output.fill(0);
-                            *buffers.error.lock().unwrap() = Some(error);
-                            stop.store(true, Ordering::Release);
-                        }
-                        // Release failed reads too, so graph shutdown can drain before reporting the error.
-                        buffers.signal(job.generation);
-                    }
+                    let frames = std::array::from_fn(|i| buffers[i].worker_frame(staging_bytes));
+                    run_reader_worker(
+                        &mut reader,
+                        planes,
+                        prefetch_cap,
+                        warm_batch,
+                        frames,
+                        &receiver,
+                        &stop,
+                    );
                 })
                 .map_err(|e| format!("start Engram reader: {e}"))?;
             layers.push(Layer {
@@ -557,6 +825,7 @@ struct Transfer {
     scales: usize,
     event: usize,
     request: Option<(usize, usize)>,
+    prefetch: Option<AdvisoryMailbox>,
 }
 pub(crate) struct Transfers {
     binding: Binding,
@@ -585,13 +854,49 @@ impl Transfers {
             {
                 *flag = stream.mapped_address(&staging.ready)?;
             }
+            let resolve_mailbox = |name: &str| -> Result<(usize, usize)> {
+                let buffer = manifest.buffer(name)?;
+                let address = stream.host_address(buffer.address, buffer.nbytes)?;
+                Ok((address, buffer.nbytes))
+            };
             let request = table
                 .request
-                .as_ref()
+                .as_deref()
                 .map(|name| {
-                    let buffer = manifest.buffer(name)?;
-                    let address = stream.host_address(buffer.address, buffer.nbytes)?;
-                    Ok::<_, Error>((address, address + buffer.nbytes - 8))
+                    let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = binding
+                        .shared
+                        .max_tokens
+                        .checked_mul(table.heads)
+                        .and_then(|rows| rows.checked_add(1))
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram request mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err("n-gram request mailbox is smaller than staged capacity".into());
+                    }
+                    Ok::<_, Error>((address, address + nbytes - 8))
+                })
+                .transpose()?;
+            let prefetch = table
+                .prefetch
+                .as_ref()
+                .map(|(name, max_rows)| {
+                    let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = max_rows
+                        .checked_add(2)
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err(
+                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
+                        );
+                    }
+                    Ok::<_, Error>(AdvisoryMailbox {
+                        address,
+                        count: address + nbytes - 16,
+                        flag: address + nbytes - 8,
+                        max_rows: *max_rows,
+                    })
                 })
                 .transpose()?;
             layers.push(Transfer {
@@ -601,6 +906,7 @@ impl Transfers {
                 scales: manifest.buffer(&table.scales)?.address,
                 event: binding.events[i],
                 request,
+                prefetch,
             });
         }
         Ok(Self { binding, layers })
@@ -654,6 +960,7 @@ impl Transfers {
                     flag,
                     sequence,
                     rows: tokens * heads,
+                    advisory: transfer.prefetch,
                 }
             } else {
                 let upload = uploads
@@ -743,6 +1050,7 @@ mod tests {
                 Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 }],
             heads: 4, weights: "weights".into(), scales: "scales".into(),
             hashes: "hashes".into(), event: "ready".into(), request: None,
+            prefetch: None,
         };
         let index = Index { tables: vec![table.clone(), table] };
         assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
@@ -797,6 +1105,7 @@ mod tests {
             flag: &flag as *const AtomicU64 as usize,
             sequence: 7,
             rows: ids.len(),
+            advisory: None,
         };
         thread::scope(|scope| {
             let worker = scope.spawn(|| request().read(&cancelled));
@@ -806,5 +1115,536 @@ mod tests {
         flag.store(0, Ordering::Release);
         cancelled.store(true, Ordering::Release);
         assert!(request().read(&cancelled).is_err());
+    }
+
+    #[test]
+    fn advisory_mailbox_snapshot_validates_sequence_and_clamps_row_count() {
+        let storage = [11i64, 22, 33, 44, 3, 9];
+        let mailbox = AdvisoryMailbox {
+            address: storage.as_ptr() as usize,
+            count: unsafe { storage.as_ptr().add(4) } as usize,
+            flag: unsafe { storage.as_ptr().add(5) } as usize,
+            max_rows: 4,
+        };
+        let mut out = vec![99];
+        // Mismatched sequence yields empty snapshot.
+        mailbox.snapshot(8, &mut out);
+        assert!(out.is_empty());
+        // Matching sequence copies exact count.
+        mailbox.snapshot(9, &mut out);
+        assert_eq!(out, vec![11, 22, 33]);
+        // Excessive count is clamped to max_rows.
+        unsafe { std::ptr::write_volatile(mailbox.count as *mut i64, 999) };
+        mailbox.snapshot(9, &mut out);
+        assert_eq!(out, vec![11, 22, 33, 44]);
+        // Non-positive count yields empty snapshot.
+        unsafe { std::ptr::write_volatile(mailbox.count as *mut i64, 0) };
+        mailbox.snapshot(9, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reader_action_prefers_ready_or_cancelled_gather_over_advisory_warming() {
+        let ids = [3i64, 7];
+        let flag = AtomicU64::new(0);
+        let cancelled = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+        let mut held = None;
+
+        // Idle with advisory work warms immediately.
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, true, &cancelled),
+            ReaderAction::Warm
+        );
+        // Enqueue an unpublished device job: reader holds it and yields to warming.
+        sender
+            .send(Job {
+                frame: 0,
+                generation: 1,
+                requests: Requests::Device {
+                    address: ids.as_ptr() as usize,
+                    flag: &flag as *const AtomicU64 as usize,
+                    sequence: 5,
+                    rows: ids.len(),
+                    advisory: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, true, &cancelled),
+            ReaderAction::Warm
+        );
+        assert!(held.is_some());
+        // Once published, the held gather immediately outranks warming.
+        flag.store(5, Ordering::Release);
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, true, &cancelled),
+            ReaderAction::Gather
+        );
+        held = None;
+
+        // An unpublished held job must still yield Gather when cancelled so its frame releases.
+        flag.store(0, Ordering::Release);
+        sender
+            .send(Job {
+                frame: 1,
+                generation: 2,
+                requests: Requests::Device {
+                    address: ids.as_ptr() as usize,
+                    flag: &flag as *const AtomicU64 as usize,
+                    sequence: 6,
+                    rows: ids.len(),
+                    advisory: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, false, &cancelled),
+            ReaderAction::WaitReady
+        );
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, true, &cancelled),
+            ReaderAction::Gather
+        );
+        held = None;
+        // Disconnecting with nothing held exits cleanly.
+        drop(sender);
+        assert_eq!(
+            next_reader_action(&mut held, &receiver, true, &cancelled),
+            ReaderAction::Exit
+        );
+    }
+
+    #[test]
+    fn deferred_commit_populates_output_before_cache_insertion() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-deferred-{}.bin",
+            std::process::id()
+        ));
+        let rows = 64;
+        let bytes: Vec<u8> = (0..rows * (80 + 10))
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: 0,
+                nbytes: rows * 80,
+                row_bytes: 80,
+            },
+            Plane {
+                file: 0,
+                offset: (rows * 80) as u64,
+                nbytes: rows * 10,
+                row_bytes: 10,
+            },
+        ];
+        let stats = Arc::new(Stats::default());
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            4096,
+            16,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut reference = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+        let ids = [3i64, 17, 3, -1];
+        let mut output = vec![0xa5u8; ids.len() * 90];
+        let pending = reader
+            .gather_into_output(&planes, &ids, &mut output)
+            .unwrap();
+        assert!(pending);
+        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
+        let gather_ns_before_commit = stats.gather_ns.load(Ordering::Relaxed);
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
+        let mut ref_output = vec![0x3cu8; ids.len() * 90];
+        reference.gather(&planes, &ids, &mut ref_output).unwrap();
+        assert_eq!(output, ref_output);
+        drop(reference);
+        assert_eq!(&output[..80], &bytes[3 * 80..4 * 80]);
+        assert_eq!(&output[80..160], &bytes[17 * 80..18 * 80]);
+        assert_eq!(&output[160..240], &bytes[3 * 80..4 * 80]);
+        assert_eq!(&output[240..320], &[0u8; 80]);
+        assert_eq!(&output[320..330], &bytes[rows * 80 + 3 * 10..rows * 80 + 4 * 10]);
+        assert_eq!(&output[330..340], &bytes[rows * 80 + 17 * 10..rows * 80 + 18 * 10]);
+        assert_eq!(&output[340..350], &bytes[rows * 80 + 3 * 10..rows * 80 + 4 * 10]);
+        assert_eq!(&output[350..360], &[0u8; 10]);
+
+        reader.commit_misses();
+        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.gather_ns.load(Ordering::Relaxed),
+            gather_ns_before_commit
+        );
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 2);
+        #[cfg(feature = "server")]
+        {
+            let mut rendered = String::new();
+            stats.render(&mut rendered);
+            assert!(rendered.contains(
+                "# HELP flare_engram_gather_nanoseconds_total Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion."
+            ));
+        }
+
+        let reads_after_first = stats.disk_reads.load(Ordering::Relaxed);
+        let mut second = vec![0x5au8; ids.len() * 90];
+        assert!(
+            !reader
+                .gather_into_output(&planes, &ids, &mut second)
+                .unwrap()
+        );
+        assert_eq!(second, output);
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads_after_first);
+
+        // Overflow the bounded 4-way sets across batches to verify batched added/evicted counts.
+        let capacity = stats.capacity_rows.load(Ordering::Relaxed) as usize;
+        assert!(capacity > 0 && capacity < rows);
+        let mut sweep_out = vec![0u8; 16 * 90];
+        for chunk in (0..rows as i64).collect::<Vec<_>>().chunks(16) {
+            if reader
+                .gather_into_output(&planes, chunk, &mut sweep_out[..chunk.len() * 90])
+                .unwrap()
+            {
+                reader.commit_misses();
+            }
+        }
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), capacity as u64);
+        assert!(stats.evictions.load(Ordering::Relaxed) > 0);
+        drop(reader);
+
+        let mut uncached = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            16,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut padding_only = vec![0xffu8; 90];
+        assert!(
+            !uncached
+                .gather_into_output(&planes, &[-1], &mut padding_only)
+                .unwrap()
+        );
+        assert_eq!(padding_only, vec![0u8; 90]);
+        let mut uncached_out = vec![0u8; ids.len() * 90];
+        assert!(
+            !uncached
+                .gather_into_output(&planes, &ids, &mut uncached_out)
+                .unwrap()
+        );
+        assert_eq!(uncached_out, output);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pending_commit_clears_across_validation_errors_disk_errors_and_warming() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-pending-commit-{}.bin",
+            std::process::id()
+        ));
+        let rows = 64;
+        let bytes: Vec<u8> = (0..rows * 90)
+            .map(|i| ((i * 19 + 11) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: 0,
+                nbytes: rows * 80,
+                row_bytes: 80,
+            },
+            Plane {
+                file: 0,
+                offset: (rows * 80) as u64,
+                nbytes: rows * 10,
+                row_bytes: 10,
+            },
+        ];
+        let stats = Arc::new(Stats::default());
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            4,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // 1. Staging size mismatch in Reader::gather_into_output clears prior pending_commit.
+        let mut out = vec![0u8; 2 * 90];
+        assert!(reader.gather_into_output(&planes, &[3, 17], &mut out).unwrap());
+        assert!(reader.gather_into_output(&planes, &[3], &mut out).is_err());
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
+
+        // 2. Out-of-range row ID in Reader::gather_into_output clears prior pending_commit.
+        assert!(reader.gather_into_output(&planes, &[3, 17], &mut out).unwrap());
+        let mut one = vec![0u8; 90];
+        assert!(
+            reader
+                .gather_into_output(&planes, &[rows as i64], &mut one)
+                .is_err()
+        );
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
+
+        // 3. Workspace max_rows overflow in CachedReader::gather_into_output clears prior pending_commit.
+        assert!(reader.gather_into_output(&planes, &[3, 17], &mut out).unwrap());
+        let mut five = vec![0u8; 5 * 90];
+        assert!(
+            reader
+                .gather_into_output(&planes, &[1, 2, 3, 4, 5], &mut five)
+                .is_err()
+        );
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
+
+        // 4. Advisory warm (including multi-chunk batches past max_rows) clears prior
+        // uncommitted misses and never leaves stale commit state.
+        assert!(reader.gather_into_output(&planes, &[3, 17], &mut out).unwrap());
+        assert_eq!(reader.warm(&planes, &[42, 43, 44, 45, 46]).unwrap(), 5);
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 5);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 5);
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 5);
+        let reads_before_probe = stats.disk_reads.load(Ordering::Relaxed);
+        assert!(!reader.gather_into_output(&planes, &[42, 46], &mut out).unwrap());
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads_before_probe);
+        assert!(reader.gather_into_output(&planes, &[3], &mut one).unwrap());
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 6);
+
+        // 5. Disk read failures in gather_into_output and warm clear pending state so
+        // truncated bytes never enter RowCache.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(reader.gather_into_output(&planes, &[25], &mut one).is_err());
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 6);
+        assert!(reader.warm(&planes, &[26]).is_err());
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 6);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn worker_catches_commit_panic_and_drains_pipelined_frame_or_skips_on_stop() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-commit-panic-{}.bin",
+            std::process::id()
+        ));
+        let rows = 64;
+        let bytes: Vec<u8> = (0..rows * 90)
+            .map(|i| ((i * 37 + 5) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: 0,
+                nbytes: rows * 80,
+                row_bytes: 80,
+            },
+            Plane {
+                file: 0,
+                offset: (rows * 80) as u64,
+                nbytes: rows * 10,
+                row_bytes: 10,
+            },
+        ];
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+
+        // Teardown path: when `stop` is already set after staging, `commit_gathered_misses`
+        // skips `commit_misses` (even if `RowCache` payload is truncated) and clears state.
+        let teardown_stats = Arc::new(Stats::default());
+        let mut teardown_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            8,
+            teardown_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut staged = vec![0u8; 2 * 90];
+        assert!(
+            teardown_reader
+                .gather_into_output(&planes, &[3, 17], &mut staged)
+                .unwrap()
+        );
+        teardown_reader.truncate_cache_payload_for_test();
+        let teardown_ready = AtomicU32::new(0);
+        let teardown_error = Mutex::new(None);
+        let teardown_frame = WorkerFrame {
+            data: staged.as_mut_ptr() as usize,
+            data_bytes: staged.len(),
+            ready: &teardown_ready,
+            error: &teardown_error,
+        };
+        let teardown_stop = AtomicBool::new(true);
+        let mut pending_warm = vec![19i64, 23];
+        let mut warm_cursor = 0usize;
+        commit_gathered_misses(
+            &mut teardown_reader,
+            &teardown_frame,
+            &teardown_stop,
+            &mut pending_warm,
+            &mut warm_cursor,
+        );
+        assert!(teardown_error.lock().unwrap().is_none());
+        assert_eq!(teardown_stats.resident_rows.load(Ordering::Relaxed), 0);
+        teardown_reader.commit_misses();
+        assert_eq!(teardown_stats.resident_rows.load(Ordering::Relaxed), 0);
+        drop(teardown_reader);
+
+        // Worker panic path (`STAGING_FRAMES = 2`): frame 0 stages misses and signals ready = 1,
+        // then panics inside `commit_misses`. The worker must catch the panic, record the error,
+        // set `stop = true`, and release pipelined frame 1 (whose device flag is still 0) instead
+        // of unwinding and leaving frame 1 hung.
+        let worker_stats = Arc::new(Stats::default());
+        let mut worker_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            8,
+            worker_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        worker_reader.truncate_cache_payload_for_test();
+
+        let mut frame0_bytes = vec![0xa5u8; 2 * 90];
+        let mut frame1_bytes = vec![0x5au8; 2 * 90];
+        let frame0_ptr = frame0_bytes.as_mut_ptr() as usize;
+        let frame0_len = frame0_bytes.len();
+        let frame1_ptr = frame1_bytes.as_mut_ptr() as usize;
+        let frame1_len = frame1_bytes.len();
+        let ready = [AtomicU32::new(0), AtomicU32::new(0)];
+        let errors: [Mutex<Option<Error>>; STAGING_FRAMES] =
+            std::array::from_fn(|_| Mutex::new(None));
+        let stop = AtomicBool::new(false);
+
+        let frame0_ids = [3i64, 17];
+        let frame0_flag = AtomicU64::new(1);
+        let advisory_storage = [19i64, 23, 2, 1];
+        let advisory = AdvisoryMailbox {
+            address: advisory_storage.as_ptr() as usize,
+            count: unsafe { advisory_storage.as_ptr().add(2) } as usize,
+            flag: unsafe { advisory_storage.as_ptr().add(3) } as usize,
+            max_rows: 2,
+        };
+        let frame1_ids = [7i64, 11];
+        let frame1_flag = AtomicU64::new(0);
+
+        let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+        sender
+            .send(Job {
+                frame: 0,
+                generation: 1,
+                requests: Requests::Device {
+                    address: frame0_ids.as_ptr() as usize,
+                    flag: &frame0_flag as *const AtomicU64 as usize,
+                    sequence: 1,
+                    rows: frame0_ids.len(),
+                    advisory: Some(advisory),
+                },
+            })
+            .unwrap();
+        sender
+            .send(Job {
+                frame: 1,
+                generation: 2,
+                requests: Requests::Device {
+                    address: frame1_ids.as_ptr() as usize,
+                    flag: &frame1_flag as *const AtomicU64 as usize,
+                    sequence: 2,
+                    rows: frame1_ids.len(),
+                    advisory: None,
+                },
+            })
+            .unwrap();
+        drop(sender);
+
+        thread::scope(|scope| {
+            let stop_ref = &stop;
+            let frames = [
+                WorkerFrame {
+                    data: frame0_ptr,
+                    data_bytes: frame0_len,
+                    ready: &ready[0],
+                    error: &errors[0],
+                },
+                WorkerFrame {
+                    data: frame1_ptr,
+                    data_bytes: frame1_len,
+                    ready: &ready[1],
+                    error: &errors[1],
+                },
+            ];
+            let handle = scope.spawn(move || {
+                run_reader_worker(&mut worker_reader, planes, 2, 2, frames, &receiver, stop_ref);
+            });
+            handle.join().unwrap();
+        });
+
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(ready[0].load(Ordering::Acquire), 1);
+        assert_eq!(ready[1].load(Ordering::Acquire), 2);
+        assert_eq!(&frame0_bytes[..80], &bytes[3 * 80..4 * 80]);
+        assert_eq!(&frame0_bytes[80..160], &bytes[17 * 80..18 * 80]);
+        assert_eq!(frame1_bytes, vec![0u8; 2 * 90]);
+        assert!(
+            errors[0]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("panicked"))
+        );
+        assert!(
+            errors[1]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("cancelled"))
+        );
+        assert_eq!(worker_stats.prefetch_rows_loaded.load(Ordering::Relaxed), 0);
+
+        std::fs::remove_file(path).unwrap();
     }
 }

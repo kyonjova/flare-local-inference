@@ -21,7 +21,6 @@ pub use policy::{PolicyConfig, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
-pub(crate) mod decoded_history;
 mod rounds;
 #[cfg(test)]
 mod valuation;
@@ -151,7 +150,6 @@ pub struct RequestSpec {
     pub conditioning: Vec<ConditioningEvent>,
     pub max_new_tokens: u32,
     pub grammar_constrained: bool,
-    pub host_stops: bool,
     pub prompt_logprobs: bool,
     /// Reserve pages for the prompt and one page of output, then grow them while the
     /// request decodes. When pages run out the scheduler may preempt such a request:
@@ -228,7 +226,6 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub error_code: Option<i64>,
-    host_stops: bool,
     prompt_logprobs: bool,
     execution_limit: u64,
     history: PrefixHistory,
@@ -251,20 +248,26 @@ pub struct LiveRequest {
     reserved_pages: Vec<PageId>,
     max_new_tokens: u32,
     scheduled_consumed: u64,
+    /// True after a non-terminal prefill chunk skips trailing continuation layers
+    /// on a core with `GraphKind::TerminalPrefill`, until `TerminalPrefill` completes.
+    deferred_prefill: bool,
     last_use: Fence,
     pending: usize,
     terminal_snapshot_ready: bool,
     vision_patches: VecDeque<usize>,
     prefill_spans: Vec<std::ops::Range<usize>>,
-    copy_proposal: Option<speculation::CopyProposal>,
-    pub(crate) decoded_sequence: decoded_history::DecodedSequence,
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
     admission_order: u64,
+    core_parameters: crate::model::CoreParameters,
 }
 
 impl LiveRequest {
+    pub fn core_parameters(&self) -> &crate::model::CoreParameters {
+        &self.core_parameters
+    }
+
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
     }
@@ -364,17 +367,6 @@ impl LiveRequest {
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
-    pub fn copy_allowed(&self) -> bool {
-        !self.grammar_constrained && !self.host_stops
-    }
-    pub fn host_stops(&self) -> bool {
-        self.host_stops
-    }
-    pub fn copy_proposal(&self) -> Option<&speculation::CopyProposal> {
-        self.copy_proposal
-            .as_ref()
-            .filter(|p| p.consumed == self.consumed_tokens)
-    }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
     }
@@ -423,7 +415,7 @@ impl ScheduledStep {
             if self.draft_tokens == usize::MAX || self.token_capacity == 0
                 || (self.token_capacity == 1 && self.draft_tokens != 0)
                 || self.packed_token_capacity < self.batch_capacity
-                || !crate::execution::BATCH_CAPACITIES.contains(&self.batch_capacity)
+                || !(1..=REQUEST_LANES).contains(&self.batch_capacity)
                 || self.lanes.is_empty() || self.lanes.len() > self.batch_capacity
                 || self.lanes.iter().any(|lane| !(1..=self.token_capacity.min(self.draft_tokens + 1)).contains(&lane.tokens))
                 || self.lanes.iter().enumerate().any(|(i, lane)| self.lanes[..i].iter().any(|other| other.request.slot == lane.request.slot)) {
@@ -441,8 +433,7 @@ impl ScheduledStep {
             None if self.kind != GraphKind::Mixed => Ok(()),
             Some(m)
                 if self.kind == GraphKind::Mixed
-                    && self.batch_capacity >= 2
-                    && crate::execution::BATCH_CAPACITIES.contains(&self.batch_capacity)
+                    && (2..=REQUEST_LANES).contains(&self.batch_capacity)
                     && !self.lanes.is_empty()
                     && self.lanes.len() <= self.batch_capacity
                     && m.prefill_capacity >= 64
@@ -594,6 +585,7 @@ struct Slot {
 pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
+    core_parameters: crate::model::CoreParameters,
 }
 
 impl AdmissionPlan {
@@ -659,13 +651,11 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
-    speculative_catalog: [Vec<usize>; 7],
+    speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
     scored_prefill_catalog: Vec<usize>,
     mixed_catalog: Vec<(usize, usize, usize)>,
-    proposal_source: speculation::ProposalSource,
-    decoded_history: Option<decoded_history::DecodedHistory>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
     refresh: refresh::RefreshState,
@@ -709,7 +699,7 @@ impl RequestScheduler {
             return Err("invalid model scheduling capabilities".into());
         }
 
-        if !crate::execution::BATCH_CAPACITIES.contains(&limits.request_slots)
+        if !(1..=REQUEST_LANES).contains(&limits.request_slots)
             || limits.max_active > limits.request_slots
             || !(1..=REQUEST_LANES).contains(&limits.max_active)
             || limits.max_sequence_tokens == 0
@@ -760,8 +750,6 @@ impl RequestScheduler {
             terminal_prefill_catalog: Vec::new(),
             scored_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
-            proposal_source: speculation::ProposalSource::Mtp,
-            decoded_history: None,
             forecasts,
             costs: cost::ActionCosts::default(),
             refresh: refresh::RefreshState::default(),
@@ -781,7 +769,7 @@ impl RequestScheduler {
     pub fn execution_width(&self) -> usize {
         self.speculative_catalog
             .iter()
-            .flatten()
+            .flat_map(|(_, widths)| widths)
             .copied()
             .chain(self.mixed_catalog.iter().map(|(_, width, _)| *width))
             .max()
@@ -847,6 +835,10 @@ impl RequestScheduler {
         Ok(())
     }
 
+    pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
+        kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
+    }
+
     pub(super) fn terminal_prefill_window(&self) -> usize {
         if self.terminal_prefill_catalog.is_empty() {
             return 0;
@@ -869,16 +861,22 @@ impl RequestScheduler {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
-        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return GraphKind::Prefill;
-        }
         let next_stop = cut
             .unwrap_or(request.prompt_tokens)
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
         let end = (request.consumed_tokens as usize).saturating_add(work);
         let window = self.terminal_prefill_window();
-        if end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window) {
+        let needs_terminal =
+            end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
+        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
+            return if request.deferred_prefill && needs_terminal {
+                GraphKind::TerminalPrefill
+            } else {
+                GraphKind::Prefill
+            };
+        }
+        if needs_terminal {
             GraphKind::TerminalPrefill
         } else {
             GraphKind::Prefill
@@ -900,6 +898,12 @@ impl RequestScheduler {
         let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);
         if remaining == 0 {
             return false;
+        }
+        if request.deferred_prefill {
+            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                return false;
+            };
+            return self.prefill_work_through(request, max_terminal, cut) >= remaining;
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -928,9 +932,7 @@ impl RequestScheduler {
         catalog.sort_unstable();
         if catalog.windows(2).any(|s| s[0] == s[1])
             || catalog.iter().any(|&(batch, width, prefill)| {
-                batch < 2
-                    || !crate::execution::BATCH_CAPACITIES.contains(&batch)
-                    || batch > self.limits.max_active.next_power_of_two()
+                !(2..=self.limits.request_slots).contains(&batch)
                     || prefill == 0
                     || !prefill.is_multiple_of(64)
                     || prefill > self.limits.prefill_chunk_size
@@ -985,11 +987,17 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
+    pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
+        self.speculative_catalog
+            .binary_search_by_key(&batch, |&(b, _)| b)
+            .map_or(&[], |index| self.speculative_catalog[index].1.as_slice())
+    }
     fn refresh_speculative_catalog(&mut self) {
         self.speculative_catalog = speculation::graph_catalog(
+            self.costs.batches(GraphKind::Speculative),
             &self.speculative_widths,
             self.speculative_fixed_width,
-            self.limits.max_active.next_power_of_two(),
+            self.limits.request_slots,
         );
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
@@ -997,10 +1005,9 @@ impl RequestScheduler {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("speculative graphs must be selected before admission".into());
         }
-        let mut catalog: [Vec<usize>; 7] = Default::default();
+        let mut catalog: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
         for &(batch, width) in shapes {
-            if !crate::execution::BATCH_CAPACITIES.contains(&batch)
-                || batch > self.limits.max_active.next_power_of_two()
+            if !(1..=self.limits.request_slots).contains(&batch)
                 || !self.speculative_widths.contains(&width)
                 || self
                     .speculative_fixed_width
@@ -1008,103 +1015,22 @@ impl RequestScheduler {
             {
                 return Err("loaded speculative shape is outside runtime limits".into());
             }
-            let widths = &mut catalog[batch.trailing_zeros() as usize];
+            let widths = catalog.entry(batch).or_default();
             if widths.contains(&width) {
                 return Err("duplicate speculative graph shape".into());
             }
             widths.push(width);
         }
-        for widths in
-            &mut catalog[..self.limits.max_active.next_power_of_two().ilog2() as usize + 1]
-        {
+        for widths in catalog.values_mut() {
             widths.sort_unstable();
             if let Some(fixed) = self.speculative_fixed_width.filter(|fixed| widths.contains(fixed)) {
                 widths.retain(|w| *w == fixed);
             }
-            if !self.speculative_widths.is_empty() && widths.is_empty() {
-                return Err("missing speculative graph for a runtime batch capacity".into());
-            }
         }
-        self.speculative_catalog = catalog;
-        Ok(())
-    }
-    pub fn proposal_source(&mut self, source: speculation::ProposalSource) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
-            return Err("proposal source must be configured before admission".into());
+        if !self.speculative_widths.is_empty() && catalog.is_empty() {
+            return Err("missing speculative graph for a runtime batch capacity".into());
         }
-        self.proposal_source = source;
-        Ok(())
-    }
-    pub fn set_copy_proposal(
-        &mut self,
-        handle: RequestHandle,
-        proposal: speculation::CopyProposal,
-    ) -> Result<()> {
-        let vocabulary = self.capabilities.vocabulary;
-        let capacity = self.capabilities.completion_token_capacity.saturating_sub(1).min(speculation::COPY_DRAFT_CAPACITY);
-        let words = vocabulary.div_ceil(32);
-        let request = self.request_mut(handle)?;
-        if request.phase != RequestPhase::Decode
-            || request.pending != 0
-            || proposal.consumed != request.consumed_tokens
-            || proposal.count > capacity
-            || proposal.count > proposal.tokens.len()
-            || proposal.tokens[..proposal.count]
-                .iter()
-                .any(|id| *id < 0 || *id >= vocabulary as i64)
-            || proposal.tokens[proposal.count..].iter().any(|id| *id != -1)
-            || proposal.grammar_masks.len()
-                != if request.grammar_constrained {
-                    (proposal.count + 1) * words
-                } else {
-                    0
-                }
-            || proposal
-                .grammar_masks
-                .chunks(words)
-                .any(|mask| mask.iter().all(|word| *word == 0))
-            || (request.host_stops && proposal.count != 0)
-        {
-            return Err("invalid copy proposal for committed request state".into());
-        }
-        request.copy_proposal = Some(proposal);
-        Ok(())
-    }
-    pub fn enable_history_drafts(&mut self) -> Result<()> {
-        if self.submitted != Fence(0) || self.admissions != 0 {
-            return Err("decoded history must be enabled before admission".into());
-        }
-        self.decoded_history.get_or_insert_with(decoded_history::DecodedHistory::new);
-        Ok(())
-    }
-
-    pub fn history_proposal(&self, context: &[u32], maximum: usize) -> (Vec<i64>, usize) {
-        let maximum = maximum.min(self.capabilities.completion_token_capacity - 1).min(speculation::COPY_DRAFT_CAPACITY);
-        self.decoded_history.as_ref().map_or((vec![-1; maximum], 0), |history| history.lookup(context, maximum))
-    }
-
-    #[cfg(feature = "server")]
-    pub(crate) fn resume_decoded_sequence(
-        &mut self,
-        handle: RequestHandle,
-        sequence: decoded_history::DecodedSequence,
-    ) -> Result<()> {
-        let request = self.request_mut(handle)?;
-        if request.generated_tokens != 0 || request.pending != 0 {
-            return Err("decoded sequence must be restored before execution".into());
-        }
-        request.decoded_sequence = sequence;
-        Ok(())
-    }
-
-    /// Records host-forced output without changing device completion counters.
-    #[cfg(feature = "server")]
-    pub(crate) fn record_decoded_token(&mut self, handle: RequestHandle, token: u32) -> Result<()> {
-        let mut sequence = self.request(handle)?.decoded_sequence;
-        if let Some(history) = &mut self.decoded_history {
-            history.append(&mut sequence, token);
-            self.request_mut(handle)?.decoded_sequence = sequence;
-        }
+        self.speculative_catalog = catalog.into_iter().collect();
         Ok(())
     }
 
@@ -1117,6 +1043,9 @@ impl RequestScheduler {
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         // Each graph contributes at most one candidate per request slot.
         self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+        if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
+            self.refresh_speculative_catalog();
+        }
         Ok(())
     }
 
@@ -1145,11 +1074,11 @@ impl RequestScheduler {
         self.refresh.credit_ns
     }
 
-    pub fn idle(&mut self) -> Result<()> {
+    /// Verifies that no scheduled execution remains in flight when entering idle.
+    pub fn assert_idle(&self) -> Result<()> {
         if !self.submissions.is_empty() {
             return Err("idle requires no submitted execution".into());
         }
-        self.refresh.idle();
         Ok(())
     }
 
@@ -1159,9 +1088,7 @@ impl RequestScheduler {
         plan.requires_feedback || !matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative)
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                request.grammar_constrained || request.host_stops
-                    || self.proposal_source == speculation::ProposalSource::Copy
-                    || self.decoded_history.is_some()))
+                request.grammar_constrained))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
     }
@@ -1310,9 +1237,7 @@ impl RequestScheduler {
     }
 
     fn draft_pages(&self) -> usize {
-        if !self.speculative_widths.is_empty()
-            && self.proposal_source == speculation::ProposalSource::Mtp
-        {
+        if !self.speculative_widths.is_empty() {
             self.capabilities.draft_pages_per_request
         } else {
             0
@@ -1403,7 +1328,9 @@ impl RequestScheduler {
             if self.fits_next_rounds(request) {
                 continue;
             }
-            let held = request.private_pages.len() + request.reserved_pages.len();
+            let held = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
@@ -1454,16 +1381,27 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
         request.phase = RequestPhase::Finishing;
-        if request.consumed_tokens <= request.prefix_tokens || request.error_code.is_some() {
+        if request.consumed_tokens <= request.prefix_tokens
+            || request.error_code.is_some()
+            || request.deferred_prefill
+        {
             return Ok(());
         }
+        let rank = RetentionRank {
+            use_epoch: request.checkpoints.demand_epoch,
+            role: RetentionRole::Endpoint,
+            consumed_tokens: request.consumed_tokens,
+        };
+        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
         self.free_pages.extend(unused);
-        if let Some(snapshot) = self.retain_snapshot()? {
+        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
             request.phase = RequestPhase::Snapshot;
             request.accounting.terminal_since_ns.get_or_insert(now_ns);
+        } else {
+            self.stats.checkpoint_skip_storage += 1;
         }
         Ok(())
     }
@@ -1505,6 +1443,17 @@ impl RequestScheduler {
     /// Validates the request, builds its prefix history, and looks up the GPU
     /// cache without reserving anything.
     pub fn plan_admission(&mut self, spec: &RequestSpec) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters(spec, &[], &Default::default())
+    }
+
+    /// Validates the request and its resolved core parameters, builds its
+    /// salted prefix history, and looks up the GPU cache without reserving anything.
+    pub fn plan_admission_with_core_parameters(
+        &mut self,
+        spec: &RequestSpec,
+        parameters: &[crate::model::contract::CoreParameter],
+        core_parameters: &crate::model::CoreParameters,
+    ) -> Result<AdmissionPlan> {
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
@@ -1515,14 +1464,25 @@ impl RequestScheduler {
                 .len()
                 .checked_add(spec.max_new_tokens as usize)
                 .is_none_or(|count| count > self.limits.max_sequence_tokens)
+            || crate::model::contract::validate_resolved_core_parameters(
+                parameters,
+                core_parameters,
+            )
+            .is_err()
         {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Invalid,
-                "request requires a nonempty prompt, positive output limit, and bounded total tokens",
+                "request requires a nonempty prompt, positive output limit, bounded total tokens, and resolved core parameters",
             ));
         }
         self.free_slot()?;
-        let mut history = PrefixHistory::new(self.identity);
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
@@ -1531,7 +1491,11 @@ impl RequestScheduler {
         let lookup = if spec.prompt_logprobs {
             Lookup { checkpoint: None, consumed_tokens: 0, pages: Vec::new(), snapshot: None }
         } else { self.cache.lookup(&history)? };
-        Ok(AdmissionPlan { history, lookup })
+        Ok(AdmissionPlan {
+            history,
+            lookup,
+            core_parameters: core_parameters.clone(),
+        })
     }
 
     /// Recheck GPU residency while retaining a queued request's validated history.
@@ -1540,6 +1504,7 @@ impl RequestScheduler {
         Ok(AdmissionPlan {
             history: plan.history.clone(),
             lookup: self.cache.lookup(&plan.history)?,
+            core_parameters: plan.core_parameters.clone(),
         })
     }
 
@@ -1583,7 +1548,11 @@ impl RequestScheduler {
         inbound: Option<InboundRequest>,
         accounting: Option<CheckpointAccounting>,
     ) -> Result<Admitted> {
-        let AdmissionPlan { history, lookup } = plan;
+        let AdmissionPlan {
+            history,
+            lookup,
+            core_parameters,
+        } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let page_tokens = self.capabilities.page_tokens as u64;
@@ -1739,12 +1708,9 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
-            host_stops: spec.host_stops,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
-            copy_proposal: None,
-            decoded_sequence: Default::default(),
             history,
             tokens: spec.prompt,
             prefix,
@@ -1765,6 +1731,7 @@ impl RequestScheduler {
             reserved_pages,
             max_new_tokens: spec.max_new_tokens,
             scheduled_consumed: consumed,
+            deferred_prefill: false,
             last_use: Fence(0),
             pending: 0,
             terminal_snapshot_ready: false,
@@ -1773,13 +1740,22 @@ impl RequestScheduler {
             growable_output: spec.growable_output,
             preempted: false,
             admission_order: self.admissions,
+            core_parameters,
         });
         self.admissions += 1;
         if let Some(inbound) = &inbound {
             let request = self.request(handle)?;
-            let role = if request.checkpoint_anchor() as u64 == inbound.consumed_tokens { RetentionRole::Anchor }
-                else if request.message_boundaries.binary_search(&(inbound.consumed_tokens as usize)).is_ok() { RetentionRole::Message }
-                else { RetentionRole::Endpoint };
+            let role = if self.is_request_anchor_endpoint(request, inbound.consumed_tokens) {
+                RetentionRole::Anchor
+            } else if request
+                .message_boundaries
+                .binary_search(&(inbound.consumed_tokens as usize))
+                .is_ok()
+            {
+                RetentionRole::Message
+            } else {
+                RetentionRole::Endpoint
+            };
             let ticket = self.tickets.get_mut(&inbound.key).unwrap();
             ticket.demand_epoch = ticket.demand_epoch.max(demand_epoch);
             ticket.role = ticket.role.max(role);
@@ -2278,16 +2254,7 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.host_stops
-            || (request.grammar_constrained
-                && self.proposal_source == speculation::ProposalSource::Mtp)
-        {
-            1
-        } else if self.proposal_source == speculation::ProposalSource::Copy {
-            request.copy_proposal().map_or(1, |p| p.count + 1)
-        } else {
-            width
-        };
+        let proposal = if request.grammar_constrained { 1 } else { width };
         width.min(context).min(output).min(proposal)
     }
 
@@ -2389,6 +2356,7 @@ impl RequestScheduler {
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
+        let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
@@ -2396,6 +2364,9 @@ impl RequestScheduler {
                 .collect();
             request.private_pages.extend(allocated);
             request.scheduled_consumed = next_consumed_ceiling;
+            if non_terminal_prefill {
+                request.deferred_prefill = true;
+            }
             request.last_use = fence;
             request.pending += 1;
             if let Some(prefix) = request.prefix {
@@ -2447,7 +2418,7 @@ impl RequestScheduler {
             && self.gpu_prefix_allocation(s.batch_capacity, s.draft_tokens, s.token_capacity, s.packed_token_capacity)) {
             return Err("speculative round completion requires its terminal confidence sidecar".into());
         }
-        self.complete_inner(fence, records, timing, survival)
+        self.complete_inner(fence, records, timing, survival, None)
     }
 
     pub fn complete_packed_round(
@@ -2476,9 +2447,7 @@ impl RequestScheduler {
                 .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
             return Err("invalid speculative round confidence sidecar".into());
         }
-        let generated = self.complete_inner(fence, records, timing, survival)?;
-        self.observe_packed_forecasts(&step, records, confidence);
-        Ok(generated)
+        self.complete_inner(fence, records, timing, survival, Some(confidence))
     }
 
     fn complete_inner(
@@ -2487,6 +2456,7 @@ impl RequestScheduler {
         records: &[CompletionRecord],
         timing: crate::execution::ExecutionTiming,
         survival: Option<&[Vec<f32>]>,
+        confidence: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
         if records.len() < self.limits.request_capacity() || records.len() > REQUEST_LANES {
             return Err("completion does not cover the prepared request capacity".into());
@@ -2637,10 +2607,12 @@ impl RequestScheduler {
         self.observe_execution(&submission.step, timing);
         let step = submission.step;
         let now_ns = self.now_ns;
-        let proposal_source = self.proposal_source;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
-        let host_population = proposal_source == speculation::ProposalSource::Mtp && !self.gpu_confidence();
+        let gpu_confidence = self.gpu_confidence();
+        let host_population = !gpu_confidence;
+        let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
+        let mut calibration = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
         let mut generated = Vec::new();
         let mut boundaries = Vec::new();
@@ -2698,17 +2670,28 @@ impl RequestScheduler {
                 let offered = vector.offered_drafts as usize;
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
                 request.acceptance.observe(
-                    proposal_source,
                     record.generated_tokens as u32,
                     offered,
                     vector.accepted_drafts as usize,
                     vector.emitted_count > vector.accepted_drafts,
                     survival,
                 );
-                // The population learns from the rounds the request's own profile learns from.
-                if host_population {
-                    population.extend(speculation::observed_prefixes(offered, vector.accepted_drafts as usize,
-                        vector.emitted_count > vector.accepted_drafts, survival));
+                // The population and GPU confidence calibration learn from the exact
+                // offered, determined prefix outcomes that update the request's profile.
+                if host_population || collect_calibration {
+                    for (depth, realized) in speculation::observed_prefixes(
+                        offered,
+                        vector.accepted_drafts as usize,
+                        vector.emitted_count > vector.accepted_drafts,
+                        survival,
+                    ) {
+                        if host_population {
+                            population.push((depth, realized));
+                        }
+                        if collect_calibration {
+                            calibration.push((row, depth, realized));
+                        }
+                    }
                 }
             }
             if record.status == 3 {
@@ -2723,6 +2706,9 @@ impl RequestScheduler {
             if record.status != 3 {
                 request.accounting.credit(prefill, output, now_ns);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
+            }
+            if kind == GraphKind::TerminalPrefill && record.status != 3 {
+                request.deferred_prefill = false;
             }
             request.consumed_tokens = record.consumed_tokens as u64;
             if record.generated_tokens > request.generated_tokens as i64 {
@@ -2741,7 +2727,10 @@ impl RequestScheduler {
                 }
             }
             request.phase = if finished {
-                if request.consumed_tokens > request.prefix_tokens && request.error_code.is_none() {
+                if request.consumed_tokens > request.prefix_tokens
+                    && request.error_code.is_none()
+                    && !request.deferred_prefill
+                {
                     RequestPhase::Snapshot
                 } else {
                     RequestPhase::Finishing
@@ -2774,11 +2763,12 @@ impl RequestScheduler {
                 if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                     request.phase = request.prompt_phase();
                 }
-                if let Some(capture) = request.checkpoint_capture {
-                    if capture.endpoint == endpoint {
-                        let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
-                        captures.push((lane.request, Some(kind), endpoint, request.phase));
-                    }
+                if !request.deferred_prefill
+                    && let Some(capture) = request.checkpoint_capture
+                    && capture.endpoint == endpoint
+                {
+                    let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
+                    captures.push((lane.request, Some(kind), endpoint, request.phase));
                 }
             }
             if request.phase == RequestPhase::Snapshot
@@ -2795,19 +2785,13 @@ impl RequestScheduler {
         for (depth, value) in population {
             self.forecasts.observe_population(depth, value as f32);
         }
+        if let Some(confidence) = confidence {
+            self.observe_packed_forecasts(&step, records, confidence, &calibration);
+        }
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
             if let Ok(request) = self.request_mut(lane.request) {
                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
-            }
-        }
-        if let Some(history) = &mut self.decoded_history {
-            for event in &generated {
-                let slot = event.request.slot as usize;
-                if records[slot].status != 3 {
-                    let request = self.slots[slot].request.as_mut().unwrap();
-                    history.append(&mut request.decoded_sequence, event.token);
-                }
             }
         }
         self.advance_retirement(fence)?;
@@ -2859,6 +2843,11 @@ impl RequestScheduler {
                     request.terminal_snapshot = Some(snapshot);
                 }
                 request.phase = RequestPhase::Snapshot;
+                // A capture whose resume retires the request starts terminal retirement; mid-request
+                // boundary captures resume generation and must leave the start time at EOS.
+                if matches!(resume, RequestPhase::Snapshot | RequestPhase::Finishing) {
+                    request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                }
             } else if request.phase == RequestPhase::Snapshot {
                 request.phase = RequestPhase::Finishing;
             }

@@ -212,11 +212,11 @@ const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144,
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
-    pub history_drafts: bool,
     total_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
     pub engram: Option<std::sync::Arc<crate::engram::Stats>>,
+    pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -234,8 +234,8 @@ pub(super) struct Metrics {
     replay_readiness_samples: AtomicU64,
     launches: [AtomicU64; 9],
     sampling_launches: [AtomicU64; 5],
-    speculative: [Vec<RoundMetrics>; 7],
-    draft_sources: Vec<[[AtomicU64; 2]; 2]>,
+    speculative: Vec<Vec<RoundMetrics>>,
+    draft_sources: Vec<[AtomicU64; 2]>,
     mixed_grammar_decode_steps: AtomicU64,
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
@@ -293,6 +293,8 @@ pub(super) struct Metrics {
     host_deeper_link_pages: [AtomicU64; 2],
     host_slots: [AtomicU64; 3],
     host_dropped: [AtomicU64; 8],
+    decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
+    codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
     host_refusal_drops: [AtomicU64; 5],
     pub(super) host_reoffer_calls: AtomicU64,
     pub(super) host_reoffer_present: AtomicU64,
@@ -319,7 +321,9 @@ impl Metrics {
             total_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
-            speculative: std::array::from_fn(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect()),
+            speculative: (0..=crate::execution::REQUEST_LANES)
+                .map(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect())
+                .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
@@ -339,6 +343,12 @@ impl Metrics {
                 counter.fetch_add(value, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
+        self.persistent_worker
+            .as_ref()
+            .map(crate::execution::PersistentWorkerReader::snapshot)
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
@@ -426,7 +436,7 @@ impl Metrics {
         records: &[CompletionRecord],
     ) {
         self.learned_draft_steps.fetch_add(drafts as u64, Ordering::Relaxed);
-        let counters = &self.speculative[batch.trailing_zeros() as usize][width - 1];
+        let Some(counters) = self.speculative.get(batch).and_then(|widths| widths.get(width - 1)) else { return; };
         counters.rounds.fetch_add(1, Ordering::Relaxed);
         counters.gpu_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
         for record in records.iter().filter(|r| r.status != 0) {
@@ -443,11 +453,9 @@ impl Metrics {
                 .accepted
                 .fetch_add(v.accepted_drafts as u64, Ordering::Relaxed);
             for depth in 0..v.offered_drafts as usize {
-                let source = usize::from(depth < crate::scheduler::speculation::COPY_DRAFT_CAPACITY
-                    && v.copy_offered_mask & (1i64 << depth) != 0);
-                self.draft_sources[depth][source][0].fetch_add(1, Ordering::Relaxed);
+                self.draft_sources[depth][0].fetch_add(1, Ordering::Relaxed);
                 if depth < v.accepted_drafts as usize {
-                    self.draft_sources[depth][source][1].fetch_add(1, Ordering::Relaxed);
+                    self.draft_sources[depth][1].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -547,10 +555,17 @@ impl Metrics {
         }
     }
 
+    pub(super) fn codec_placement(&self, placement: crate::offload::KvCompression) {
+        let _ = self.codec_state.set(placement);
+    }
+
     /// Host prefix store counters and gauges, written from the model thread.
     /// Lookups, hits, and reused tokens come from the scheduler, which applies
     /// the fetch policy.
     pub fn store(&self, stats: StoreStats) {
+        if self.codec_state.get().is_some_and(|placement| *placement != crate::offload::KvCompression::Off) {
+            *self.decode.lock().unwrap() = stats.decode;
+        }
         for (gauge, value) in self
             .host_retirement_buckets
             .iter()
@@ -645,6 +660,48 @@ impl Metrics {
 
     pub fn render(&self) -> String {
         let mut text = String::with_capacity(4096);
+        use crate::offload::KvCompression;
+        let placement = self.codec_state.get().copied().unwrap_or_default();
+        if placement != KvCompression::Off {
+            let _ = writeln!(text, "# HELP flare_kv_codec_active Active lossless KV checkpoint codec placement.");
+            let _ = writeln!(text, "# TYPE flare_kv_codec_active gauge");
+            let _ = writeln!(text, "flare_kv_codec_active{{placement=\"{placement}\"}} 1");
+            let stats = *self.decode.lock().unwrap();
+            for (name, help, value) in [
+                (
+                    "original_bytes_total",
+                    "Logical uncompressed KV checkpoint bytes processed by the codec.",
+                    stats.original_bytes,
+                ),
+                (
+                    "stored_bytes_total",
+                    "Compressed or literal stored KV checkpoint bytes processed by the codec.",
+                    stats.stored_bytes,
+                ),
+                (
+                    "failed_windows_total",
+                    "KV checkpoint codec windows that failed encode or decode.",
+                    stats.failed_windows,
+                ),
+                (
+                    "transform_nanoseconds_total",
+                    "Cumulative time spent in KV checkpoint codec transforms and coding.",
+                    stats.transform_ns,
+                ),
+            ] {
+                let _ = writeln!(text, "# HELP flare_kv_codec_{name} {help}");
+                let _ = writeln!(text, "# TYPE flare_kv_codec_{name} counter");
+                let _ = writeln!(text, "flare_kv_codec_{name}{{placement=\"{placement}\"}} {value}");
+            }
+            let _ = writeln!(
+                text,
+                "# HELP flare_kv_codec_verification_failures_total CRC-32/IEEE verification failures during KV checkpoint decode."
+            );
+            let _ = writeln!(text, "# TYPE flare_kv_codec_verification_failures_total counter");
+            for (stage, value) in [("stored", stats.stored_failures), ("original", stats.original_failures)] {
+                let _ = writeln!(text, "flare_kv_codec_verification_failures_total{{stage=\"{stage}\"}} {value}");
+            }
+        }
         for (tier, count) in ["gpu", "dram", "nvme"]
             .iter()
             .zip(&self.host_restores_by_tier)
@@ -888,9 +945,6 @@ impl Metrics {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
                              count.load(Ordering::Relaxed));
         }
-        let _ = writeln!(text,
-            "# HELP flare_history_drafts_enabled Shared decoded history augments learned proposals.\n# TYPE flare_history_drafts_enabled gauge\nflare_history_drafts_enabled {}",
-            u8::from(self.history_drafts));
         text.push_str("# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.\n# TYPE flare_http_requests_total counter\n");
         for (api, count) in [
             "chat",
@@ -911,6 +965,9 @@ impl Metrics {
 
         if let Some(stats) = &self.engram {
             stats.render(&mut text);
+        }
+        if let Some(worker) = self.persistent_worker_snapshot() {
+            render_persistent_worker_metrics(&mut text, &worker);
         }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
@@ -949,10 +1006,10 @@ impl Metrics {
                 text,
                 "# HELP flare_speculative_{metric} {help}\n# TYPE flare_speculative_{metric} counter"
             );
-            for (batch, widths) in crate::execution::BATCH_CAPACITIES
-                .into_iter()
-                .zip(&self.speculative)
-            {
+            for (batch, widths) in self.speculative.iter().enumerate().skip(1) {
+                if widths.iter().all(|counts| counts.rounds.load(Ordering::Relaxed) == 0) {
+                    continue;
+                }
                 for (width, counts) in (1..).zip(widths) {
                     let value = match metric {
                         "rounds_total" => &counts.rounds,
@@ -969,17 +1026,15 @@ impl Metrics {
                 }
             }
         }
-        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and actual proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
-        for (index, sources) in self.draft_sources.iter().enumerate() {
+        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
+        for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
-            for (source, outcomes) in ["mtp", "copy"].into_iter().zip(sources) {
-                for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
-                    let value = count.load(Ordering::Relaxed);
-                    let _ = writeln!(
-                        text,
-                        "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"{source}\",outcome=\"{outcome}\"}} {value}"
-                    );
-                }
+            for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
+                let value = count.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    text,
+                    "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
+                );
             }
         }
         for (name, help, value) in [
@@ -1040,7 +1095,7 @@ impl Metrics {
             ),
             (
                 "mixed_grammar_decode_steps_total",
-                "Successful decode submissions containing both grammar-constrained and unconstrained request lanes.",
+                "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
             ),
             (
@@ -1369,6 +1424,49 @@ pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, valu
     );
 }
 
+fn escape_prometheus_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn render_persistent_worker_metrics(
+    text: &mut String,
+    worker: &crate::execution::PersistentWorkerSnapshot,
+) {
+    let label = escape_prometheus_label(&worker.name);
+    let active = u8::from(worker.state.is_active());
+    let _ = writeln!(
+        text,
+        "# HELP flare_persistent_worker_active Whether the core's persistent GPU worker is actively running (1) or not (0).\n\
+         # TYPE flare_persistent_worker_active gauge\n\
+         flare_persistent_worker_active{{worker=\"{label}\"}} {active}\n\
+         # HELP flare_persistent_worker_sm_count Streaming multiprocessors partitioned for the persistent GPU worker.\n\
+         # TYPE flare_persistent_worker_sm_count gauge\n\
+         flare_persistent_worker_sm_count{{worker=\"{label}\"}} {}",
+        worker.worker_sm_count
+    );
+    if !worker.counters.is_empty() {
+        text.push_str(
+            "# HELP flare_persistent_worker_counter Raw 64-bit counter values reported by the persistent worker in mapped-host memory.\n\
+             # TYPE flare_persistent_worker_counter gauge\n",
+        );
+        for (index, value) in worker.counters.iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_persistent_worker_counter{{worker=\"{label}\",index=\"{index}\"}} {value}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,14 +1579,6 @@ mod tests {
     }
 
     #[test]
-    fn history_metric_reports_the_serving_setting() {
-        for history_drafts in [false, true] {
-            let metrics = Metrics { history_drafts, ..Default::default() };
-            assert!(metrics.render().contains(&format!("flare_history_drafts_enabled {}\n", u8::from(history_drafts))));
-        }
-    }
-
-    #[test]
     fn readiness_metrics_retain_raw_gpu_time_and_count_only_measured_waits() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut timing = crate::execution::ExecutionTiming::default();
@@ -1529,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_metrics_preserve_depth_source_and_clipped_progress() {
+    fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut records = vec![CompletionRecord::default(); 4];
         records[2] = CompletionRecord {
@@ -1539,7 +1629,7 @@ mod tests {
                 emitted_count: 2,
                 offered_drafts: 7,
                 accepted_drafts: 2,
-                copy_offered_mask: 0b101,
+                copy_offered_mask: 0,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1555,13 +1645,14 @@ mod tests {
             "flare_speculative_gpu_nanoseconds_total{batch=\"1\",width=\"8\"} 1000",
             "flare_speculative_emitted_tokens_total{batch=\"1\",width=\"8\"} 2",
             "flare_speculative_offered_drafts_total{batch=\"1\",width=\"8\"} 7",
-            "flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"accepted\"} 1",
+            "flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"accepted\"} 1",
             "flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"offered\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"accepted\"} 0",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 1",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0",
         ] {
             assert!(text.lines().any(|value| value == line), "{line}");
         }
+        assert!(!text.contains("source=\"copy\""));
     }
 
     #[test]
@@ -1809,6 +1900,52 @@ mod tests {
             9
         );
     }
+    #[test]
+    fn persistent_worker_prometheus_metrics_render_only_when_present() {
+        use crate::execution::{PersistentWorkerReader, PersistentWorkerSnapshot, WorkerState};
+        use std::sync::{Arc, Mutex};
+
+        let mut metrics = Metrics::new(0, 0, 0, 16);
+        let without_worker = metrics.render();
+        assert!(!without_worker.contains("flare_persistent_worker_"));
+
+        let state = Arc::new(Mutex::new(PersistentWorkerSnapshot {
+            name: "sm103_expert_mover".into(),
+            worker_sm_count: 8,
+            state: WorkerState::Running,
+            counters: vec![12, 4096, 1, 3, (2u64 << 32) | 19, 95, 5, 16],
+        }));
+        let state_ref = Arc::clone(&state);
+        metrics.persistent_worker = Some(PersistentWorkerReader::new(Arc::new(move || {
+            state_ref.lock().unwrap().clone()
+        })));
+
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_persistent_worker_active gauge\n",
+            "flare_persistent_worker_active{worker=\"sm103_expert_mover\"} 1\n",
+            "# TYPE flare_persistent_worker_sm_count gauge\n",
+            "flare_persistent_worker_sm_count{worker=\"sm103_expert_mover\"} 8\n",
+            "# TYPE flare_persistent_worker_counter gauge\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"0\"} 12\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"1\"} 4096\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"7\"} 16\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+
+        // Transitioning to Draining/Stopped flips active gauge to 0 and preserves label escaping.
+        {
+            let mut snap = state.lock().unwrap();
+            snap.state = WorkerState::Stopped;
+            snap.name = "custom\"worker".into();
+            snap.counters.clear();
+        }
+        let stopped = metrics.render();
+        assert!(stopped.contains("flare_persistent_worker_active{worker=\"custom\\\"worker\"} 0\n"));
+        assert!(stopped.contains("flare_persistent_worker_sm_count{worker=\"custom\\\"worker\"} 8\n"));
+        assert!(!stopped.contains("flare_persistent_worker_counter{"));
+    }
 }
 
 #[cfg(test)]
@@ -1817,17 +1954,17 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
     let metrics = Metrics::new(0, 0, 0, 16);
     let record = CompletionRecord { status: 1,
         vector: Some(crate::execution::TokenVector { verification_width: 16, emitted_count: 16,
-            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 1 << 14,
+            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 0,
             ..Default::default() }), ..Default::default() };
     metrics.speculative_completed(1, 16, 15, 1000, &[record]);
     let text = metrics.render();
     assert!(text.contains("flare_speculative_rounds_total{batch=\"1\",width=\"16\"} 1"));
-    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"copy\",outcome=\"accepted\"} 1"));
+    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 1"));
 }
 
 #[cfg(test)]
 #[test]
-fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
+fn core_capacity_sizes_metrics_to_declared_draft_depth() {
     for capacity in [8, 13, 16, 32, 65] {
         let metrics = Metrics::new(0, 0, 0, capacity);
         let drafts = capacity - 1;
@@ -1840,7 +1977,6 @@ fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
         metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
-        assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.draft_sources[drafts - 1][1][1].load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
 }

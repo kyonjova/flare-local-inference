@@ -61,11 +61,11 @@ frame and its decoded length, while acceptance records trust and license terms.
 `ServingContract` holds the served identifier and aliases, cache identity,
 context and prefill extents, prepared page and snapshot capacities, selected
 concurrency, speculative widths, and serving defaults. Load-time selection may
-reduce captured concurrency and speculative width. Physical cache capacities
+reduce captured concurrency and speculative width, ignores any `COPY_DRAFT`
+graphs present in an exported core, and packs inactive sentinel values into any
+bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` input buffers. Physical cache capacities
 are chosen after graph loading and replace preparation's working-set counts.
-History drafting is a startup option that requires enabled learned speculation
-and concrete copied-token inputs in each selected wider graph. Export records
-no history preference. Core defaults fill missing settings; explicit startup options take precedence.
+Core defaults fill missing settings; explicit startup options take precedence.
 
 The optional core rebuild manifest and per-rank weight catalogs describe
 preparation inputs and stored tensor views. They do not select serving behavior.
@@ -83,6 +83,7 @@ serving contract and replay path unchanged.
 | `cache` | Logical page tokens, attention-history storage, and page-table views |
 | `graphs` | Per-program operation, value bindings, persistent-state accesses, and resource dependencies |
 | `frontend` | Independent parser and image implementation identifiers plus their syntax and layout data |
+| `core_parameters` | Ordered per-request FP32 core parameters, each with a unique nonempty name, finite default, and optional inclusive range |
 
 Every enum has an unspecified zero value, which cannot select an implementation.
 Unknown identifiers, unsupported versions, and unknown semantic JSON fields are
@@ -97,20 +98,53 @@ registered transport destination and an enum-selected source:
 
 | Sources | Values supplied by shared packing |
 |---|---|
-| Request identity and lane geometry | Slot, generation, live-row count, query length, speculative prefix ceiling, sampling decision, and mixed prefill row |
-| Tokens and positions | Prompt tokens, scored-prefill target tokens, completed pending token, prompt positions, image feature/context indices, and image feature slot |
+| Request identity and lane geometry | Slot, generation, live-row count, query length, lookahead query length, speculative prefix ceiling, sampling decision, and mixed prefill row |
+| Tokens and positions | Prompt tokens, prompt lookahead tokens, scored-prefill target tokens, completed pending token, prompt positions, image feature/context indices, and image feature slot |
 | Cache bindings | Page tables, live state rows, restore source, snapshot destination, and consumed-token endpoints |
 | Admission sampling | Seed bits, sampling parameters, output limit, EOS IDs, full prompt histogram, and grammar mask |
 | Copied proposals | Candidate IDs, count, generation, consumed endpoint, and per-position grammar masks |
 | Constants | Declared integer values and inactive-row padding |
 | Image tensors | Named outputs of the selected image layout implementation |
+| Declared core parameters | One named FP32 value per request row on text forward graphs, bound independently of sampling storage |
 
 Indexing is explicit: scalar, submission row, active row, physical request row,
 or packed token. Active rows omit inactive tails; submission rows initialize
 padding across the request capacity. Packed-token indices follow each lane's
 actual token count. Integer offsets and padding are declared separately.
 Omitted transfers retain device bytes; scratch buffers need no host value source.
+
+`CORE_PARAMETER` (`ValueSource` 43) requires a nonempty `ValueBinding.parameter`
+matching one unique `ModelContract.core_parameters` declaration; every other
+value source leaves `ValueBinding.parameter` empty. Its destination is a
+contiguous width-one FP32 buffer covering at least the prepared request capacity
+with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero value
+offset, zero padding, and an empty `tensor` field. `CORE_PARAMETER` bindings
+belong only to text forward graphs (`PREFILL`, `TERMINAL_PREFILL`,
+`SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`, and `MIXED`), not `VISION`,
+`INIT`, `RESTORE`, or `SNAPSHOT` graphs. Every selected text forward graph must
+bind every declared core parameter, and a core with declarations requires at
+least one selected text forward graph, ensuring every forward submission writes
+each active lane's resolved value rather than reading stale slot contents.
+Inactive rows of a `SUBMISSION_ROW` core-parameter binding receive `0.0`. Shared
+admission fills omitted names from declared defaults, clamps finite FP32 request
+values to declared inclusive ranges, accepts any finite FP32 value when `range`
+is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names or
+out-of-range numeric encodings. The six-column `SAMPLING_PARAMETERS` layout
+remains unchanged.
+
 The execution transport owns frame index and submission sequence.
+
+Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, `MIXED`)
+may optionally declare the paired advisory lookahead inputs
+`PROMPT_LOOKAHEAD_TOKEN` (`ValueSource` 41, `lookahead_token_ids`, `PACKED_TOKEN`,
+zero offset and zero padding) and `PROMPT_LOOKAHEAD_LENGTH` (`ValueSource` 42,
+`lookahead_query_lengths`, `Int32`, `SUBMISSION_ROW`, zero offset and zero
+padding). For each active prefill lane, shared packing supplies the remaining
+prompt tokens immediately following the current chunk within the lookahead token
+buffer's capacity (giving a single active prefill lane up to the full capacity
+and bounding each lane in a multi-lane prefill batch by its current chunk length
+and remaining budget). Lanes with no following chunk and non-prefill lanes in
+mixed steps receive zero length.
 
 `GraphContract.tuned_bindings` names persistent buffers populated by captured
 startup tuning graphs. Each binding declares the buffer and its producer graph
@@ -128,11 +162,28 @@ remembered page-table lengths. Buffers remain alive through execution drain.
 A `StateView` describes a byte offset, row stride, and byte extent within a
 registered persistent buffer. Each graph lists read, write, or read/write
 accesses. Device-owned pending tokens name a readable state view. Initialization,
-restoration, prefill, scored prefill, resume, decode, speculative generation, and
-mixed generation declare writes when they produce that state. A host-owned
-pending token instead declares a value binding. Completion dependencies are
-derived for each selected graph from its actual inputs, rather than from the
-union of another operation's inputs.
+restoration, prefill, terminal prefill, scored prefill, resume, decode,
+speculative generation, and mixed generation declare writes when they produce
+that state. A host-owned pending token instead declares a value binding.
+Completion dependencies are derived for each selected graph from its actual
+inputs, rather than from the union of another operation's inputs.
+
+### Optional terminal prefill
+
+A prepared model under contract version 3 may optionally declare
+`TERMINAL_PREFILL` (`GraphOperation` 14, execution graph kind
+`terminal_prefill`) alongside `PREFILL` for a subset of aligned prefill token
+capacities. Models with asymmetric encoder and decoder prefill use `PREFILL`
+at those capacities to skip trailing continuation layers on intermediate chunks
+and use `TERMINAL_PREFILL` to rebuild complete continuation state at prompt
+ends, prefix-checkpoint boundaries, conditioned-window boundaries, and
+penultimate chunks leaving at most the tail-protection window.
+
+Helios derives the tail-protection window from the prepared catalog as the
+largest `PREFILL` capacity absent from the `TERMINAL_PREFILL` catalog; those
+smaller `PREFILL` graphs execute complete continuation state. When a model
+declares no `TERMINAL_PREFILL` graphs, or omits a capacity from the terminal
+catalog, Helios falls back to `PREFILL` with no contract version change.
 
 ### Complete speculative generation
 
@@ -220,6 +271,14 @@ checkpoints own complete pages; partial-page payloads remain in continuation
 storage. Restore copies those payloads to private writable pages. Cancellation
 and preemption retain resources through their final GPU fence. Failed execution
 cannot publish a successful checkpoint.
+
+Prefix-history roots include every declared core parameter in declaration order,
+including zero values, encoded as length-prefixed name bytes and canonical FP32
+bits (`-0.0` canonicalized to `+0.0`). A core with no declared core parameters
+hashes only the domain tag and core identity into the prefix root. Admission
+plans retain the resolved parameter map through pool lookup retries, preemption,
+and readmission, and input packing verifies that every uploaded parameter bit
+pattern matches the admission plan's prefix-history value.
 
 ## Frontend implementations
 
@@ -374,9 +433,9 @@ determine the status code.
 `/metrics` exposes native Prometheus counters and gauges for request lifecycle,
 graph launches, prefix reuse, snapshot publication and eviction, and resource
 capacity. Metric labels contain no request identifiers, prompt contents, or token IDs.
-`flare_mixed_grammar_decode_steps_total` counts successful decode submissions
-whose actual request lanes include both constrained and unconstrained requests.
-`flare_constrained_max_inflight` records the maximum outstanding executor
-frames immediately after a successful constrained submission. It is zero before
-any constrained submission and must remain one afterward. Both measurements
-cover the lifetime of the native model worker.
+`flare_mixed_grammar_decode_steps_total` counts successful decode and speculative
+submissions whose actual request lanes include both constrained and unconstrained
+requests. `flare_constrained_max_inflight` records the maximum outstanding
+executor frames immediately after a successful constrained submission. It is zero
+before any constrained submission and must remain one afterward. Both
+measurements cover the lifetime of the native model worker.

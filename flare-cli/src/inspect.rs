@@ -276,7 +276,9 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
         if !deployment["vision"].is_null() {
             canvas.row("Vision", &text(&deployment["vision"]));
         }
-        if let Some(command) = reproduction_command(&deployment["rebuild"]) {
+        if let Some(command) = reproduction_command(&deployment["preparation"])
+            .or_else(|| reproduction_command(&deployment["rebuild"]))
+        {
             canvas.row("Reproduction", &command);
         }
     }
@@ -836,15 +838,13 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         &if list(&speculation["widths"]).is_empty() {
             "disabled".into()
         } else {
-            format!(
-                "{} · widths {}",
-                text(&speculation["proposal_source"]),
-                list(&speculation["widths"])
-            )
+            format!("widths {}", list(&speculation["widths"]))
         },
     );
     sampling(&mut canvas, &value["sampling_defaults"]);
-    if let Some(command) = reproduction_command(&value["rebuild"]) {
+    if let Some(command) = reproduction_command(&value["preparation"])
+        .or_else(|| reproduction_command(&value["rebuild"]))
+    {
         canvas.row("reproduction", &command);
     }
     canvas.open("Rank resources");
@@ -1117,14 +1117,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         if widths.is_empty() && u64_of(&speculation["token_capacity"]) == 0 {
             canvas.note("no speculative graphs prepared; every step decodes one token per request");
         } else {
-            canvas.row(
-                "proposal source",
-                match text(&speculation["proposal_source"]).as_str() {
-                    "mtp" => "multi-token prediction head",
-                    "copy" => "copy drafts from shared decoded history",
-                    other => other,
-                },
-            );
             canvas.number("verification widths", &widths);
             canvas.number(
                 "fixed width",
@@ -1140,12 +1132,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     thousands(u64_of(&speculation["token_capacity"]))
                 ),
             );
-            if speculation["history_drafts"].as_bool().unwrap_or(false) {
-                canvas.row(
-                    "recorded history default",
-                    "enabled; override with --no-history-drafts",
-                );
-            }
         }
         canvas.close();
     }
@@ -1567,8 +1553,7 @@ mod tests {
                                    "stride_bytes": 36864, "nbytes": 1},
                                   {"kind": "SLIDING_WINDOW", "tokens_per_record": 1, "window_tokens": 4096,
                                    "stride_bytes": 512, "nbytes": 1}]},
-            "speculation": {"proposal_source": "mtp", "widths": [5, 3], "fixed_width": null,
-                            "token_capacity": 192, "history_drafts": false},
+            "speculation": {"widths": [5, 3], "fixed_width": null, "token_capacity": 192},
             "sampling_defaults": {"seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
                                   "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
                                   "frequency_penalty": 0.0},
@@ -1782,7 +1767,7 @@ mod tests {
             Some("ignition export org/model@abc123 --gpus 0-15 'a b'")
         );
         let mut value = document();
-        value["rebuild"] = json!({
+        value["preparation"] = json!({
             "reproduction_args": ["ignition", "export", "org/model@abc123", "--gpus", "0"]
         });
         let rendered = render(&value, 100, false);
@@ -1790,6 +1775,17 @@ mod tests {
             rendered.contains("reproduction")
                 && rendered.contains("ignition export org/model@abc123 --gpus 0"),
             "{rendered}"
+        );
+        // Legacy cores without `preparation` still render `rebuild.reproduction_args`.
+        let mut legacy = document();
+        legacy["rebuild"] = json!({
+            "reproduction_args": ["ignition", "export", "org/legacy@def456", "--gpus", "0"]
+        });
+        let legacy_rendered = render(&legacy, 100, false);
+        assert!(
+            legacy_rendered.contains("reproduction")
+                && legacy_rendered.contains("ignition export org/legacy@def456 --gpus 0"),
+            "{legacy_rendered}"
         );
     }
 }

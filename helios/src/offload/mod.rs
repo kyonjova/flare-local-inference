@@ -28,45 +28,84 @@ use flare_selene::{CacheGeometry, HostStore};
 use crate::Result;
 
 pub use flare_selene::offload::{
-    Binding, PrefixCacheOffload, Preparation, Prepared, Resolved, Shared, input_memory_bytes,
-    parse_drain_on_shutdown, parse_max_age, parse_size,
+    KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, Prepared, Resolved, Shared,
+    input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
 };
 
-pub fn prepare(
-    options: &PrefixCacheOffload,
-    core: &std::path::Path,
-    identity: [u8; 32],
-    geometry: Vec<CacheGeometry>,
-    contexts: Vec<(usize, i32)>,
-) -> Result<Preparation> {
-    prepare_with_inputs(options, core, identity, geometry, contexts, 1, 0, None)
+#[derive(Clone, Debug)]
+pub struct Binding {
+    inner: flare_selene::offload::Binding,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+}
+
+impl Binding {
+    pub(crate) fn new(
+        inner: flare_selene::offload::Binding,
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    ) -> Self {
+        Self { inner, gpu_cubins }
+    }
+
+    pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {
+        self.inner.inputs()
+    }
+
+    pub fn rank(&self) -> usize {
+        self.inner.rank()
+    }
+
+    pub fn shares(&self, other: &Self) -> bool {
+        self.inner.shares(&other.inner)
+    }
+
+    pub fn sharded(&self) -> bool {
+        self.inner.sharded()
+    }
+
+    pub fn take(&self) -> Option<(Prepared, Vec<std::sync::Arc<Vec<u8>>>)> {
+        self.inner
+            .take()
+            .map(|prepared| (prepared, self.gpu_cubins.clone()))
+    }
 }
 
 pub fn prepare_with_inputs(
     options: &PrefixCacheOffload,
-    core: &std::path::Path,
     identity: [u8; 32],
     geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
-    max_active: usize,
-    input_staging: u64,
-    shard: Option<(usize, usize)>,
+    inputs: PrepareInputs,
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs(
+    prepare_with_inputs_budget(options, identity, geometry, contexts, inputs, None)
+}
+
+pub fn prepare_with_inputs_budget(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_with_inputs_budget(
         options,
-        core,
         identity,
         geometry,
         contexts,
-        max_active,
-        input_staging,
-        shard,
+        inputs,
+        host_budget,
         &registrar::CudaRegistrar,
     )?)
 }
 
-pub fn open(prepared: Prepared) -> Result<Box<dyn HostStore>> {
-    Ok(flare_selene::offload::open(prepared, &transfer::Copiers)?)
+pub fn open(
+    prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+) -> Result<Box<dyn HostStore>> {
+    Ok(flare_selene::offload::open(
+        prepared,
+        &transfer::Copiers::new(gpu_cubins),
+    )?)
 }
 
 /// One bounded ordinary-memory window for serialized prepared inputs and disk-read leases.

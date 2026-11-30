@@ -136,6 +136,47 @@ mod tests {
         }
     }
     #[test]
+    fn model_update_snapshots_carry_the_commit_and_date() {
+        use flare::controller::{ModelUpdateCheck, ModelUpdateNotice, ModelView};
+
+        let notice = ModelUpdateNotice {
+            commit: "ab".repeat(20),
+            updated_at: "2026-11-05T18:06:29.000Z".into(),
+        };
+        let installed_date = "2026-10-22T08:30:00.000Z";
+        let snapshot = FlareSnapshot {
+            view: Snapshot {
+                models: vec![ModelView {
+                    update: Some(notice.clone()),
+                    installed_updated_at: installed_date.into(),
+                    ..Default::default()
+                }],
+                model_update_check: Some(ModelUpdateCheck {
+                    operation_id: 41,
+                    update: Some(notice.clone()),
+                }),
+                ..Default::default()
+            },
+        };
+        let string = |value: FlareString| unsafe {
+            slice::from_raw_parts(value.data.cast::<u8>(), value.length)
+        };
+        unsafe {
+            let mut model = std::mem::MaybeUninit::<FlareModel>::uninit();
+            let mut check = std::mem::MaybeUninit::<FlareModelUpdateCheck>::uninit();
+            assert_eq!(flare_snapshot_model(&snapshot, 0, model.as_mut_ptr()), 1);
+            assert_eq!(flare_snapshot_model_update_check(&snapshot, check.as_mut_ptr()), 1);
+            let model = model.assume_init();
+            let check = check.assume_init();
+            assert_eq!(check.operation_id, 41);
+            assert_eq!(string(model.update_commit), notice.commit.as_bytes());
+            assert_eq!(string(check.commit), string(model.update_commit));
+            assert_eq!(string(model.update_updated_at), notice.updated_at.as_bytes());
+            assert_eq!(string(check.updated_at), string(model.update_updated_at));
+            assert_eq!(string(model.installed_updated_at), installed_date.as_bytes());
+        }
+    }
+    #[test]
     fn immutable_snapshot_outlives_closed_application() {
         let folder = tempfile::tempdir().unwrap();
         let config = folder.path().join("config.toml");
@@ -276,10 +317,29 @@ no_argument_command!(flare_app_clear_failed_downloads, Command::ClearFailedDownl
 string_command!(flare_app_discover, Command::Discover);
 string_command!(flare_app_download, Command::Download);
 string_command!(flare_app_activate, Command::Activate);
+string_command!(flare_app_check_model_update, Command::CheckModelUpdate);
 path_command!(flare_app_open_model, Command::OpenModel);
 path_command!(flare_app_set_model_directory, Command::SetModelDirectory);
 string_command!(flare_app_inspect_model, Command::InspectModel);
 string_command!(flare_app_remove_reference, Command::RemoveReference);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flare_app_delete_model(
+    value: *mut FlareApp,
+    id: *const c_char,
+    id_length: usize,
+    directory: *const u16,
+    directory_length: usize,
+    clear_default: u32,
+) -> u64 {
+    boundary(0, || {
+        unsafe { app(value) }?.controller.submit(Command::DeleteModel {
+            id: unsafe { utf8(id, id_length) }?,
+            directory: unsafe { path(directory, directory_length) }?.ok_or("Choose a library directory")?,
+            clear_default: clear_default != 0,
+        })
+    })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flare_app_locate_reference(
     value: *mut FlareApp,
@@ -366,6 +426,22 @@ pub unsafe extern "C" fn flare_app_reject_trust(value: *mut FlareApp, id: u64) -
             .submit(Command::RejectTrust(id))
     })
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flare_app_update_model(
+    value: *mut FlareApp,
+    id: *const c_char,
+    id_length: usize,
+    commit: *const c_char,
+    commit_length: usize,
+) -> u64 {
+    boundary(0, || {
+        unsafe { app(value) }?.controller.submit(Command::UpdateModel {
+            id: unsafe { utf8(id, id_length) }?,
+            commit: unsafe { utf8(commit, commit_length) }?,
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flare_app_accept_trust(
     value: *mut FlareApp,
@@ -603,6 +679,15 @@ pub struct FlareModel {
     metadata_known: u32,
     revision_updated_at: FlareString,
     published_build_mismatch: u32,
+    update_commit: FlareString,
+    update_updated_at: FlareString,
+    installed_updated_at: FlareString,
+}
+#[repr(C)]
+pub struct FlareModelUpdateCheck {
+    operation_id: u64,
+    commit: FlareString,
+    updated_at: FlareString,
 }
 #[repr(C)]
 pub struct FlareDownload {
@@ -705,8 +790,29 @@ pub unsafe extern "C" fn flare_snapshot_model(
                         | (u32::from(s.metadata.rank_count.is_some()) << 3),
                     revision_updated_at: text(&s.metadata.revision_updated_at),
                     published_build_mismatch: u32::from(s.metadata.build_target_match == Some(false)),
+                    update_commit: text(s.update.as_ref().map_or("", |update| &update.commit)),
+                    update_updated_at: text(s.update.as_ref().map_or("", |update| &update.updated_at)),
+                    installed_updated_at: text(&s.installed_updated_at),
                 },
             )
+        }
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flare_snapshot_model_update_check(
+    value: *const FlareSnapshot,
+    out: *mut FlareModelUpdateCheck,
+) -> u32 {
+    boundary(0, || {
+        let Some(check) = &unsafe { snapshot(value) }?.model_update_check else {
+            return Ok(0);
+        };
+        unsafe {
+            output(out, FlareModelUpdateCheck {
+                operation_id: check.operation_id,
+                commit: text(check.update.as_ref().map_or("", |update| &update.commit)),
+                updated_at: text(check.update.as_ref().map_or("", |update| &update.updated_at)),
+            })
         }
     })
 }
@@ -1333,7 +1439,6 @@ pub struct FlareRuntimeSettings {
     verify_weights: u32,
     has_max_concurrency: u32,
     has_mtp_draft_tokens: u32,
-    history_drafts: u32,
     adaptive_verification: u32,
     pending_reload: u32,
     has_api_key: u32,
@@ -1394,7 +1499,6 @@ unsafe fn runtime_input(
         embedding_table_storage: copy(s.embedding_table_storage)?,
         embedding_table_cache_size: copy(s.embedding_table_cache_size)?,
         mtp_draft_tokens: optional(s.has_mtp_draft_tokens, s.mtp_draft_tokens)?,
-        history_drafts: optional_bool(s.history_drafts)?,
         adaptive_verification: optional_bool(s.adaptive_verification)?,
     })
 }
@@ -1439,7 +1543,6 @@ pub unsafe extern "C" fn flare_snapshot_runtime_settings(
                     verify_weights: u32::from(s.verify_weights),
                     has_max_concurrency: u32::from(s.max_concurrency.is_some()),
                     has_mtp_draft_tokens: u32::from(s.mtp_draft_tokens.is_some()),
-                    history_drafts: bool_code(s.history_drafts),
                     adaptive_verification: bool_code(s.adaptive_verification),
                     pending_reload: u32::from(view.runtime_settings_pending_reload),
                     has_api_key: u32::from(view.has_api_key),
@@ -1460,7 +1563,7 @@ mod runtime_settings_abi_tests {
     fn runtime_settings_abi_copies_options_and_borrows_only_snapshot_output() {
         let mut view=Snapshot::default();
         view.runtime_settings.max_concurrency=Some(3);view.runtime_settings.mtp_draft_tokens=Some(0);
-        view.runtime_settings.history_drafts=Some(false);view.runtime_settings.adaptive_verification=Some(true);
+        view.runtime_settings.adaptive_verification=Some(true);
         view.runtime_settings.prefix_cache_disk="C:/模型/prefix-cache".into();
         view.runtime_settings_pending_reload=true;view.has_api_key=true;view.last_settings_operation=42;
         view.settings_error="Save failed".into();view.bind_address="0.0.0.0:8000".into();
@@ -1470,12 +1573,12 @@ mod runtime_settings_abi_tests {
             assert_eq!(flare_snapshot_runtime_settings(held,out.as_mut_ptr()),1);
             let mut found=out.assume_init();
             assert_eq!((found.has_max_concurrency,found.max_concurrency,found.has_mtp_draft_tokens,found.mtp_draft_tokens),(1,3,1,0));
-            assert_eq!((found.history_drafts,found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(1,2,1,1,0));
+            assert_eq!((found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(2,1,1,0));
             assert_eq!(found.last_settings_operation,42);
             assert_eq!(utf8(found.settings_error.data,found.settings_error.length).unwrap(),"Save failed");
             let copied=runtime_input(&found).unwrap();assert_eq!(copied,expected);
-            found.history_drafts=9;assert!(runtime_input(&found).is_err());
-            found.history_drafts=0;found.port=65536;assert!(runtime_input(&found).is_err());
+            found.adaptive_verification=9;assert!(runtime_input(&found).is_err());
+            found.adaptive_verification=0;found.port=65536;assert!(runtime_input(&found).is_err());
             flare_snapshot_destroy(held);
             assert_eq!(copied.prefix_cache_disk,"C:/模型/prefix-cache");
             assert_eq!(flare_snapshot_runtime_settings(ptr::null(),ptr::null_mut()),0);

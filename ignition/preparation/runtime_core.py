@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ctypes as C
 from dataclasses import asdict, dataclass
-from functools import partial
+from functools import lru_cache, partial
 import os
 import json
 from pathlib import Path
@@ -88,6 +88,11 @@ class _Cuda:
             message = C.c_char_p()
             self.lib.cuGetErrorString(C.c_int(status), C.byref(message))
             raise RuntimeError(f"{name}: CUDA {status}: {message.value!r}")
+
+
+@lru_cache(maxsize=1)
+def _cuda_driver() -> _Cuda:
+    return _Cuda()
 
 
 
@@ -189,12 +194,56 @@ class RecordedExportGraph:
         self.owners = ()
 
 
-def record_export_graph(graph, storage, *, owners=()):
+CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH = 1
+CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY = 8
+PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS = (
+    CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+)
+
+
+def _executable_instantiation_flags(graph) -> int:
+    """Read the CUDA instantiation bitmask recorded on a live ``CUgraphExec`` handle."""
+    executable = int(graph.raw_cuda_graph_exec())
+    flags = C.c_uint64(0)
+    _cuda_driver().call("cuGraphExecGetFlags", C.c_void_p(executable), C.byref(flags))
+    return int(flags.value)
+
+
+def record_export_graph(
+    graph,
+    storage,
+    *,
+    owners=(),
+    instantiation_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+):
     """Retain a captured template, its executable and external export resources.
 
     Owners must not reference the graph: Torch's destruction finalizer retains
     them independently. Native replay callers must drain before resetting graphs.
+    When ``instantiation_flags`` is an integer bitmask, the graph must retain a
+    live CUDA template without post-instantiation release metadata; export
+    combines ``instantiation_flags`` with any permitted flags already present on
+    the instantiated executable so Helios instantiates the graph with matching
+    flags while honoring per-node stream priorities. Passing ``None`` clears any
+    prior ``_flare_instantiation_flags`` override so export reads flags from the
+    live executable or recorded metadata.
     """
+    if instantiation_flags is not None:
+        if (
+            type(instantiation_flags) is not int
+            or instantiation_flags < 0
+            or instantiation_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
+        ):
+            raise ValueError("graph instantiation flags may only select automatic free and node priority")
+        if getattr(graph, "_flare_graph_metadata", None) is not None:
+            raise ValueError("graph instantiation flags require a retained CUDA graph template")
+        try:
+            template = int(graph.raw_cuda_graph())
+        except RuntimeError as error:
+            raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
+        if not template:
+            raise ValueError("graph instantiation flags require a retained CUDA graph template")
     pools = (storage.pool, storage.graph_pool)
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
@@ -203,6 +252,17 @@ def record_export_graph(graph, storage, *, owners=()):
     # Release these references only when the graph is reset or collected.
     graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
     instantiate_graph(graph)
+    if hasattr(graph, "_flare_instantiation_flags"):
+        delattr(graph, "_flare_instantiation_flags")
+    if instantiation_flags is not None:
+        prior_flags = _executable_instantiation_flags(graph)
+        if (
+            type(prior_flags) is not int
+            or prior_flags < 0
+            or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
+        ):
+            raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+        graph._flare_instantiation_flags = prior_flags | instantiation_flags
     return graph
 
 
@@ -244,9 +304,12 @@ def _graphs(graphs, *, recorder=None):
             continue
         flags = getattr(graph, "_flare_instantiation_flags", None)
         if flags is not None:
-            if type(flags) is not int or flags < 0 or flags & ~9:
+            if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
                 raise ValueError("graph instantiation flags may only select automatic free and node priority")
-            result.append(dict(name=name, graph=int(graph.raw_cuda_graph()), instantiate_flags=flags))
+            template = int(graph.raw_cuda_graph())
+            if not template:
+                raise ValueError("graph instantiation flags require a retained CUDA graph template")
+            result.append(dict(name=name, graph=template, instantiate_flags=flags))
             continue
         executable = int(graph.raw_cuda_graph_exec())
         metadata = getattr(graph, "_flare_graph_metadata", None)
@@ -259,7 +322,11 @@ def _graphs(graphs, *, recorder=None):
 def _cache_options(cache, options=None):
     reuse = None if cache is None else cache.reuse_weights
     if reuse is not None:
-        reuse = dict(reuse, rebuild_manifest=None if options is None else options.get('rebuild_manifest'))
+        reuse = dict(
+            reuse,
+            preparation_manifest=None if options is None else options.get('preparation_manifest'),
+            rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
+        )
     return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
                 reuse_weights=reuse)
 
@@ -324,6 +391,29 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     context, _ = flare_heliopause.current_context()
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
+    extra_modules = {}
+    server = None if bundle_only else {**prepared.server_config, **options}
+    model_contract = prepared.server_config.get("model_contract")
+    has_codec_layout = (
+        isinstance(model_contract, dict)
+        and isinstance(model_contract.get("cache"), dict)
+        and bool(model_contract["cache"].get("codec_layout"))
+    )
+    if has_codec_layout:
+        from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
+
+        cubin_path = compile_gpu_codec_cubin(
+            cache_dir=None if cache is None else cache.kernel_cache
+        )
+        extra_modules[GPU_CODEC_MODULE_NAME] = str(cubin_path)
+        if server is not None:
+            contract_copy = dict(server["model_contract"])
+            cache_copy = dict(contract_copy["cache"])
+            layout_copy = dict(cache_copy["codec_layout"])
+            layout_copy["gpu_module"] = GPU_CODEC_MODULE_NAME
+            cache_copy["codec_layout"] = layout_copy
+            contract_copy["cache"] = cache_copy
+            server = {**server, "model_contract": contract_copy}
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,
         world_size=storage.world, local_ranks=storage.local_ranks,
         publisher=_publisher_metadata(publisher),
@@ -331,10 +421,11 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         peer_mappings=[] if storage.peer_storage is None else
             [part for parts in storage.peer_storage.imported_mappings.values() for part in parts],
         graphs=_graphs(prepared.graphs, recorder=images.native), allocations=[asdict(a) for a in allocations], discover_allocations=True,
+        modules=extra_modules,
         events=prepared.export_events, numeric=numeric, inactive=inactive,
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
-        execution=prepared.export_manifest(), server=None if bundle_only else {**prepared.server_config, **options},
+        execution=prepared.export_manifest(), server=server,
         core_data=None if bundle_only or prepared.core_data is None else prepared.core_data.export_metadata(),
         rebuild_weights=None if getattr(prepared, "rebuild_weights", None) is None else
             rebuild_weights_metadata(prepared.rebuild_weights),

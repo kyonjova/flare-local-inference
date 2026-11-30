@@ -303,8 +303,16 @@ impl TensorParallelExecutor {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if self.pending.iter().any(|frame| frame.dispatched.elapsed() > TIMEOUT) {
-            return Err(invalid("tensor-parallel graph completion deadline expired"));
+        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
+            let elapsed = frame.dispatched.elapsed();
+            (elapsed > TIMEOUT).then_some((frame, elapsed))
+        }) {
+            return Err(invalid(protocol::format_completion_deadline_error(
+                frame,
+                self.local.manifest(),
+                elapsed,
+                self.pending.len(),
+            )));
         }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
@@ -347,12 +355,21 @@ impl TensorParallelExecutor {
             if self.local.validate_submission(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
-            for peer in &mut self.peers {
-                peer.channel.send(COMMIT, &identity(frame.fence, frame.graph))?;
-            }
-            if self.local.submit(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
-                return Err(invalid("rank-zero submission changed after coordinated validation"));
-            }
+            let payload = identity(frame.fence, frame.graph);
+            protocol::commit_and_launch(
+                &mut self.peers,
+                |peer| peer.channel.send(COMMIT, &payload),
+                || {
+                    if self.local.submit(frame.graph, &uploads, frame.grammar)?
+                        != Some(frame.fence)
+                    {
+                        return Err(invalid(
+                            "rank-zero submission changed after coordinated validation",
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
             frame.committed = true;
         }
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
@@ -361,7 +378,7 @@ impl TensorParallelExecutor {
         let mut root = frame.completions[0].take().unwrap();
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();
-            let agreement = if self.local.manifest().graphs[root.graph_index].kind == super::GraphKind::Speculative {
+            let agreement = if uses_speculative_agreement(&self.local.manifest().graphs[root.graph_index]) {
                 agree_speculative
             } else { agree };
             agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
@@ -480,6 +497,11 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
         }
     }
     Ok(())
+}
+
+pub(super) fn uses_speculative_agreement(graph: &super::GraphDescriptor) -> bool {
+    graph.kind == super::GraphKind::Speculative
+        || (graph.kind == super::GraphKind::Mixed && graph.token_capacity > 1)
 }
 
 pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {

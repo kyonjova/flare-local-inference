@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Host preflight diagnostics for multi-GPU tensor-parallel serving over PCIe on Linux.
+//! Host preflight diagnostics for tensor-parallel serving on Linux.
+
+#[cfg(any(target_os = "linux", test))]
+mod spark;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,37 +25,36 @@ const NVIDIA_PARAMS_PATH: &str = "/proc/driver/nvidia/params";
 const CMDLINE_PATH: &str = "/proc/cmdline";
 const SYSFS_ROOT: &str = "/sys";
 
-const EXPECTED_REGISTRY_DWORDS: [(&str, &str, u64, &str); 5] = [
-    ("nvidia.registry_dwords.force_p2p", "ForceP2P", 0x11, "0x11"),
+const EXPECTED_REGISTRY_DWORDS: [(&str, &str, &[u64], &str); 4] = [
+    (
+        "nvidia.registry_dwords.force_p2p",
+        "ForceP2P",
+        &[0x11],
+        "0x11",
+    ),
     (
         "nvidia.registry_dwords.rm_force_p2p_type",
         "RMForceP2PType",
-        1,
+        &[1],
         "1",
     ),
     (
         "nvidia.registry_dwords.rm_pcie_p2p_type",
         "RMPcieP2PType",
-        2,
-        "2",
+        &[1, 2],
+        "1 or 2",
     ),
     (
         "nvidia.registry_dwords.grdma_pci_topo_check_override",
         "GrdmaPciTopoCheckOverride",
-        1,
-        "1",
-    ),
-    (
-        "nvidia.registry_dwords.enable_resizable_bar",
-        "EnableResizableBar",
-        1,
+        &[1],
         "1",
     ),
 ];
 
 const NVIDIA_MODPROBE_REMEDIATION: &str = "Configure /etc/modprobe.d/nvidia.conf with: \
 options nvidia NVreg_EnablePCIERelaxedOrderingMode=1 NVreg_EnableResizableBar=1 \
-NVreg_RegistryDwords=\"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1\" \
+NVreg_RegistryDwords=\"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\" \
 and reload the driver or reboot.";
 
 const IOMMU_REMEDIATION: &str =
@@ -64,6 +66,7 @@ const IOMMU_REMEDIATION: &str =
 pub enum CheckStatus {
     Pass,
     Fail,
+    Warn,
     Unverified,
     NotApplicable,
 }
@@ -73,6 +76,7 @@ impl CheckStatus {
         match self {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::Warn => "WARN",
             Self::Unverified => "UNVERIFIED",
             Self::NotApplicable => "N/A",
         }
@@ -86,7 +90,7 @@ impl CheckStatus {
         let code = match self {
             Self::Pass => "1;32",
             Self::Fail => "1;31",
-            Self::Unverified => "1;33",
+            Self::Warn | Self::Unverified => "1;33",
             Self::NotApplicable => "2",
         };
         format!("\x1b[{code}m{label}\x1b[0m")
@@ -218,11 +222,13 @@ fn diagnose(requested_gpus: &[i32]) -> Result<Report> {
     {
         let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
         let probe = probe_linux_gpus(requested_gpus, inherited.as_deref())?;
+        let sysfs = Path::new(SYSFS_ROOT);
         Ok(evaluate_linux_host(
             probe,
-            Path::new(SYSFS_ROOT),
+            sysfs,
             Path::new(NVIDIA_PARAMS_PATH),
             Path::new(CMDLINE_PATH),
+            flare_helios::execution::roce_fabric::discover,
         ))
     }
     #[cfg(not(target_os = "linux"))]
@@ -260,11 +266,13 @@ struct GpuProbe {
     notes: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn evaluate_linux_host(
     probe: GpuProbe,
     sysfs_root: &Path,
     nvidia_params_path: &Path,
     cmdline_path: &Path,
+    discover: impl FnOnce() -> flare_helios::Result<flare_helios::execution::roce_fabric::Fabric>,
 ) -> Report {
     let gpu_bdfs: Vec<String> = probe.gpus.iter().map(|g| g.pci_bus_id.clone()).collect();
     let ancestor_chains = collect_ancestor_chains(sysfs_root, &gpu_bdfs);
@@ -275,51 +283,66 @@ fn evaluate_linux_host(
         Interconnect::Pcie | Interconnect::Mixed
     );
 
+    let spark_check = spark::check_host(sysfs_root, discover);
     let mut notes = probe.notes;
-    if probe.interconnect == Interconnect::NvLink {
+    let mut checks = if probe.interconnect == Interconnect::NvLink {
         notes.push(
             "All selected GPU pairs have NVLink P2P; PCIe TP>1 tuning checks are not required."
                 .into(),
         );
-        return Report {
-            platform: "linux",
-            interconnect: probe.interconnect,
-            pcie_tp_checks_required: false,
-            gpus: probe.gpus,
-            bridges,
-            notes,
-            checks: vec![Check {
-                id: "pcie.interconnect".into(),
-                name: "PCIe TP>1 preflight".into(),
-                status: CheckStatus::NotApplicable,
-                expected: None,
-                actual: Some("NVLink".into()),
-                detail: "Selected GPUs are connected over NVLink.".into(),
-                remediation: None,
-            }],
-            ok: true,
-            all_verified: true,
+        vec![Check {
+            id: "pcie.interconnect".into(),
+            name: "PCIe TP>1 preflight".into(),
+            status: CheckStatus::NotApplicable,
+            expected: None,
+            actual: Some("NVLink".into()),
+            detail: "Selected GPUs are connected over NVLink.".into(),
+            remediation: None,
+        }]
+    } else if spark_check.is_some() && !pcie_tp_checks_required {
+        let (status, detail) = if probe.interconnect == Interconnect::SingleGpu {
+            (
+                CheckStatus::NotApplicable,
+                "PCIe TP>1 checks require at least two selected GPUs.",
+            )
+        } else {
+            (
+                CheckStatus::Unverified,
+                "No GPUs were selected or detected for PCIe topology checks.",
+            )
         };
-    }
+        vec![Check {
+            id: "pcie.interconnect".into(),
+            name: "PCIe TP>1 preflight".into(),
+            status,
+            expected: None,
+            actual: Some(probe.interconnect.description().into()),
+            detail: detail.into(),
+            remediation: None,
+        }]
+    } else {
+        if matches!(
+            probe.interconnect,
+            Interconnect::SingleGpu | Interconnect::NoGpus
+        ) {
+            notes.push(
+                "Fewer than two GPUs selected; reporting host readiness for PCIe TP>1 serving."
+                    .into(),
+            );
+        }
 
-    if matches!(
-        probe.interconnect,
-        Interconnect::SingleGpu | Interconnect::NoGpus
-    ) {
-        notes.push(
-            "Fewer than two GPUs selected; reporting host readiness for PCIe TP>1 serving.".into(),
-        );
-    }
+        let params_text = std::fs::read_to_string(nvidia_params_path);
+        let params_result = params_text
+            .as_deref()
+            .map_err(|error| format!("cannot read {}: {error}", nvidia_params_path.display()));
+        let mut checks = check_nvidia_params(params_result);
+        let cmdline = std::fs::read_to_string(cmdline_path).ok();
+        checks.push(check_iommu(sysfs_root, &gpu_bdfs, cmdline.as_deref()));
+        checks.push(check_acs(sysfs_root, &bridges));
+        checks
+    };
 
-    let params_text = std::fs::read_to_string(nvidia_params_path);
-    let params_result = params_text
-        .as_deref()
-        .map_err(|error| format!("cannot read {}: {error}", nvidia_params_path.display()));
-    let mut checks = check_nvidia_params(params_result);
-
-    let cmdline = std::fs::read_to_string(cmdline_path).ok();
-    checks.push(check_iommu(sysfs_root, &gpu_bdfs, cmdline.as_deref()));
-    checks.push(check_acs(sysfs_root, &bridges));
+    checks.extend(spark_check);
 
     Report {
         platform: "linux",
@@ -446,7 +469,7 @@ fn all_pairs_nvlink_by_pci_bdfs(gpu_bdfs: &[String]) -> Option<bool> {
 /// Render a human-readable `flare doctor` report into `canvas`.
 pub fn render(report: &Report, mut canvas: Canvas) -> String {
     let color = canvas.is_color();
-    canvas.open("Flare doctor · PCIe TP>1 preflight");
+    canvas.open("Flare doctor · Host preflight");
     canvas.row("platform", report.platform);
     canvas.row("interconnect", report.interconnect.description());
     canvas.row(
@@ -493,7 +516,7 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
 
     let mut remediations = Vec::new();
     for check in &report.checks {
-        if matches!(check.status, CheckStatus::Fail | CheckStatus::Unverified)
+        if matches!(check.status, CheckStatus::Fail | CheckStatus::Warn | CheckStatus::Unverified)
             && let Some(hint) = &check.remediation
             && !remediations.contains(hint)
         {
@@ -507,26 +530,12 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
         }
     }
 
-    let passed = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Pass)
-        .count();
-    let failed = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Fail)
-        .count();
-    let unverified = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Unverified)
-        .count();
-    let na = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::NotApplicable)
-        .count();
+    let count = |status| report.checks.iter().filter(|c| c.status == status).count();
+    let passed = count(CheckStatus::Pass);
+    let failed = count(CheckStatus::Fail);
+    let warnings = count(CheckStatus::Warn);
+    let unverified = count(CheckStatus::Unverified);
+    let na = count(CheckStatus::NotApplicable);
 
     let mut summary = Vec::new();
     if passed > 0 {
@@ -534,6 +543,11 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
     }
     if failed > 0 {
         summary.push(format!("{failed} failed"));
+    }
+    if warnings == 1 {
+        summary.push("1 warning".into());
+    } else if warnings > 1 {
+        summary.push(format!("{warnings} warnings"));
     }
     if unverified > 0 {
         summary.push(format!("{unverified} unverified"));
@@ -546,13 +560,11 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
     if failed > 0 {
         canvas.row("status", &CheckStatus::Fail.styled(color));
     } else if unverified > 0 {
-        canvas.row(
-            "status",
-            &format!(
-                "{} (run with sudo to complete privileged checks)",
-                CheckStatus::Unverified.styled(color)
-            ),
-        );
+        canvas.row("status", &CheckStatus::Unverified.styled(color));
+    } else if warnings > 0 {
+        canvas.row("status", &CheckStatus::Warn.styled(color));
+    } else if passed == 0 && na > 0 {
+        canvas.row("status", &CheckStatus::NotApplicable.styled(color));
     } else {
         canvas.row("status", &CheckStatus::Pass.styled(color));
     }
@@ -678,12 +690,12 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
 
     let dwords_raw = params.get("RegistryDwords").map(String::as_str).unwrap_or("");
     let dwords = parse_registry_dwords(dwords_raw);
-    for (id, key, expected_val, expected_display) in EXPECTED_REGISTRY_DWORDS {
+    for (id, key, expected_vals, expected_display) in EXPECTED_REGISTRY_DWORDS {
         let actual = dwords.get(key).cloned();
         let matches = actual
             .as_deref()
             .and_then(parse_u64_param)
-            .is_some_and(|v| v == expected_val);
+            .is_some_and(|v| expected_vals.contains(&v));
         checks.push(Check {
             id: id.into(),
             name: format!("RegistryDwords {key}"),
@@ -1502,23 +1514,91 @@ mod tests {
 ResmanDebugLevel: 4294967295
 EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 1
-RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1"
+RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1"
 "#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gb10_and_n1x_without_cx7_skip_fabric_preflight() {
+        use flare_helios::core::naming::GB10_DEVICES;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path();
+        let gpu = sysfs.join("bus/pci/devices/000f:01:00.0");
+        fs::create_dir_all(&gpu).unwrap();
+        fs::write(gpu.join("vendor"), "0x10de\n").unwrap();
+        let report = |interconnect| {
+            evaluate_linux_host(
+                GpuProbe {
+                    gpus: Vec::new(),
+                    interconnect,
+                    notes: Vec::new(),
+                },
+                sysfs,
+                &sysfs.join("params"),
+                &sysfs.join("cmdline"),
+                || panic!("RoCE discovery must be skipped when there is no CX7 adapter"),
+            )
+        };
+
+        fs::write(gpu.join("device"), "0x2b85\n").unwrap();
+        assert!(
+            report(Interconnect::SingleGpu)
+                .checks
+                .iter()
+                .all(|check| check.id != "spark.cx7")
+        );
+
+        for device in GB10_DEVICES {
+            fs::write(gpu.join("device"), format!("0x{device:04x}\n")).unwrap();
+            let report = report(Interconnect::SingleGpu);
+            assert!(report.ok);
+            assert_eq!(report.checks.len(), 2);
+            assert!(
+                report.checks.iter().any(|check| check.id == "pcie.interconnect")
+            );
+            let cx7 = report
+                .checks
+                .iter()
+                .find(|check| check.id == "spark.cx7")
+                .unwrap();
+            assert!(
+                report.checks.iter().all(|check| check.status == CheckStatus::NotApplicable)
+            );
+            assert_eq!(
+                serde_json::to_value(cx7).unwrap()["status"],
+                "not_applicable"
+            );
+            assert!(!render(&report, Canvas::sized(100, false)).contains("PASS"));
+        }
+
+        let report = report(Interconnect::NoGpus);
+        assert!(report.ok);
+        assert!(!report.all_verified);
+        let pcie = report
+            .checks
+            .iter()
+            .find(|check| check.id == "pcie.interconnect")
+            .unwrap();
+        assert_eq!(pcie.status, CheckStatus::Unverified);
+    }
 
     #[test]
     fn nvidia_params_parser_and_checks_validate_all_required_fields() {
         let checks = check_nvidia_params(Ok(HEALTHY_NVIDIA_PARAMS));
-        assert_eq!(checks.len(), 7);
+        assert_eq!(checks.len(), 6);
         assert!(
             checks.iter().all(|c| c.status == CheckStatus::Pass),
             "{checks:#?}"
         );
 
-        // Decimal ForceP2P=17 equals 0x11; extra whitespace and extra keys are accepted.
+        // Decimal ForceP2P=17 equals 0x11; RMPcieP2PType=1 (forced BAR1) and 2 (auto) are both
+        // accepted; extra whitespace and extra keys (including redundant EnableResizableBar=1 in
+        // RegistryDwords) are accepted.
         let variant = r#"
 EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 1
-RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=2; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;"
+RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=1; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;"
 "#;
         let checks = check_nvidia_params(Ok(variant));
         assert!(
@@ -1526,10 +1606,30 @@ RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=
             "{checks:#?}"
         );
 
+        // Out-of-range RMPcieP2PType=3 or omitted RMPcieP2PType fails.
+        for bad_val in [Some("3"), None] {
+            let dwords = match bad_val {
+                Some(v) => format!(
+                    "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType={v};GrdmaPciTopoCheckOverride=1"
+                ),
+                None => "ForceP2P=0x11;RMForceP2PType=1;GrdmaPciTopoCheckOverride=1".to_owned(),
+            };
+            let text = format!(
+                "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"{dwords}\"\n"
+            );
+            let checks = check_nvidia_params(Ok(&text));
+            let by_id: BTreeMap<&str, &Check> =
+                checks.iter().map(|c| (c.id.as_str(), c)).collect();
+            assert_eq!(
+                by_id["nvidia.registry_dwords.rm_pcie_p2p_type"].status,
+                CheckStatus::Fail
+            );
+        }
+
         // Missing or wrong values fail individually with expected/actual details.
         let broken = r#"
 EnablePCIERelaxedOrderingMode: 0
-EnableResizableBar: 1
+EnableResizableBar: 0
 RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
 "#;
         let checks = check_nvidia_params(Ok(broken));
@@ -1538,7 +1638,10 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
             CheckStatus::Fail
         );
-        assert_eq!(by_id["nvidia.enable_resizable_bar"].status, CheckStatus::Pass);
+        assert_eq!(
+            by_id["nvidia.enable_resizable_bar"].status,
+            CheckStatus::Fail
+        );
         assert_eq!(
             by_id["nvidia.registry_dwords.force_p2p"].status,
             CheckStatus::Fail
@@ -1555,9 +1658,9 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             by_id["nvidia.registry_dwords.grdma_pci_topo_check_override"].status,
             CheckStatus::Fail
         );
-        assert_eq!(
-            by_id["nvidia.registry_dwords.enable_resizable_bar"].status,
-            CheckStatus::Fail
+        assert!(
+            !by_id.contains_key("nvidia.registry_dwords.enable_resizable_bar"),
+            "EnableResizableBar is verified via the top-level driver param, not duplicated in RegistryDwords"
         );
         assert!(
             by_id["nvidia.registry_dwords.force_p2p"]
@@ -1851,6 +1954,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             dir.path(),
             &dir.path().join("missing-params"),
             &dir.path().join("missing-cmdline"),
+            || panic!("RoCE discovery must be skipped on this host"),
         );
         assert!(report.ok);
         assert!(!report.pcie_tp_checks_required);
@@ -1879,7 +1983,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         // Healthy params + IOMMU pass `evaluate_run_basic_checks` even when ACS config is absent/enabled.
         fs::write(
             &params,
-            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1\"\n",
+            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n",
         )
         .unwrap();
         let healthy = evaluate_run_basic_checks(&bdfs, dir.path(), &params, &cmdline);
@@ -1909,7 +2013,9 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             interconnect: Interconnect::Pcie,
             notes: Vec::new(),
         };
-        let report = evaluate_linux_host(pcie_probe, dir.path(), &params, &cmdline);
+        let report = evaluate_linux_host(pcie_probe, dir.path(), &params, &cmdline, || {
+            panic!("RoCE discovery must be skipped on this host")
+        });
         assert!(!report.ok);
         let plain = render(&report, Canvas::sized(100, false));
         assert!(plain.contains("Flare doctor"), "{plain}");

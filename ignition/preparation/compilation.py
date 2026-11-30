@@ -30,6 +30,10 @@ _OPTIONS = {'max_autotune': True, 'emulate_precision_casts': True,
             'compile_threads': min(16, os.cpu_count() or 1)}
 if os.name == 'nt':
     _OPTIONS['worker_start_method'] = 'spawn'
+
+
+def _compile_options(options=None):
+    return dict(_OPTIONS) if options is None else {**_OPTIONS, **options}
 # Compiled forwards and their guards persist beside b12x kernels and tuning selections.
 DEFAULT_CACHE_ROOT = Path.home() / '.cache' / 'flare' / 'kernels'
 
@@ -388,12 +392,56 @@ def _lower_storage(module):
             node.target = torch.ops.flare.native_layer_norm.default
         elif node.op == 'call_function' and node.target is torch.ops.aten._fused_rms_norm.default:
             node.target = torch.ops.flare.native_rms_norm.default
+        elif (node.op == 'call_function' and node.target is torch.ops.aten.lift_fresh_copy.default
+                and len(node.args) == 1 and isinstance(node.args[0], torch.fx.Node)
+                and node.args[0].op == 'get_attr'):
+            source = node.args[0]
+            constant = operator.attrgetter(source.target)(module)
+            if (isinstance(constant, torch.Tensor)
+                    and not isinstance(constant, torch._subclasses.FakeTensor)
+                    and constant.ndim == 0 and constant.device.type == 'cpu'):
+                with torch._C._DisableTorchDispatch():
+                    scalar = constant.item()
+                with graph.inserting_before(node):
+                    replacement = graph.call_function(
+                        torch.ops.aten.scalar_tensor.default,
+                        (scalar,),
+                        {'dtype': constant.dtype, 'layout': torch.strided, 'device': torch.device('cpu')},
+                    )
+                    replacement.meta = node.meta.copy()
+                node.replace_all_uses_with(replacement)
+                graph.erase_node(node)
+                if not source.users:
+                    graph.erase_node(source)
+                    parent_path, _, attr_name = source.target.rpartition('.')
+                    owner = operator.attrgetter(parent_path)(module) if parent_path else module
+                    if hasattr(owner, attr_name):
+                        delattr(owner, attr_name)
     for node in reversed(list(graph.nodes)):
         if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
                 and node.target._schema.name in (
                     'profiler::_record_function_enter', 'profiler::_record_function_enter_new',
                     'profiler::_record_function_exit')):
             graph.erase_node(node)
+    # Keep element extractions adjacent to immutable multi-output aten producers so
+    # snapshots of fresh tuple elements precede any later mutation of their inputs.
+    extraction_anchors = {}
+    for node in list(graph.nodes):
+        if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
+                and node.target.namespace == 'aten' and not node.target._schema.is_mutable
+                and not isinstance(node.meta.get('val'), torch.Tensor)):
+            extraction_anchors[node] = node
+        elif (node.op == 'call_function' and node.target is operator.getitem
+              and len(node.args) == 2 and not node.kwargs
+              and isinstance(node.args[0], torch.fx.Node) and isinstance(node.args[1], int)
+              and node.args[0] in extraction_anchors):
+            source = node.args[0]
+            anchor = extraction_anchors[source]
+            if anchor.next is not node:
+                anchor.append(node)
+            extraction_anchors[source] = node
+            if not isinstance(node.meta.get('val'), torch.Tensor):
+                extraction_anchors[node] = node
     originals = list(graph.nodes)
     bases = {}
     keys = {}
@@ -479,7 +527,10 @@ def _lower_storage(module):
         if node in keys and keys[node] in regions:
             accesses[node] = {keys[node]}
         else:
-            accesses[node] = set().union(*(accesses[arg] for arg in node.all_input_nodes))
+            deps = set().union(*(accesses[arg] for arg in node.all_input_nodes))
+            if node in keys:
+                deps.add(keys[node])
+            accesses[node] = deps
     positions = {node: index for index, node in enumerate(originals)}
     last_write = {keys[arg]: positions[node] for node in originals for arg in mutations.get(node, ())}
 
@@ -518,6 +569,24 @@ def _lower_storage(module):
             deferred.add(node)
         else:
             opaque.update(key_for(arg) for arg in tensor_operands(node) if key_for(arg) in bases)
+    opaque_mutable_keys = {
+        keys[arg] for node, operands in mutations.items()
+        if operands and node not in deferred for arg in operands
+    }
+    for node in originals:
+        if node.target is not torch.ops.aten.clone.default or keys.get(node) not in opaque_mutable_keys:
+            continue
+        source = node.args[0] if node.args else None
+        source_val = source.meta.get('val') if isinstance(source, torch.fx.Node) else None
+        if (isinstance(source, torch.fx.Node) and isinstance(source_val, torch.Tensor)
+                and keys.get(source) not in bases and len(source.users) == 1
+                and int(source_val.storage_offset()) == 0 and source_val.is_contiguous()
+                and source_val.numel() * source_val.element_size() == source_val.untyped_storage().nbytes()):
+            continue
+        # Functionalization reconstructs mutable views relative to the clone's
+        # zero offset. Folding that clone into an offset, non-contiguous, sliced,
+        # or shared source corrupts mutable operands. Preserve its allocation boundary.
+        materialize.setdefault(node, [])
     temporary_owners = {}
     for node, key in keys.items():
         temporary_owners.setdefault(key, node)
@@ -647,8 +716,9 @@ def _reads_across_mutations(nodes, keys, mutations):
     last_use = {node: max((positions[user] for user in node.users), default=-1) for node in nodes}
     # Inductor can inline an expression into a later consumer after its input was overwritten.
     for node in reversed(nodes):
-        if (isinstance(node.target, torch._ops.OpOverload)
-                and node.target.namespace == 'aten' and not node.target._schema.is_mutable):
+        if ((isinstance(node.target, torch._ops.OpOverload)
+             and node.target.namespace == 'aten' and not node.target._schema.is_mutable)
+                or node.target is operator.getitem):
             for operand in node.all_input_nodes:
                 last_use[operand] = max(last_use[operand], last_use[node])
     mutations = {node: {keys[operand] for operand in operands}
@@ -656,6 +726,7 @@ def _reads_across_mutations(nodes, keys, mutations):
     mutable = set().union(*mutations.values()) if mutations else set()
     live, fresh, required = {}, set(), {}
     fresh_by_storage = {}
+    pure_inputs = {}
     expires = [[] for _ in range(len(nodes) + 1)]
 
     def forget(value, pending):
@@ -682,10 +753,25 @@ def _reads_across_mutations(nodes, keys, mutations):
             pending = live.pop(value, None)
             if pending:
                 forget(value, pending)
-        if (node in keys and node.op == 'call_function'
-                and isinstance(node.target, torch._ops.OpOverload) and node.target.namespace == 'aten'):
-            if keys[node] not in {keys[arg] for arg in operands if arg in keys}:
-                fresh.add(node)
+        if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
+                and node.target.namespace == 'aten'):
+            if node in keys:
+                if keys[node] not in {keys[arg] for arg in operands if arg in keys}:
+                    fresh.add(node)
+                live[node] = reads
+            elif not node.target._schema.is_mutable:
+                pure_inputs[node] = {keys[arg] for arg in operands if arg in keys}
+                live[node] = reads
+            else:
+                continue
+        elif (node.op == 'call_function' and node.target is operator.getitem
+              and node.args and node.args[0] in pure_inputs):
+            source_keys = pure_inputs[node.args[0]]
+            if node in keys:
+                if keys[node] not in source_keys:
+                    fresh.add(node)
+            else:
+                pure_inputs[node] = source_keys
             live[node] = reads
         elif node in keys and keys[node] in mutable:
             live[node] = {keys[node]}

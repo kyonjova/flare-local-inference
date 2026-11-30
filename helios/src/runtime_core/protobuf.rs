@@ -15,6 +15,7 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/flare.runtime.rs"));
 }
 
+#[allow(deprecated)]
 impl wire::RebuildManifest {
     /// Resolve the recorded draft-body conversion for preparation compatibility.
     /// An omitted DFlash2 override inherits online conversion's `all` scope;
@@ -50,13 +51,38 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
+pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result<()> {
+    let mut parsed = Vec::with_capacity(contract.core_parameters.len());
+    for parameter in &contract.core_parameters {
+        let default_value = required(parameter.default_value, "core parameter default_value")?;
+        let range = match &parameter.range {
+            Some(range) => Some(crate::model::contract::CoreParameterRange {
+                min: required(range.min, "core parameter range min")?,
+                max: required(range.max, "core parameter range max")?,
+            }),
+            None => None,
+        };
+        parsed.push(crate::model::contract::CoreParameter {
+            name: parameter.name.clone(),
+            default_value,
+            range,
+        });
+    }
+    crate::model::contract::validate_core_parameter_declarations(&parsed)
+        .map_err(|error| invalid(error.to_string()))
+}
+
 pub(super) fn serving_contract(
     value: wire::ServingContract,
     _prepared_concurrency: u64,
 ) -> Result<serde_json::Value> {
-    if value.model_contract.as_ref().is_none_or(|contract| !(1..=3).contains(&contract.version)) {
+    let Some(contract) = value.model_contract.as_ref() else {
+        return Err(invalid("unsupported prepared model contract version; re-export the model core"));
+    };
+    if !(1..=3).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
+    validate_core_parameters(contract)?;
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -319,6 +345,46 @@ pub(super) fn validate_persistent_workers(core: &Core, execution: &wire::Executi
             "persistent worker stop flag offset must be 4-byte aligned and in bounds",
         ));
     }
+    match (worker.metrics.as_ref(), worker.metrics_count) {
+        (None, 0) => {}
+        (Some(_), 0) => {
+            return Err(invalid(
+                "persistent worker metrics reference requires a positive metrics_count",
+            ));
+        }
+        (None, _) => {
+            return Err(invalid(
+                "persistent worker metrics_count requires a metrics reference",
+            ));
+        }
+        (Some(metrics), count) => {
+            let metrics_alloc = core
+                .allocations
+                .iter()
+                .find(|a| {
+                    a.name == metrics.allocation
+                        && matches!(a.memory, Memory::MappedHost)
+                        && a.sizing.is_none()
+                })
+                .ok_or_else(|| {
+                    invalid("persistent worker metrics must reside in a mapped host allocation")
+                })?;
+            let metrics_offset = size(metrics.offset)?;
+            let metrics_bytes = (count as usize)
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or_else(|| invalid("persistent worker metrics size overflow"))?;
+            let metrics_end = metrics_offset
+                .checked_add(metrics_bytes)
+                .ok_or_else(|| invalid("persistent worker metrics offset overflow"))?;
+            if metrics_offset % std::mem::align_of::<u64>() != 0
+                || metrics_end > metrics_alloc.nbytes
+            {
+                return Err(invalid(
+                    "persistent worker metrics offset must be 8-byte aligned and in bounds",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -414,6 +480,7 @@ mod tests {
     use prost::Message;
 
     #[test]
+    #[allow(deprecated)]
     fn draft_body_precision_resolves_only_documented_inheritance() {
         for (method, online, scope, explicit, expected) in [
             ("dflash2", true, "all", None, Some("mxfp8")),
@@ -837,6 +904,7 @@ mod tests {
             contract.inputs[0].indexing,
             crate::model::contract::InputIndexing::PackedToken
         );
+        assert!(contract.inputs[0].parameter.is_empty());
         let execution =
             wire::ExecutionGraph::decode(b"\x12\x0escored_prefill\x20\x01\x28\x40".as_slice())
                 .unwrap();
@@ -846,6 +914,103 @@ mod tests {
         );
         assert_eq!(execution.draft_tokens, None);
         assert_eq!(execution.packed_tokens(), 64);
+    }
+
+    #[test]
+    fn core_parameter_declarations_and_bindings_round_trip_additively() {
+        let contract = wire::ModelContract {
+            version: 3,
+            core_parameters: vec![
+                wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(0.),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.),
+                        max: Some(1.),
+                    }),
+                },
+                wire::CoreParameter {
+                    name: "residual_gain".into(),
+                    default_value: Some(0.25),
+                    range: None,
+                },
+            ],
+            graphs: vec![wire::GraphContract {
+                inputs: vec![wire::ValueBinding {
+                    buffer: "request_gain".into(),
+                    source: 43,
+                    indexing: 3,
+                    parameter: "gain".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, contract);
+        validate_core_parameters(&restored).unwrap();
+        let binding: crate::model::contract::ValueBinding = serde_json::from_value(
+            serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            binding.source,
+            crate::model::contract::ValueSource::CoreParameter
+        );
+        assert_eq!(binding.parameter, "gain");
+
+        let previous = wire::ModelContract::decode(b"\x08\x03".as_slice()).unwrap();
+        assert_eq!(previous.version, 3);
+        assert!(previous.core_parameters.is_empty());
+        validate_core_parameters(&previous).unwrap();
+
+        for invalid_contract in [
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: None,
+                    range: None,
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(0.5),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: None,
+                    }),
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(2.0),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    }),
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(f32::NAN),
+                    range: None,
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(validate_core_parameters(&invalid_contract).is_err());
+        }
     }
 
     #[test]
@@ -1611,12 +1776,28 @@ mod payload_tests {
                 allocation: "worker_ctrl".into(),
                 offset: 0,
             }),
+            metrics: None,
+            metrics_count: 0,
         };
-        // Round-trip through protobuf wire encoding.
+        // Round-trip through protobuf wire encoding without metrics.
         let encoded = valid.encode_to_vec();
         let decoded = wire::PersistentWorker::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded, valid);
         base_core(vec![decoded.clone()]).validate().unwrap();
+
+        // Round-trip with optional mapped-host u64 counters.
+        let valid_with_metrics = wire::PersistentWorker {
+            metrics: Some(wire::Reference {
+                allocation: "worker_ctrl".into(),
+                offset: 64,
+            }),
+            metrics_count: 8,
+            ..valid.clone()
+        };
+        let encoded_metrics = valid_with_metrics.encode_to_vec();
+        let decoded_metrics = wire::PersistentWorker::decode(encoded_metrics.as_slice()).unwrap();
+        assert_eq!(decoded_metrics, valid_with_metrics);
+        base_core(vec![decoded_metrics.clone()]).validate().unwrap();
 
         // Declaring more than one persistent worker is rejected explicitly.
         let mut second = decoded.clone();
@@ -1627,8 +1808,12 @@ mod payload_tests {
             .to_string();
         assert!(err.contains("at most one persistent worker"), "{err}");
 
-        for mutation in 0..8 {
-            let mut bad = decoded.clone();
+        for mutation in 0..13 {
+            let mut bad = if mutation < 8 {
+                decoded.clone()
+            } else {
+                decoded_metrics.clone()
+            };
             match mutation {
                 0 => bad.worker_sm_count = 0,
                 1 => bad.graph = "missing".into(),
@@ -1637,7 +1822,12 @@ mod payload_tests {
                 4 => bad.stop_flag = None,
                 5 => bad.stop_flag.as_mut().unwrap().allocation = "device_buf".into(),
                 6 => bad.stop_flag.as_mut().unwrap().offset = 2,
-                _ => bad.stop_flag.as_mut().unwrap().offset = 4096,
+                7 => bad.stop_flag.as_mut().unwrap().offset = 4096,
+                8 => bad.metrics = None,
+                9 => bad.metrics_count = 0,
+                10 => bad.metrics.as_mut().unwrap().allocation = "device_buf".into(),
+                11 => bad.metrics.as_mut().unwrap().offset = 68,
+                _ => bad.metrics.as_mut().unwrap().offset = 4096 - 56,
             }
             assert!(
                 base_core(vec![bad]).validate().is_err(),

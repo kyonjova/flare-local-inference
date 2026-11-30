@@ -185,6 +185,7 @@ pub enum StoreEvent {
 /// Counters every store maintains; rates are bytes per second of completed transfers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StoreStats {
+    pub decode: crate::codec_copy::DecodeStats,
     pub retirement_paths: u64,
     pub retirement_max_depth: u64,
     pub retirement_ns: u64,
@@ -434,6 +435,9 @@ pub fn worth_transfer(
     estimated_seconds: f64,
     prefill_tokens_per_second: f64,
 ) -> bool {
+    if !estimated_seconds.is_finite() || !prefill_tokens_per_second.is_finite() {
+        return false;
+    }
     estimated_seconds < 0.5 * gained_tokens as f64 / prefill_tokens_per_second.max(1.0)
 }
 
@@ -469,5 +473,7 @@ mod tests {
         let mut slow = hit.clone();
         slow.estimated_seconds = 0.6;
         assert!(!worth_fetching(&slow, 8000.0));
+        assert!(!worth_transfer(8000, 0.1, f64::NAN));
+        assert!(!worth_transfer(8000, f64::NAN, 8000.0));
     }
 }

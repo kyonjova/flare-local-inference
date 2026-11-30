@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::Value;
 
 use super::format::{Core, invalid};
-use crate::{Result, execution::BATCH_CAPACITIES};
+use crate::{Result, execution::REQUEST_LANES};
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -24,11 +24,12 @@ pub struct LoadOptions {
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
     /// When absent, enabled for disk tables on discrete GPUs.
     pub embedding_table_resident_scales: Option<bool>,
+    /// Disable advisory host row-cache warming from graph-published lookahead mailboxes.
+    pub no_embedding_table_prefetch: bool,
     /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
-    pub history_drafts: Option<bool>,
     /// Select one exact packed verification capacity per batch before proposal sampling.
     pub mtp_verification_token_budget: Option<usize>,
     /// Retain every captured packed verification capacity at or below this total-row ceiling.
@@ -54,6 +55,12 @@ impl LoadOptions {
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
+    pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
+        cache_bytes != 0
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && !self.no_embedding_table_prefetch
+    }
+
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
             if has_tables
@@ -67,6 +74,10 @@ impl LoadOptions {
     }
 
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.prefix_cache
+            .validate_compression()
+            .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
+            .map_err(|error| invalid(error.to_string()))?;
         if self.mtp_verification_token_budget.is_some()
             && self.mtp_max_verification_token_budget.is_some()
         {
@@ -83,10 +94,6 @@ impl LoadOptions {
             }
             if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
                 return Err(invalid("embedding table workers require disk storage"));
-            }
-            #[cfg(unix)]
-            if workers != 1 {
-                return Err(invalid("parallel embedding disk workers require Windows"));
             }
         }
         if self
@@ -116,7 +123,7 @@ impl LoadOptions {
                 "runtime concurrency must be 1 through the captured maximum {prepared}"
             )));
         }
-        let widths = config
+        let raw_widths = config
             .get("speculative_widths")
             .map(|value| {
                 value
@@ -133,40 +140,69 @@ impl LoadOptions {
             })
             .transpose()?
             .unwrap_or_default();
-        crate::scheduler::speculation::validate_widths(&widths)?;
+        crate::scheduler::speculation::validate_widths(&raw_widths)?;
         let token_capacity = config
             .get("speculative_token_capacity")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if !widths.is_empty() && token_capacity == 0 {
+        if !raw_widths.is_empty() && token_capacity == 0 {
             return Err(invalid("speculative token capacity must be positive"));
-        }
-        let maximum = execution.graphs.iter().filter(|g| g.kind == "speculative")
-            .filter_map(|g| g.draft_tokens).max().unwrap_or(0) as usize;
-        let drafts = self.mtp_draft_tokens.unwrap_or(maximum);
-        if drafts > maximum {
-            return Err(invalid(format!("runtime MTP draft tokens must be 0 through the captured maximum {maximum}")));
         }
         let captured_fixed = config.get("speculative_fixed_width")
             .filter(|value| !value.is_null())
             .map(|value| value.as_u64().and_then(|width| usize::try_from(width).ok())
                 .ok_or_else(|| invalid("speculative_fixed_width must be an integer or null")))
             .transpose()?;
-        if captured_fixed.is_some_and(|width| !widths.contains(&width)) {
+        if captured_fixed.is_some_and(|width| !raw_widths.contains(&width)) {
             return Err(invalid("fixed verification width is outside the captured widths"));
+        }
+        if let Some(source) = config.get("speculative_proposal_source").and_then(Value::as_str)
+            && !matches!(source, "" | "mtp" | "copy")
+        {
+            return Err(invalid("unknown speculative proposal source"));
+        }
+        let has_copy_graphs = execution.graphs.iter().any(|g| g.draft_source == 2);
+        let widths = if has_copy_graphs {
+            let mtp_widths: Vec<_> = raw_widths
+                .iter()
+                .copied()
+                .filter(|width| {
+                    execution.graphs.iter().any(|graph| {
+                        graph.kind == "speculative"
+                            && graph.draft_source == 1
+                            && graph.token_capacity == *width as u64
+                    })
+                })
+                .collect();
+            if !mtp_widths.is_empty() {
+                crate::scheduler::speculation::validate_widths(&mtp_widths)?;
+            }
+            mtp_widths
+        } else {
+            raw_widths
+        };
+        let captured_fixed = captured_fixed.filter(|width| widths.contains(width));
+        let maximum = execution.graphs.iter()
+            .filter(|g| g.kind == "speculative" && g.draft_source == 1)
+            .filter_map(|g| g.draft_tokens).max().unwrap_or(0) as usize;
+        let drafts = self.mtp_draft_tokens.unwrap_or(maximum);
+        if drafts > maximum {
+            return Err(invalid(format!("runtime MTP draft tokens must be 0 through the captured maximum {maximum}")));
         }
         if widths.is_empty() && self.adaptive_verification.is_some() {
             return Err(invalid("verification policy requires a core captured with speculation"));
         }
-        let source = match config.get("speculative_proposal_source").and_then(Value::as_str).unwrap_or("mtp") {
-            "mtp" => 1,
-            "copy" => 2,
-            _ => return Err(invalid("unknown speculative proposal source")),
-        };
         let adaptive = self.adaptive_verification.unwrap_or(captured_fixed.is_none());
+        let speculative_max_batch = execution
+            .graphs
+            .iter()
+            .filter(|g| g.kind == "speculative" && g.draft_source == 1 && g.batch_capacity >= active as u64)
+            .map(|g| g.batch_capacity)
+            .min()
+            .unwrap_or(active as u64);
         let eligible_widths: BTreeSet<_> = execution.graphs.iter().filter(|graph|
-            graph.kind == "speculative" && graph.batch_capacity <= active.next_power_of_two() as u64
-                && graph.draft_source == source && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
+            graph.kind == "speculative" && graph.batch_capacity <= speculative_max_batch
+                && graph.draft_source == 1 && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
                 && widths.contains(&(graph.token_capacity as usize))
                 && (graph.token_capacity == 1 || graph.packed_token_capacity <= token_capacity))
             .map(|graph| graph.token_capacity as usize).collect();
@@ -176,9 +212,6 @@ impl LoadOptions {
                 .ok_or_else(|| invalid("no captured speculative width fits the requested draft depth"))?) };
         let enabled = drafts > 0 && fixed != Some(1) && !widths.is_empty();
         let fixed = enabled.then_some(fixed).flatten();
-        if self.history_drafts == Some(true) && (!enabled || source != 1) {
-            return Err(invalid("--history-drafts requires enabled learned speculation"));
-        }
         if enabled && (eligible_widths.iter().all(|width| *width == 1)
             || fixed.is_some_and(|width| !eligible_widths.contains(&width))) {
             return Err(invalid("no captured speculative width fits the requested draft depth and fixed width"));
@@ -209,15 +242,14 @@ impl LoadOptions {
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
                 let valid = match kind {
-                    GraphKind::Mixed => graph.batch_capacity >= 2
-                        && BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize))
+                    GraphKind::Mixed => (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
                         && graph.prefill_capacity >= 64 && graph.prefill_capacity.is_multiple_of(64)
                         && graph.prefill_capacity <= config["prefill_chunk_size"].as_u64().unwrap_or(0)
                         && graph.speculation_enabled.is_some()
                         && if speculative { (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity) } else { graph.token_capacity == 1 },
                     GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
-                    GraphKind::Speculative => BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize)) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
-                    _ => BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize)) && graph.token_capacity == 1,
+                    GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
+                    _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
                 if !valid || graph.batch_capacity > prepared.next_power_of_two() as u64
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
@@ -265,12 +297,25 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
+            let generation_kind = if enabled { "speculative" } else { "decode" };
+            let max_batch = execution
+                .graphs
+                .iter()
+                .filter(|g| {
+                    g.kind == generation_kind
+                        && (!enabled || g.draft_source == 1)
+                        && g.batch_capacity >= active as u64
+                })
+                .map(|g| g.batch_capacity)
+                .min()
+                .unwrap_or(active as u64);
             execution.graphs.retain(|graph| {
-                graph.batch_capacity <= active.next_power_of_two() as u64
+                let limit = if graph.kind == "mixed" && active < 2 { 0 } else { max_batch };
+                graph.batch_capacity <= limit
                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
-                        || enabled && graph.draft_source == source
+                        || enabled && graph.draft_source == 1
                             && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
                             && widths.contains(&(graph.token_capacity as usize))
                             && (graph.token_capacity == 1 || fixed.is_none_or(|width| graph.token_capacity == width as u64)))
@@ -291,16 +336,43 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+            for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
+                    return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
+                }
+            }
+            let lifecycle_batches: BTreeSet<u64> = execution
+                .graphs
+                .iter()
+                .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
+                .map(|g| g.batch_capacity)
+                .collect();
+            for batch in &lifecycle_batches {
                 for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == batch as u64
+                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
                         && (kind != "speculative" || g.token_capacity == 1)) {
                         return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
                     }
                 }
-                if enabled && batch as u64 * 2 <= selected_token_capacity
-                    && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch as u64 && g.token_capacity > 1) {
-                    return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+            }
+            if enabled {
+                let speculative_batches: BTreeSet<u64> = lifecycle_batches
+                    .iter()
+                    .copied()
+                    .chain(
+                        execution
+                            .graphs
+                            .iter()
+                            .filter(|g| g.kind == "speculative" && g.token_capacity == 1)
+                            .map(|g| g.batch_capacity),
+                    )
+                    .collect();
+                for batch in speculative_batches {
+                    if batch * 2 <= selected_token_capacity
+                        && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
+                    {
+                        return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                    }
                 }
             }
             let mut tuning_names = HashSet::new();
@@ -356,7 +428,11 @@ impl LoadOptions {
                 .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
                 .collect();
             core.graphs.retain(|g| selected.contains(g.name.as_str()));
-            prune_kernels(core)?;
+            let keep_codec_module = (self.prefix_cache.compression
+                == crate::offload::KvCompression::Gpu)
+                .then(|| codec_gpu_module(config))
+                .flatten();
+            prune_kernels(core, keep_codec_module)?;
         }
         let object = config
             .as_object_mut()
@@ -370,16 +446,19 @@ impl LoadOptions {
                 selected_token_capacity.into(),
             );
         }
-        if let Some(history) = self.history_drafts {
-            object.insert("history_drafts".into(), history.into());
-        } else if !enabled {
-            object.insert("history_drafts".into(), false.into());
-        }
+        object.remove("history_drafts");
+        object.remove("speculative_proposal_source");
         Ok(active)
     }
 }
 
-fn prune_kernels(core: &mut Core) -> Result<()> {
+pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
+    config
+        .pointer("/model_contract/cache/codec_layout/gpu_module")
+        .and_then(|v| v.as_str())
+}
+
+fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     let used: HashSet<_> = core
         .graphs
         .iter()
@@ -391,10 +470,13 @@ fn prune_kernels(core: &mut Core) -> Result<()> {
         .iter()
         .map(|f| f.module.as_str())
         .collect();
-    // Module globals can own persistent data referenced through opaque kernel arguments.
-    core
-        .modules
-        .retain(|module| modules.contains(module.name.as_str()) || !module.globals.is_empty());
+    // Module globals can own persistent data referenced through opaque kernel arguments;
+    // keep_module preserves a standalone GPU codec cubin when GPU compression is active.
+    core.modules.retain(|module| {
+        modules.contains(module.name.as_str())
+            || !module.globals.is_empty()
+            || keep_module == Some(module.name.as_str())
+    });
     Ok(())
 }
 
@@ -585,6 +667,8 @@ mod tests {
                     allocation: "worker_ctrl".into(),
                     offset: 0,
                 }),
+                metrics: None,
+                metrics_count: 0,
             }];
             core
         };
@@ -646,6 +730,8 @@ mod tests {
                     allocation: "worker_ctrl".into(),
                     offset: 4,
                 }),
+                metrics: None,
+                metrics_count: 0,
             });
         let multi_worker_err = LoadOptions {
             max_concurrency: Some(1),
@@ -696,6 +782,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn rebuild_speculation_preserves_mtp_only_and_defaults_its_absence_to_false() {
         for mtp_only in [false, true] {
             let metadata = wire::RebuildSpeculation { mtp_only, ..Default::default() };
@@ -708,66 +795,123 @@ mod tests {
     }
 
     #[test]
-    fn history_override_preserves_the_selected_graphs() {
+    fn legacy_history_drafts_setting_is_ignored_without_changing_selected_graphs() {
         let mut baseline = [core()];
         LoadOptions::default()
             .select(&mut baseline, &mut config())
             .unwrap();
         for stored in [None, Some(false), Some(true)] {
-            for selected in [None, Some(false), Some(true)] {
-                let mut configuration = config();
-                if let Some(stored) = stored {
-                    let bytes = [0x68, u8::from(stored)];
-                    let mut contract = wire::ServingContract::decode(bytes.as_slice()).unwrap();
-                    contract.model_contract = Some(wire::ModelContract { version: 3, ..Default::default() });
-                    let decoded = super::super::protobuf::serving_contract(contract, 4).unwrap();
-                    configuration["history_drafts"] = decoded["history_drafts"].clone();
-                }
-                let mut cores = [core()];
-                LoadOptions {
-                    history_drafts: selected,
-                    ..Default::default()
-                }
+            let mut configuration = config();
+            if let Some(stored) = stored {
+                let bytes = [0x68, u8::from(stored)];
+                let mut contract = wire::ServingContract::decode(bytes.as_slice()).unwrap();
+                contract.model_contract = Some(wire::ModelContract { version: 3, ..Default::default() });
+                let decoded = super::super::protobuf::serving_contract(contract, 4).unwrap();
+                configuration["history_drafts"] = decoded["history_drafts"].clone();
+            }
+            let mut cores = [core()];
+            LoadOptions::default()
                 .select(&mut cores, &mut configuration)
                 .unwrap();
-                assert_eq!(
-                    configuration.get("history_drafts").and_then(Value::as_bool),
-                    selected.or(stored)
-                );
-                assert_eq!(
-                    cores[0].execution.as_ref().unwrap().encode_to_vec(),
-                    baseline[0].execution.as_ref().unwrap().encode_to_vec()
-                );
-            }
+            assert!(configuration.get("history_drafts").is_none());
+            assert!(configuration.get("speculative_proposal_source").is_none());
+            assert_eq!(
+                cores[0].execution.as_ref().unwrap().encode_to_vec(),
+                baseline[0].execution.as_ref().unwrap().encode_to_vec()
+            );
         }
     }
 
     #[test]
-    fn history_requires_enabled_learned_proposals() {
-        let mut configuration = config();
-        let error = LoadOptions {
-            history_drafts: Some(true),
-            mtp_draft_tokens: Some(0),
-            ..Default::default()
+    fn legacy_copy_draft_graphs_are_ignored_on_hybrid_and_copy_only_cores() {
+        // Hybrid core with MTP graphs at widths 1..=4 and legacy COPY_DRAFT graphs at widths 1..=6.
+        let mut hybrid = core();
+        {
+            let execution = hybrid.execution.as_mut().unwrap();
+            execution.graphs.retain(|g| g.kind != "speculative" || g.token_capacity <= 4);
+            for batch in [1, 2, 4] {
+                for width in 1..=6 {
+                    execution.graphs.push(wire::ExecutionGraph {
+                        name: format!("copy-spec{batch}x{width}"),
+                        kind: "speculative".into(),
+                        sampling_mode: "general".into(),
+                        estimated_duration_ns: 1000,
+                        batch_capacity: batch,
+                        token_capacity: width,
+                        packed_token_capacity: batch * width,
+                        draft_tokens: Some(width as u32 - 1),
+                        verify_tokens: Some(width as u32),
+                        draft_source: wire::DraftSource::CopyDraft as i32,
+                        ..Default::default()
+                    });
+                }
+            }
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "copy-mixed4x6".into(),
+                kind: "mixed".into(),
+                sampling_mode: "general".into(),
+                estimated_duration_ns: 1000,
+                batch_capacity: 4,
+                token_capacity: 6,
+                prefill_capacity: 64,
+                speculation_enabled: Some(true),
+                draft_tokens: Some(5),
+                verify_tokens: Some(6),
+                draft_source: wire::DraftSource::CopyDraft as i32,
+                ..Default::default()
+            });
+            refresh_graph_resources(&mut hybrid);
         }
-        .select(&mut [core()], &mut configuration)
-        .unwrap_err();
+        let mut hybrid_config = config();
+        hybrid_config["prefill_chunk_size"] = 512.into();
+        hybrid_config["history_drafts"] = true.into();
+        hybrid_config["speculative_proposal_source"] = "mtp".into();
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut hybrid), &mut hybrid_config)
+            .unwrap();
+        assert_eq!(hybrid_config["speculative_widths"], serde_json::json!([1, 2, 3, 4]));
+        assert!(hybrid_config.get("history_drafts").is_none());
+        assert!(hybrid_config.get("speculative_proposal_source").is_none());
         assert!(
-            error
-                .to_string()
-                .contains("requires enabled learned speculation")
+            hybrid
+                .execution
+                .as_ref()
+                .unwrap()
+                .graphs
+                .iter()
+                .all(|g| g.draft_source != wire::DraftSource::CopyDraft as i32)
         );
-        configuration["speculative_proposal_source"] = "copy".into();
-        let error = LoadOptions {
-            history_drafts: Some(true),
-            ..Default::default()
-        }
-        .select(&mut [core()], &mut configuration)
-        .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("requires enabled learned speculation")
+            hybrid
+                .graphs
+                .iter()
+                .all(|g| !g.name.starts_with("copy-"))
+        );
+
+        // Legacy copy-only core falls back cleanly to ordinary decode.
+        let mut copy_only = core();
+        for graph in &mut copy_only.execution.as_mut().unwrap().graphs {
+            if graph.kind == "speculative" {
+                graph.draft_source = wire::DraftSource::CopyDraft as i32;
+            }
+        }
+        let mut copy_config = config();
+        copy_config["speculative_proposal_source"] = "copy".into();
+        copy_config["speculative_fixed_width"] = 6.into();
+        copy_config["history_drafts"] = true.into();
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut copy_only), &mut copy_config)
+            .unwrap();
+        assert_eq!(copy_config["speculative_widths"], serde_json::json!([]));
+        assert!(copy_config["speculative_fixed_width"].is_null());
+        assert!(copy_config.get("history_drafts").is_none());
+        assert!(copy_config.get("speculative_proposal_source").is_none());
+        let selected_graphs = &copy_only.execution.as_ref().unwrap().graphs;
+        assert!(selected_graphs.iter().all(|g| g.kind != "speculative"));
+        assert!(selected_graphs.iter().all(|g| g.draft_source == 0));
+        assert_eq!(
+            selected_graphs.iter().filter(|g| g.kind == "decode").count(),
+            3
         );
     }
 
@@ -788,6 +932,14 @@ mod tests {
         };
         assert_eq!(single.embedding_workers(), 1);
         single.select(&mut [core()], &mut config()).unwrap();
+        for workers in [2, 4, 8] {
+            let options = LoadOptions {
+                embedding_table_workers: Some(workers),
+                ..Default::default()
+            };
+            options.select(&mut [core()], &mut config()).unwrap();
+            assert_eq!(options.embedding_workers(), workers);
+        }
         for workers in [0, 3, 5] {
             let options = LoadOptions {
                 embedding_table_workers: Some(workers),
@@ -915,36 +1067,46 @@ mod tests {
     #[test]
     fn offload_identity_separates_selected_state_without_fragmenting_compatible_limits() {
         let mut identities = HashMap::new();
-        for source in ["mtp", "copy"] {
-            for concurrency in 1..=4 {
-                for drafts in 0..=5 {
-                    for adaptive in [false, true] {
-                        let mut core = core();
-                        for graph in &mut core.execution.as_mut().unwrap().graphs {
-                            if graph.kind == "speculative" {
-                                graph.draft_source = if source == "mtp" { 1 } else { 2 };
-                            }
-                        }
-                        let mut config = config();
-                        config["identity"] = "01".repeat(32).into();
-                        config["speculative_proposal_source"] = source.into();
-                        LoadOptions {
-                            max_concurrency: Some(concurrency),
-                            mtp_draft_tokens: Some(drafts),
-                            adaptive_verification: Some(adaptive),
-                            ..Default::default()
-                        }
-                        .select(std::slice::from_mut(&mut core), &mut config)
-                        .unwrap();
-                        let identity = super::super::model::offload_identity(&config).unwrap();
-                        assert_ne!(identity, [1; 32]);
-                        let state = if drafts == 0 { "ordinary" } else { source };
-                        assert_eq!(*identities.entry(state).or_insert(identity), identity);
+        for concurrency in 1..=4 {
+            for drafts in 0..=5 {
+                for adaptive in [false, true] {
+                    let mut core = core();
+                    let mut config = config();
+                    config["identity"] = "01".repeat(32).into();
+                    LoadOptions {
+                        max_concurrency: Some(concurrency),
+                        mtp_draft_tokens: Some(drafts),
+                        adaptive_verification: Some(adaptive),
+                        ..Default::default()
                     }
+                    .select(std::slice::from_mut(&mut core), &mut config)
+                    .unwrap();
+                    let identity = super::super::model::offload_identity(&config).unwrap();
+                    assert_ne!(identity, [1; 32]);
+                    let state = if drafts == 0 { "ordinary" } else { "mtp" };
+                    assert_eq!(*identities.entry(state).or_insert(identity), identity);
                 }
             }
         }
-        assert_eq!(identities.values().collect::<HashSet<_>>().len(), 3);
+        assert_eq!(identities.values().collect::<HashSet<_>>().len(), 2);
+
+        // Legacy copy-only cores ignore copy graphs and map to the ordinary identity.
+        let mut copy_core = core();
+        for graph in &mut copy_core.execution.as_mut().unwrap().graphs {
+            if graph.kind == "speculative" {
+                graph.draft_source = wire::DraftSource::CopyDraft as i32;
+            }
+        }
+        let mut copy_config = config();
+        copy_config["identity"] = "01".repeat(32).into();
+        copy_config["speculative_proposal_source"] = "copy".into();
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut copy_core), &mut copy_config)
+            .unwrap();
+        assert_eq!(
+            super::super::model::offload_identity(&copy_config).unwrap(),
+            identities["ordinary"]
+        );
 
         let mut config = config();
         config["identity"] = "01".repeat(32).into();
@@ -1267,7 +1429,7 @@ mod tests {
             .unwrap();
             assert_eq!(config["speculative_widths"], serde_json::json!([]));
             assert!(config["speculative_fixed_width"].is_null());
-            assert_eq!(config["history_drafts"], false);
+            assert!(config.get("history_drafts").is_none());
             assert!(
                 p.execution
                     .as_ref()
@@ -1509,7 +1671,7 @@ mod tests {
                 execution.graphs.push(graph);
             }
         }
-        for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
             execution.graphs.push(wire::ExecutionGraph {
                 name: format!("round-b{batch}-d0-w1-p{batch}"), kind: "speculative".into(),
                 sampling_mode: "general".into(), batch_capacity: batch as u64,
@@ -1573,7 +1735,7 @@ mod tests {
                     assert_eq!(config["speculative_token_capacity"], budget);
                     for core in ranks {
                         let graphs = &core.execution.unwrap().graphs;
-                        for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+                        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
                             assert!(graphs.iter().any(|graph| graph.kind == "speculative" && graph.batch_capacity == batch as u64 && graph.token_capacity == 1 && graph.draft_tokens == Some(0)));
                             let rows: BTreeSet<_> = graphs.iter().filter(|graph| graph.kind == "speculative" && graph.batch_capacity == batch as u64 && graph.token_capacity == 6).map(|graph| graph.packed_token_capacity as usize).collect();
                             let upper = budget.min(batch * 6);
@@ -1820,4 +1982,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn eligible_widths_follow_covering_max_batch_instead_of_next_power_of_two() {
+        // Core declares intermediate bucket 6 alongside 8; selecting max_concurrency=5 retains
+        // batches <= 6 and drops batch 8, so a width present only on batch 8 must not be eligible.
+        let mut core = host_wide_round_core();
+        core.execution.as_mut().unwrap().max_active = 8;
+        let graphs = &mut core.execution.as_mut().unwrap().graphs;
+        let template_spec_w1 = graphs.iter().find(|g| g.kind == "speculative" && g.batch_capacity == 1 && g.token_capacity == 1).unwrap().clone();
+        let template_spec_w8 = graphs.iter().find(|g| g.kind == "speculative" && g.batch_capacity == 1 && g.token_capacity == 8).unwrap().clone();
+        for batch in [6u64, 8] {
+            for kind in ["init", "restore", "snapshot", "resume"] {
+                let mut g = graphs.iter().find(|g| g.kind == kind && g.batch_capacity == 1).unwrap().clone();
+                g.name = format!("{kind}-b{batch}");
+                g.batch_capacity = batch;
+                graphs.push(g);
+            }
+            let mut spec_w1 = template_spec_w1.clone();
+            spec_w1.name = format!("spec-b{batch}-w1");
+            spec_w1.batch_capacity = batch;
+            spec_w1.packed_token_capacity = batch;
+            graphs.push(spec_w1);
+        }
+        // Place wider speculative width 8 ONLY on batch 8 (above max_batch=6 for active=5).
+        graphs.retain(|g| g.kind != "speculative" || g.token_capacity == 1);
+        let mut spec_b8_w8 = template_spec_w8;
+        spec_b8_w8.name = "spec-b8-w8".into();
+        spec_b8_w8.batch_capacity = 8;
+        spec_b8_w8.packed_token_capacity = 64;
+        graphs.push(spec_b8_w8);
+        refresh_graph_resources(&mut core);
+        let mut configuration = serde_json::json!({
+            "speculative_widths": [1, 8],
+            "speculative_token_capacity": 64
+        });
+        let error = LoadOptions {
+            max_concurrency: Some(5),
+            mtp_draft_tokens: Some(5),
+            adaptive_verification: Some(false),
+            ..Default::default()
+        }
+        .select(&mut [core], &mut configuration)
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no captured speculative width fits"), "{error}");
+    }
+
+}
+
+
+#[cfg(test)]
+mod codec_configuration_tests {
+    use super::*;
+    use crate::offload::KvCompression;
+
+    #[test]
+    fn decode_requires_an_offload_tier() {
+        for mode in [KvCompression::Cpu, KvCompression::Gpu] {
+            let mut options = LoadOptions::default();
+            options.prefix_cache.compression = mode;
+            let error = options.select(&mut [], &mut Value::Null).unwrap_err();
+            assert!(
+                error.to_string().contains("requires an offload tier"),
+                "{mode}: {error}"
+            );
+        }
+    }
 }

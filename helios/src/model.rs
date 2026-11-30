@@ -25,6 +25,8 @@ pub use admission::Admission;
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
+
+pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]
 pub use prompt::{
     declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
@@ -109,8 +111,6 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
-    pub history_drafts: bool,
-    pub speculative_proposal_source: crate::scheduler::speculation::ProposalSource,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -274,8 +274,6 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
-            && self.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
     }
 }
 

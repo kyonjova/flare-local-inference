@@ -180,18 +180,6 @@ impl Bootstrap {
                         .ok_or("speculative_fixed_width must be an integer or null")
                 })
                 .transpose()?,
-            history_drafts: match object.get("history_drafts") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err("history_drafts must be a boolean".into()),
-            },
-            speculative_proposal_source: crate::scheduler::speculation::ProposalSource::parse(
-                match object.get("speculative_proposal_source") {
-                    None => "mtp",
-                    Some(Value::String(source)) => source,
-                    _ => return Err("speculative_proposal_source must be mtp or copy".into()),
-                },
-            )?,
             speculative_widths: object
                 .get("speculative_widths")
                 .map(|v| {
@@ -278,7 +266,7 @@ impl Bootstrap {
         )?;
         let declared = crate::model::declared_control_tokens(&frontend, &model.contract.frontend)?;
         let frontend = frontend.with_controls(declared);
-        if model.max_top_logprobs != 0 { frontend.prepare_token_bytes()?; }
+        frontend.prepare_token_bytes()?;
         if frontend_settings
             .image
             .as_ref()
@@ -439,28 +427,7 @@ impl ServerConfig {
 }
 
 pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
-    let live_patches = vision
-        .features_per_request
-        .checked_mul(vision.patches_per_feature)
-        .ok_or("prepared image patch capacity overflow")?;
-    let max_patches_per_image = vision
-        .patch_capacities
-        .last()
-        .copied()
-        .ok_or("vision requires a captured patch capacity")?
-        .min(live_patches);
-    let max_total_patches = context_tokens.checked_mul(vision.patches_per_feature)
-        .ok_or("image context patch capacity overflow")?;
-    if context_tokens == 0 || context_tokens > i32::MAX as usize {
-        return Err("image context capacity must fit positive int32 indices".into());
-    }
-    Ok(ImageLimits {
-        max_images: context_tokens,
-        max_patches_per_image,
-        max_total_patches,
-        patches_per_feature: vision.patches_per_feature,
-        ..ImageLimits::default()
-    })
+    ImageLimits::for_vision(vision, context_tokens)
 }
 
 #[cfg(test)]
@@ -491,7 +458,10 @@ mod tests {
             assert_eq!(limits.patches_per_feature, merge);
             assert_eq!(limits.max_image_tokens_per_prompt(), features * 3);
             assert_eq!(limits.max_image_tokens_per_image(), graph_patches.min(total) / merge);
+            let expected_retention = ((graph_patches.min(total) as u64) * 4096).clamp(16 << 20, 64 << 20);
+            assert_eq!(limits.source_retention_bytes().unwrap(), expected_retention);
             let processor = ImageProcessor::load(ImageSettings::Moonvit {}, limits).unwrap();
+            assert_eq!(processor.preparation_counts().decoded_source_capacity, expected_retention);
             let geometry = processor.geometry(3584, 3584);
             if graph_patches == 65536 {
                 let geometry = geometry.unwrap();
@@ -677,6 +647,40 @@ mod tests {
                         .contains("thinking_token_budget")
                 );
             }
+        }
+        {
+            let mut tml_tokenizer = tokenizer.clone();
+            tml_tokenizer
+                .add_special_tokens(
+                    crate::output::tml::CONTROL_MARKERS
+                        .iter()
+                        .map(|&s| tokenizers::AddedToken::from(s, true)),
+                )
+                .unwrap();
+            let mut configured = config.clone();
+            configured["frontend"]["prompt_encoder"] = json!(3);
+            configured["thinking_token_budget"] = json!(16);
+            configured["assets"]["tokenizer"] = asset(
+                "tml-budget-tokenizer.json",
+                tml_tokenizer.to_string(false).unwrap().as_bytes(),
+            );
+            configured["model_contract"]["frontend"]["assistant_marker"] = json!("<|message_model|>");
+            configured["model_contract"]["frontend"]["reasoning"] =
+                json!(crate::model::contract::ReasoningParser {
+                    kind: crate::model::contract::ReasoningParserKind::ContentHeaders,
+                    open: "<|content_thinking|>".into(),
+                    close: "<|end_message|>".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers: vec![],
+                });
+            configured["model_contract"]["frontend"]["tools"] =
+                json!(crate::model::contract::ToolParser {
+                    kind: crate::model::contract::ToolParserKind::TmlJson,
+                    wrapping_newlines: 0,
+                    tag_separator: String::new(),
+                });
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.thinking_token_budget, Some(16));
         }
         for (selector, expected) in [
             (1, PromptEncoder::DeepseekV4),

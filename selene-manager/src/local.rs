@@ -425,7 +425,10 @@ impl Local {
             let before = prior.holders.len() + prior.pid_zero_holders.len();
             let instance = &self.instance;
             prior.holders.retain(|pid, pidfd| {
-                let gone = pidfd.as_ref().is_some_and(pidfd_exited);
+                let gone = match pidfd.as_ref() {
+                    Some(fd) => pidfd_exited(fd),
+                    None => pid_exited(*pid),
+                };
                 if gone {
                     eprintln!(
                         "selene: instance '{instance}': process {pid} of the previous run exited"
@@ -460,15 +463,17 @@ impl Local {
         extent: &Extent,
         within: usize,
         length: u64,
+        packed: bool,
     ) -> Result<u64> {
         let length = usize::try_from(length).map_err(|_| invalid("window length overflows"))?;
-        if !within.is_multiple_of(PAGE_BYTES as usize)
-            || !length.is_multiple_of(PAGE_BYTES as usize)
-            || within
-                .checked_add(length)
-                .is_none_or(|end| end > extent.bytes().len())
+        if !packed && (!within.is_multiple_of(PAGE_BYTES as usize) || !length.is_multiple_of(PAGE_BYTES as usize)) {
+            return Err(invalid("raw window is not page aligned"));
+        }
+        if within
+            .checked_add(length)
+            .is_none_or(|end| end > extent.bytes().len())
         {
-            return Err(invalid("window exceeds its extent or is not page aligned"));
+            return Err(invalid("window exceeds its extent"));
         }
         let offset = extent
             .offset()
@@ -766,16 +771,29 @@ impl Prior {
     }
 }
 
-/// A missing descriptor is not proof of exit unless pidfd_open returned ESRCH.
+/// A missing descriptor is not proof of exit unless pidfd_open (or kill(pid, 0)) returned ESRCH.
 pub(crate) fn watch_pid(pid: u32) -> (Option<OwnedFd>, bool) {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) } as i32;
-    if fd >= 0 {
-        return (Some(unsafe { OwnedFd::from_raw_fd(fd) }), false);
+    loop {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) } as i32;
+        if fd >= 0 {
+            return (Some(unsafe { OwnedFd::from_raw_fd(fd) }), false);
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EINTR) {
+            continue;
+        }
+        return (None, err == Some(libc::ESRCH) || pid_exited(pid));
     }
-    (
-        None,
-        io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
-    )
+}
+
+/// Fallback liveness probe when a pidfd could not be opened (for example EMFILE/ENOSYS).
+pub(crate) fn pid_exited(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks process existence and sends no signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub(crate) fn pidfd_exited(pidfd: &OwnedFd) -> bool {
@@ -1283,12 +1301,15 @@ mod tests {
         let (local, _cleanup) = local(&name, 8192, 8192);
         let extent = Arc::new(local.staging().allocate(4096).unwrap());
         assert_eq!(
-            local.offset(Region::Staging, &extent, 0, 4096).unwrap(),
+            local.offset(Region::Staging, &extent, 0, 4096, false).unwrap(),
             extent.offset() as u64
         );
-        assert!(local.offset(Region::Staging, &extent, 1, 4096).is_err());
-        assert!(local.offset(Region::Staging, &extent, 0, 4097).is_err());
-        assert!(local.offset(Region::Staging, &extent, 4096, 4096).is_err());
+        assert!(local.offset(Region::Staging, &extent, 1, 4095, false).is_err());
+        assert!(local.offset(Region::Staging, &extent, 1, 4095, true).is_ok());
+        assert!(local.offset(Region::Staging, &extent, 1, 4096, true).is_err());
+        assert!(local.offset(Region::Staging, &extent, 1, 4096, false).is_err());
+        assert!(local.offset(Region::Staging, &extent, 0, 4097, false).is_err());
+        assert!(local.offset(Region::Staging, &extent, 4096, 4096, false).is_err());
         let hold = extent.clone();
         drop(extent);
         assert_eq!(local.staging_used(), 4096);

@@ -150,6 +150,7 @@ pub enum Phase {
 }
 
 pub struct Win {
+    pub packed: Option<v2::PackedWindow>,
     pub plan: PlannedWindow,
     pub region: i32,
     pub offset: u64,
@@ -222,6 +223,8 @@ pub struct Channel {
 
 /// What a claim on the manager's store tracks beyond the common state.
 pub struct ManagerGet {
+    /// Manager-allocated transfer ID in the store's per-connection namespace.
+    pub transfer: u64,
     /// Persisted page and row checksums by record, from the store's metadata.
     pub checks: std::collections::HashMap<u32, (Vec<u64>, u64)>,
     pub remaining: usize,
@@ -277,6 +280,16 @@ impl Claim {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        key: ClaimKey,
+        sid: u64,
+        mp: MpState,
+        limits: &flare_selene::shared::Limits,
+    ) -> Self {
+        Self::new(key, sid, &v2::Claim::default(), mp, limits, 0)
+    }
+
     pub(super) fn channel(&self) -> Option<&Channel> {
         root(&self.legs, false)
     }
@@ -319,6 +332,7 @@ impl Claim {
     pub(super) fn spec(&self, index: usize) -> v2::WindowSpec {
         let window = &self.windows[index];
         v2::WindowSpec {
+            packed: window.packed.clone(),
             index: window.plan.index,
             region: window.region,
             offset: window.offset,
@@ -620,9 +634,22 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let shapes = shapes_of(&walk, m.want_row);
+        if walk.nodes.iter().any(|n| {
+            !flare_selene::shared::packed::permits_holding(
+                self.sessions[&sid].codec.as_ref(),
+                n.packed,
+                &n.required_profiles,
+            )
+        }) {
+            self.count("codec_incompatible_total", "action=\"claim\"");
+            return refuse(self, v2::ClaimReason::ChainGap);
+        }
+        if source == SourceId::Manager {
+            return self.manager_claim(sid, key, &m, walk, &geometry, mode);
+        }
+        // Pinning supplies the stored lengths. Until then the raw shape bounds every packet.
         let Some(plan) = windows::plan(
-            &shapes,
+            &shapes_of(&walk, m.want_row),
             geometry.page_bytes(),
             geometry.row_bytes(),
             self.cfg.limits.max_window_bytes,
@@ -630,9 +657,6 @@ impl Core {
             return refuse(self, v2::ClaimReason::InvalidClaim);
         };
         let total = windows::total_bytes(&plan);
-        if source == SourceId::Manager {
-            return self.manager_claim(sid, key, &m, walk, &geometry, mode);
-        }
 
         // Retained staging: required for a GPU export, preferred for host tiers.
         let mut block = None;
@@ -837,6 +861,7 @@ impl Core {
             .map(|(index, node)| {
                 let first_page = if index == 0 { walk.skip_pages } else { 0 };
                 v2::Record {
+                    packed: None,
                     key: Some(key_to(node.key)),
                     first_page,
                     pages: node.tail_pages - first_page,
@@ -852,6 +877,7 @@ impl Core {
         claim.total_pages = walk.pages;
         claim.row = m.want_row;
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -884,7 +910,23 @@ impl Core {
         }
         let terminal = claim.is_terminal();
         match answer {
-            Ok(GetAnswer::Leased { windows, .. }) => {
+            Ok(GetAnswer::Leased {
+                windows, packed, ..
+            }) => {
+                let caps = self
+                    .sessions
+                    .get(&claim.requester_sid)
+                    .and_then(|s| s.codec.as_ref());
+                if packed.iter().flatten().any(|offer| {
+                    !flare_selene::shared::packed::permits_offer(caps, offer)
+                }) {
+                    self.count("codec_incompatible_total", "action=\"claim\"");
+                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::ChainGap);
+                    return;
+                }
+                for (record, offer) in claim.records.iter_mut().zip(packed) {
+                    record.packed = offer
+                }
                 claim.manager.as_mut().unwrap().remaining = windows;
                 if terminal || claim.state != v2::ClaimState::Requested {
                     return;
@@ -945,6 +987,11 @@ impl Core {
                             .get(first..first + count)
                             .map(|pages| (pages.to_vec(), *row_sum))
                     });
+                let sums = if grant.packed.is_some() {
+                    Some((Vec::new(), 0))
+                } else {
+                    sums
+                };
                 let Some((page_xxh3, row_xxh3)) = sums else {
                     self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
                     return;
@@ -958,6 +1005,7 @@ impl Core {
                     length: grant.length,
                 };
                 let window = Win {
+                    packed: grant.packed,
                     plan,
                     region: grant.region,
                     offset: grant.offset,
@@ -972,6 +1020,7 @@ impl Core {
                 while claim.windows.len() <= index {
                     // A window index the store skipped is not in anyone's hands.
                     let mut filler = Win {
+                        packed: None,
                         plan,
                         region: grant.region,
                         offset: 0,
@@ -1109,15 +1158,136 @@ impl Core {
         {
             return bad(self, v2::ClaimReason::CopyError);
         }
-        let Some(plan) = windows::plan(
-            &shapes,
-            claim.page_bytes,
-            claim.row_bytes,
-            limits.max_window_bytes,
-        ) else {
-            return bad(self, v2::ClaimReason::CopyError);
+        // Bound untrusted PinAck pages before planning windows to prevent OOM allocation.
+        let descriptor = self
+            .sessions
+            .get(&claim.requester_sid)
+            .and_then(|s| self.scopes.get(&s.scope))
+            .map(|s| s.valid.descriptor.clone());
+        let Some(descriptor) = descriptor else {
+            return bad(self, v2::ClaimReason::RequesterLost);
         };
-        let total = windows::total_bytes(&plan);
+        let any_packed = ack.records.iter().any(|record| record.packed.is_some());
+        if any_packed && descriptor.ranks.len() >= 2 {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
+        if !any_packed && claim.retained {
+            let Some(raw_total) = pages
+                .checked_mul(claim.page_bytes)
+                .and_then(|b| b.checked_add(if claim.want_row { claim.row_bytes } else { 0 }))
+            else {
+                return bad(self, v2::ClaimReason::NoWindows);
+            };
+            if raw_total > claim.reserved_bytes {
+                return bad(self, v2::ClaimReason::NoWindows);
+            }
+        }
+        let max_pages = claim.endpoint.consumed_tokens / descriptor.page_tokens;
+        if pages > max_pages {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
+        let planned: Vec<(PlannedWindow, Option<v2::PackedWindow>)> = if any_packed {
+            let Some(session) = self.sessions.get(&claim.requester_sid) else {
+                return bad(self, v2::ClaimReason::RequesterLost);
+            };
+            let caps = session.codec.as_ref();
+            let Some(descriptor) = self
+                .scopes
+                .get(&session.scope)
+                .map(|s| s.valid.descriptor.clone())
+            else {
+                return bad(self, v2::ClaimReason::CopyError);
+            };
+            if ack
+                .records
+                .iter()
+                .filter_map(|record| record.packed.as_ref())
+                .any(|offer| !flare_selene::shared::packed::permits_offer(caps, offer))
+            {
+                self.count("codec_incompatible_total", "action=\"claim\"");
+                return bad(self, v2::ClaimReason::ChainGap);
+            }
+            let page_bytes = claim.page_bytes;
+            let row_bytes = claim.row_bytes;
+            let mut planned = Vec::new();
+            for (rec_idx, (record, shape)) in ack.records.iter().zip(&shapes).enumerate() {
+                if let Some(offer) = &record.packed {
+                    let Ok(rec_key) = key_from(record.key.as_ref()) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    let Some(first) = (rec_key.consumed_tokens / descriptor.page_tokens)
+                        .checked_sub(u64::from(record.pages))
+                    else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    let Ok(layout) = flare_selene::shared::packed::Layout::new(
+                        offer.clone(),
+                        &descriptor.ranks,
+                        first,
+                        record.pages,
+                    ) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    if record.row != (layout.row_bytes() != 0) {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    }
+                    for span in layout.windows(0, record.row, limits.max_window_bytes) {
+                        let Some(units) =
+                            layout.units(span.first as usize, span.pages as usize, span.row)
+                        else {
+                            return bad(self, v2::ClaimReason::CopyError);
+                        };
+                        let first_page = if span.pages == 0 && span.row {
+                            0
+                        } else {
+                            record.first_page + span.first
+                        };
+                        planned.push((
+                            PlannedWindow {
+                                index: planned.len() as u32,
+                                record: rec_idx as u32,
+                                first_page,
+                                page_count: span.pages,
+                                row: span.row,
+                                length: span.length,
+                            },
+                            Some(v2::PackedWindow {
+                                units: units.to_vec(),
+                            }),
+                        ));
+                    }
+                } else {
+                    let Some(mut sub) = windows::plan(
+                        std::slice::from_ref(shape),
+                        page_bytes,
+                        row_bytes,
+                        limits.max_window_bytes,
+                    ) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    for w in &mut sub {
+                        w.index = planned.len() as u32;
+                        w.record = rec_idx as u32;
+                        planned.push((*w, None));
+                    }
+                }
+            }
+            if planned.is_empty() {
+                return bad(self, v2::ClaimReason::CopyError);
+            }
+            planned
+        } else {
+            let Some(plan) = windows::plan(
+                &shapes,
+                claim.page_bytes,
+                claim.row_bytes,
+                limits.max_window_bytes,
+            ) else {
+                return bad(self, v2::ClaimReason::CopyError);
+            };
+            plan.into_iter().map(|w| (w, None)).collect()
+        };
+        let total: u64 = planned.iter().map(|(w, _)| w.length).sum();
         let claim = self.claims.get_mut(&key).expect("claim exists");
         if claim.retained {
             let capacity = claim
@@ -1133,14 +1303,15 @@ impl Core {
             .as_ref()
             .map_or(0, |block| block.offset() as u64);
         let mut running = 0u64;
-        claim.windows = plan
+        claim.windows = planned
             .into_iter()
-            .map(|plan| {
+            .map(|(plan, packed)| {
                 let offset = base + running;
                 if claim.retained {
                     running += plan.length;
                 }
                 Win {
+                    packed,
                     plan,
                     region: v2::Region::Staging as i32,
                     offset,
@@ -1267,6 +1438,7 @@ impl Core {
                             shape: shape_for(spec, layout, *rank as usize),
                             region,
                             offset: spec.offset,
+                            packed: spec.packed.is_some(),
                         },
                     );
                 }
@@ -1314,6 +1486,25 @@ impl Core {
         if status != v2::FillStatus::FillOk {
             return Err(Violation::new("WindowFilled without a status"));
         }
+        if window.packed.is_some() {
+            if !m.page_xxh3.is_empty() || m.has_row || !m.rank_sums.is_empty() {
+                self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+                return Ok(());
+            }
+            self.window_parts(
+                ChanOwner::Source(key),
+                m.index,
+                vec![(
+                    0,
+                    SliceSums {
+                        pages: Vec::new(),
+                        row: None,
+                    },
+                )],
+                0,
+            );
+            return Ok(());
+        }
         if claim.mp.src.layout.world() > 1 && (!m.page_xxh3.is_empty() || m.rank_sums.is_empty()) {
             self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
             return Ok(());
@@ -1346,6 +1537,10 @@ impl Core {
         let Some(claim) = self.claims.get_mut(&key) else {
             return Ok(());
         };
+        if claim.channel().is_some() {
+            // A data-channel requester's windows are released when its handler reports them sent.
+            return Ok(());
+        }
         let Some(window) = claim.windows.get_mut(m.index as usize) else {
             return Err(Violation::new(
                 "WindowReleased names a window that was never issued",
@@ -1933,25 +2128,32 @@ impl Core {
     // ------------------------------------------------------------------ rank agents
 
     /// An agent attested that it drained one transfer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn agent_fence(&mut self, agent: ProcKey, kind: i32, id: u64, party: Party) {
+        self.agent_fence_by_id(None, agent, kind, id, party);
+    }
+
+    pub(super) fn agent_fence_by_id(
+        &mut self,
+        aid: Option<u64>,
+        agent: ProcKey,
+        kind: i32,
+        id: u64,
+        party: Party,
+    ) {
         use v2::rank_fence::Kind;
-        let key = match Kind::try_from(kind) {
-            Ok(Kind::Claim) => {
-                // The claim is named by rank 0's id; the agent's instance is its rank 0's.
-                let rank0 = self
-                    .agents
+        let rank0 = aid
+            .and_then(|aid| self.agents.get(&aid).map(|a| a.rank0))
+            .or_else(|| {
+                self.agents
                     .values()
                     .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
-                rank0.map(|nonce| (agent.0, nonce, id))
-            }
+                    .map(|a| a.rank0)
+            });
+        let key = match Kind::try_from(kind) {
+            Ok(Kind::Claim) => rank0.map(|nonce| (agent.0, nonce, id)),
             Ok(Kind::Export) => self.exports.get(&id).copied(),
             Ok(Kind::Put) => {
-                let rank0 = self
-                    .agents
-                    .values()
-                    .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
                 if let Some(nonce) = rank0 {
                     self.put_agent_fence((agent.0, nonce, id), agent, party);
                 }
@@ -2033,9 +2235,10 @@ impl Core {
                 rec.refused = true;
                 rec.pending_windows = 0;
                 let connection = rec.link.connection;
+                let transfer = rec.transfer;
                 self.store_send(crate::store::StoreCommand::Cancel {
                     connection,
-                    transfer: key.2,
+                    transfer,
                 });
             }
             self.puts_settle(key);
@@ -2052,7 +2255,10 @@ impl Core {
             .iter()
             .filter(|(_, claim)| {
                 !claim.is_terminal()
-                    || (claim.source_sid == sid && claim.export == ExportState::Requested)
+                    || (claim.source_sid == sid
+                        && (claim.export == ExportState::Requested
+                            || (claim.export == ExportState::Pinned
+                                && claim.source_channel().is_some())))
             })
             .filter_map(|(key, claim)| {
                 if claim.requester_sid == sid {
@@ -2104,7 +2310,10 @@ pub(super) fn shape_for(
         first_page: spec.first_page,
         page_count: spec.page_count,
         row: spec.row,
-        length: layout.slice_bytes(rank, spec.page_count, spec.row),
+        length: spec.packed.as_ref().map_or_else(
+            || layout.slice_bytes(rank, spec.page_count, spec.row),
+            |_| spec.length,
+        ),
     }
 }
 
@@ -2153,6 +2362,8 @@ mod tests {
         core.sessions.insert(
             1,
             Session {
+                offered_codec: None,
+                codec: None,
                 sid: 1,
                 instance: INSTANCE,
                 nonce: NONCE,
@@ -2206,6 +2417,7 @@ mod tests {
         claim.row = true;
         claim.granted_at = Some(now);
         claim.windows = vec![Win {
+            packed: None,
             plan,
             region: v2::Region::Staging as i32,
             offset: 0,
@@ -2231,6 +2443,7 @@ mod tests {
             },
         ];
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -2316,6 +2529,7 @@ mod tests {
             PutRec {
                 phase: PutPhase::Open,
                 link,
+                transfer: 2,
                 pending_windows: 0,
                 remaining: 0,
                 windows: [(0, std::sync::Arc::new(core.staging.allocate(4096).unwrap()))].into(),
@@ -2329,6 +2543,7 @@ mod tests {
                 key: crate::Key::default(),
                 chain_pages: 1,
                 row: true,
+                packed: false,
                 accepted: None,
                 legs: Vec::new(),
                 deferred_commit: None,
@@ -2346,6 +2561,7 @@ mod tests {
         core.store = Some(StoreHandle {
             commands,
             next_connection: 7,
+            next_transfer: 0,
         });
         core.tick();
         assert!(!core.procs[&process].exited);
@@ -2839,5 +3055,51 @@ mod tests {
         let key = ending_source(&mut core, true);
         core.export_end(1, complete_export()).unwrap();
         assert_eq!(core.claims[&key].reason, v2::ClaimReason::CopyError);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn window_released_from_channel_requester_does_not_drop_extent() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let extent = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.legs = vec![Leg {
+                rank: 0,
+                source: false,
+                ch: Channel {
+                    transfer: 77,
+                    token: [0; flare_selene::shared::frame::TOKEN_BYTES],
+                },
+            }];
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.windows[0].readers = 1;
+            claim.windows[0].extent = Some(extent);
+        }
+        core.channels.insert(77, ChanOwner::Claim(key));
+
+        core.window_released(
+            1,
+            v2::WindowReleased {
+                claim_id: key.2,
+                index: 0,
+            },
+        )
+        .unwrap();
+
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::RequesterRead);
+        assert_eq!(window.readers, 1);
+        assert!(window.extent.is_some());
+        assert_eq!(core.staging.used(), 4096);
+
+        core.channel_event(channel::Event::Sent {
+            transfer: 77,
+            index: 0,
+        });
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::Free);
+        assert!(window.extent.is_none());
+        assert_eq!(core.staging.used(), 0);
     }
 }

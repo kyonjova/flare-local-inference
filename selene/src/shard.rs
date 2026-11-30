@@ -358,6 +358,29 @@ fn write_frames(mut stream: TcpStream, jobs: Receiver<Vec<u8>>, progress: Arc<Ou
 }
 
 impl Link {
+    /// Wait up to `timeout` for incoming bytes or connection close.
+    #[cfg(unix)]
+    pub(crate) fn wait_readable(&self, timeout: Duration) {
+        if self.broken.is_some() {
+            return;
+        }
+        use std::os::fd::AsRawFd as _;
+        let mut pollfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+        };
+        // `POLLERR` and `POLLHUP` wake `poll` immediately so the next `receive()`
+        // drains `self.received` and surfaces the closed link.
+        // SAFETY: `pollfd` references one live socket descriptor owned by `self.stream`.
+        let _ = unsafe { libc::poll(&mut pollfd, 1, ms) };
+    }
+
     /// The next complete frame, if one has arrived.
     pub fn receive(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         if let Some(error) = &self.broken {
@@ -542,6 +565,8 @@ fn name(path: &Path) -> Result<&str> {
 struct Pending {
     kind: Kind,
     results: Vec<Option<Result<u64>>>,
+    /// Rank zero's committed header (carrying packed v4 metadata when compressed).
+    header: Option<Box<Header>>,
     /// A store's record file, removed from the ranks that wrote it when another rank failed.
     path: Option<PathBuf>,
     /// The store a cleanup unlink belongs to, with the failure it reports.
@@ -602,6 +627,7 @@ impl Sharded {
             Pending {
                 kind,
                 results,
+                header: None,
                 path,
                 cleanup: None,
                 started: Instant::now(),
@@ -609,13 +635,23 @@ impl Sharded {
         );
     }
 
-    fn record(&mut self, kind: Kind, id: JobId, rank: usize, result: Result<u64>) {
+    fn record_with_header(
+        &mut self,
+        kind: Kind,
+        id: JobId,
+        rank: usize,
+        result: Result<u64>,
+        header: Option<Box<Header>>,
+    ) {
         if self.poison.is_some() {
             return;
         }
         let Some(pending) = self.pending.get_mut(&(kind, id)) else {
             return;
         };
+        if rank == 0 && header.is_some() {
+            pending.header = header;
+        }
         if pending.results[rank].is_none() {
             pending.results[rank] = Some(result);
         }
@@ -623,6 +659,10 @@ impl Sharded {
             let pending = self.pending.remove(&(kind, id)).unwrap();
             self.finish(id, pending);
         }
+    }
+
+    fn record(&mut self, kind: Kind, id: JobId, rank: usize, result: Result<u64>) {
+        self.record_with_header(kind, id, rank, result, None);
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -657,7 +697,15 @@ impl Sharded {
         }
         let Some(error) = failure else {
             let result = pending.results[0].as_ref().map_or(Ok(0), copy);
-            self.events.push(pending.kind.event(id, result));
+            let event = match pending.kind {
+                Kind::Stored => TransportEvent::Stored {
+                    id,
+                    result,
+                    header: pending.header,
+                },
+                kind => kind.event(id, result),
+            };
+            self.events.push(event);
             return;
         };
         let wrote: Vec<usize> = pending
@@ -701,6 +749,7 @@ impl Sharded {
         let pending = Pending {
             kind: Kind::Unlinked,
             results,
+            header: None,
             path: None,
             cleanup: Some((store, error)),
             started: Instant::now(),
@@ -717,7 +766,11 @@ impl Sharded {
         let _ = self.local.poll(&mut events);
         for event in events {
             let (kind, id, result) = Kind::of(&event);
-            self.record(kind, id, 0, result);
+            let header = match event {
+                TransportEvent::Stored { header, .. } => header,
+                _ => None,
+            };
+            self.record_with_header(kind, id, 0, result, header);
         }
     }
 
@@ -832,6 +885,14 @@ impl DiskTransport for Sharded {
         Some(&self.local)
     }
 
+    fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+        self.local.codec_receive_profiles()
+    }
+
+    fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        self.local.decode_counters()
+    }
+
     fn store_empty(
         &mut self,
         id: JobId,
@@ -909,9 +970,10 @@ impl DiskTransport for Sharded {
         }
         writer.u32(plan.len() as u32);
         for segment in &plan {
+            let logical = logical_header(&segment.header)?;
             writer
                 .text(name(&segment.path)?)
-                .header(&segment.header)?
+                .header(&logical)?
                 .u32(segment.first_page)
                 .u32(segment.pages)
                 .u8(segment.row as u8);
@@ -976,43 +1038,67 @@ impl DiskTransport for Sharded {
         self.absorb_local();
         let deadline = Instant::now() + CLOSE_TIMEOUT + REPLY_TIMEOUT;
         let mut failure = local.err();
-        for index in 0..self.peers.len() {
-            let rank = index + 1;
-            let result = loop {
-                match self.peers[index].receive() {
-                    Ok(Some((EVENT, payload))) => match decode_event(&payload) {
-                        Ok((kind, id, result)) => self.record(kind, id, rank, result),
-                        Err(error) => break Err(self.peers[index].fail(error)),
-                    },
-                    Ok(Some((CLOSED, payload))) => break decode_closed(&payload),
-                    Ok(Some(_)) => {
-                        break Err(
-                            self.peers[index].fail(invalid("unexpected prefix record message"))
-                        );
-                    }
-                    Ok(None) if Instant::now() >= deadline => {
-                        break Err(self.peers[index]
-                            .fail(invalid("prefix record peer did not close in time")));
-                    }
-                    Ok(None) => std::thread::sleep(IDLE),
-                    Err(error) => break Err(error),
+        let mut pending: Vec<bool> = vec![true; self.peers.len()];
+        let mut remaining = self.peers.len();
+        while remaining > 0 {
+            let mut progressed = false;
+            for index in 0..self.peers.len() {
+                if !pending[index] {
+                    continue;
                 }
-            };
-            if let Err(error) = result {
-                self.abandon(rank, error.clone());
-                failure.get_or_insert(invalid(format!("rank {rank}: {error}")));
+                let rank = index + 1;
+                let done = match self.peers[index].receive() {
+                    Ok(Some((EVENT, payload))) => {
+                        progressed = true;
+                        match decode_event(&payload) {
+                            Ok((kind, id, result)) => {
+                                self.record(kind, id, rank, result);
+                                None
+                            }
+                            Err(error) => Some(Err(self.peers[index].fail(error))),
+                        }
+                    }
+                    Ok(Some((CLOSED, payload))) => {
+                        progressed = true;
+                        Some(decode_closed(&payload))
+                    }
+                    Ok(Some(_)) => {
+                        progressed = true;
+                        Some(Err(
+                            self.peers[index].fail(invalid("unexpected prefix record message"))
+                        ))
+                    }
+                    Ok(None) if Instant::now() >= deadline => Some(Err(self.peers[index]
+                        .fail(invalid("prefix record peer did not close in time")))),
+                    Ok(None) => None,
+                    Err(error) => {
+                        progressed = true;
+                        Some(Err(error))
+                    }
+                };
+                if let Some(result) = done {
+                    pending[index] = false;
+                    remaining -= 1;
+                    if let Err(error) = result {
+                        self.abandon(rank, error.clone());
+                        failure.get_or_insert(invalid(format!("rank {rank}: {error}")));
+                    }
+                }
+            }
+            if remaining > 0 && !progressed {
+                std::thread::sleep(IDLE);
             }
         }
-        self.closed = true;
-        // A poisoned transport never confirms its drain: the caller retains it,
-        // and with it the registered staging its transfers may still use.
+        // A poisoned or failed close never confirms its drain: the caller retains it,
+        // and retries must not report Ok(()) on an undrained transport.
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if let Some(error) = failure {
+            return Err(error);
         }
+        self.closed = true;
+        Ok(())
     }
 }
 
@@ -1096,7 +1182,31 @@ impl Peer {
             let mut plan = Vec::with_capacity(segments);
             for _ in 0..segments {
                 let path = file(&self.directory, reader.text()?)?;
-                let header = self.own(reader.header()?)?;
+                let logical = self.own(reader.header()?)?;
+                let header = match std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|mut file| Header::read_metadata(&mut file).ok())
+                    .and_then(|metadata| Header::decode(&metadata).ok())
+                {
+                    Some(local) if local.packed.is_some() => {
+                        if local.fingerprint != self.fingerprint
+                            || !local.matches(&self.geometry)
+                            || shape(&local)? != shape(&logical)?
+                        {
+                            return Ok(Some((
+                                Kind::Fetched,
+                                id,
+                                invalid(format!(
+                                    "packed record {} does not match rank zero's layout",
+                                    record::file_name(&logical.key)
+                                ))
+                                .with_record_read(),
+                            )));
+                        }
+                        local
+                    }
+                    _ => logical,
+                };
                 plan.push(FetchSegment {
                     path,
                     header,
@@ -1120,8 +1230,42 @@ impl Peer {
         }
         if tag == TRUNCATE {
             let path = file(&self.directory, reader.text()?)?;
-            let length = reader.u64()?;
+            let mut length = reader.u64()?;
             reader.end()?;
+            match std::fs::File::open(&path) {
+                Ok(mut file) => {
+                    let metadata = match Header::read_metadata(&mut file) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            return Ok(Some((
+                                Kind::Truncated,
+                                id,
+                                record::io_failure(
+                                    format!("read record header {}", path.display()),
+                                    error,
+                                ),
+                            )));
+                        }
+                    };
+                    let is_v4 = metadata.len() >= 12
+                        && &metadata[..8] == b"FLARECKP"
+                        && u32::from_le_bytes(metadata[8..12].try_into().unwrap())
+                            == crate::shared::packed::REVISION;
+                    match Header::decode(&metadata) {
+                        Ok(local) => length = local.row_segment,
+                        Err(error) if is_v4 => return Ok(Some((Kind::Truncated, id, error))),
+                        Err(_) => {}
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Ok(Some((
+                        Kind::Truncated,
+                        id,
+                        record::io_failure(format!("open record {}", path.display()), error),
+                    )));
+                }
+            }
             let result = self.staged.truncate(id, path, length);
             return Ok(result.err().map(|error| (Kind::Truncated, id, error)));
         }
@@ -1146,10 +1290,11 @@ impl Peer {
 
     /// Drain the transport and report the outcome to rank zero.
     ///
-    /// `Err` means the drain is unconfirmed: the caller must retain this peer,
-    /// and with it the registered staging its copy and I/O threads may use.
-    fn shutdown(&mut self) -> Result<()> {
+    /// Returns `(drained, result)`. Only `drained == false` means the local
+    /// transport could not be confirmed quiet and must be retained by the caller.
+    fn shutdown(&mut self) -> (bool, Result<()>) {
         let closed = self.staged.close();
+        let drained = closed.is_ok();
         let forwarded = self.forward();
         let mut writer = Writer::new(CLOSED);
         match &closed {
@@ -1157,7 +1302,7 @@ impl Peer {
             Err(error) => writer.u8(0).text(&error.to_string()),
         };
         let sent = self.link.send(&writer.finish());
-        closed.and(forwarded).and(sent)
+        (drained, closed.and(forwarded).and(sent))
     }
 
     /// Serve rank zero until it closes the connection or the link fails.
@@ -1187,12 +1332,22 @@ impl Peer {
             }
             self.forward()?;
             let (outbound, inbound) = self.staged.in_flight();
-            std::thread::sleep(if progressed || outbound + inbound > 0 {
-                BUSY
+            if progressed || outbound + inbound > 0 {
+                std::thread::sleep(BUSY);
             } else {
-                IDLE
-            });
+                self.wait_idle();
+            }
         }
+    }
+
+    #[cfg(unix)]
+    fn wait_idle(&self) {
+        self.link.wait_readable(IDLE);
+    }
+
+    #[cfg(not(unix))]
+    fn wait_idle(&self) {
+        std::thread::sleep(IDLE);
     }
 }
 
@@ -1200,8 +1355,8 @@ pub fn serve(mut peer: Peer) -> Result<()> {
     let outcome = peer.run();
     // Rank zero's CLOSE and a failed link both end the service, and both need
     // the transport drained before its staging can be released.
-    let shutdown = peer.shutdown();
-    if shutdown.is_err() {
+    let (drained, shutdown) = peer.shutdown();
+    if !drained {
         // The drain is unconfirmed: keep the transport, its transfer threads,
         // its disk thread, and its registered staging alive together.
         std::mem::forget(peer);
@@ -1228,9 +1383,28 @@ pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
     Ok(writer.finish())
 }
 
+/// Canonical raw header describing a record's logical layout without rank-local packed offsets.
+fn logical_header(header: &Header) -> Result<Header> {
+    if header.packed.is_none() {
+        return Ok(header.clone());
+    }
+    Ok(Header::from_sizes(
+        header.page_tokens,
+        header.ranks.clone(),
+        header.identity,
+        header.fingerprint,
+        header.key,
+        header.parent,
+        header.bucket,
+        header.tail_pages,
+        header.created,
+    )?
+    .with_capture_role(header.capture_role()))
+}
+
 /// Digest of a header without the fields that differ between ranks' files of one record.
 fn shape(header: &Header) -> Result<[u8; 16]> {
-    let mut header = header.clone();
+    let mut header = logical_header(header)?;
     header.fingerprint = [0; 16];
     header.row_checksum = 0;
     let mut hash = Blake2b::<U16>::new();
@@ -1282,10 +1456,27 @@ pub fn agree(
             .filter(|key| parents[key].is_some_and(|parent| !agreed.contains_key(&parent)))
             .copied()
             .collect();
-        if orphans.is_empty() {
+        if !orphans.is_empty() {
+            for key in orphans {
+                agreed.remove(&key);
+            }
+            continue;
+        }
+        let mut has_child = std::collections::HashSet::new();
+        for key in agreed.keys() {
+            if let Some(parent) = parents[key] {
+                has_child.insert(parent);
+            }
+        }
+        let dead_leaves: Vec<PrefixKey> = agreed
+            .iter()
+            .filter(|(key, row)| !**row && !has_child.contains(*key))
+            .map(|(key, _)| *key)
+            .collect();
+        if dead_leaves.is_empty() {
             return Ok(agreed);
         }
-        for key in orphans {
+        for key in dead_leaves {
             agreed.remove(&key);
         }
     }

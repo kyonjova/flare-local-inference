@@ -149,6 +149,7 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     pool_fetched: [u64; 3],
     /// Restores that failed in the pool part.
     pool_fetch_failed: u64,
+    pub(super) decode: Option<crate::codec_copy::DecodeCounters>,
     /// Bytes the pool parts copied into the device.
     pool_bytes_in: u64,
 }
@@ -204,6 +205,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             collect_cascade_puts: false,
             pool_fetched: [0; 3],
             pool_fetch_failed: 0,
+            decode: None,
             pool_bytes_in: 0,
         }
     }
@@ -448,6 +450,14 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .into_iter()
             .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
+        let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
+        if self.rates.is_degraded(plan.part.level)
+            && let Some(local_hit) = local.as_ref()
+            && local_hit.consumed_tokens == plan.endpoint().consumed_tokens
+            && local_hit.estimated_seconds < estimated_seconds
+        {
+            return local;
+        }
         let hit = HostHit {
             key: plan.endpoint(),
             consumed_tokens: plan.endpoint().consumed_tokens,
@@ -455,7 +465,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             pages: plan.pages(),
             bytes,
             tier: Tier::Dram,
-            estimated_seconds: self.rates.part_seconds(plan.part.level, bytes),
+            estimated_seconds,
             chain: Match {
                 key: plan.endpoint(),
                 consumed_tokens: plan.endpoint().consumed_tokens,
@@ -484,6 +494,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
+        if self.restores.contains_key(&hit.key) {
+            return Err(Error::new("a restore for this prefix key is already in flight"));
+        }
         let Some(planned) = self.plans.remove(&(hit.key, hit.resident_tokens)) else {
             return self.fetch_local(hit, ticket);
         };
@@ -494,7 +507,6 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         let level = planned.plan.part.level;
         let bytes = hit.bytes;
         let started = Instant::now();
-        self.rates.started(level);
         let tier = planned.candidate.tier;
         let id = self.pool.fetch(PoolFetch {
             id: 0,
@@ -506,6 +518,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 slot: Some(ticket.slot),
             },
         })?;
+        if !ticket.pages.is_empty() {
+            self.rates.started(level);
+        }
         self.restores.insert(
             hit.key,
             Restore {
@@ -590,6 +605,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 tier: Tier::Gpu,
                 bytes: checkpoint.tail_pages as u64 * self.page_record_bytes
                     + self.row_record_bytes,
+                packed: false,
+                required_profiles: Vec::new(),
             },
         );
         self.copy_out(checkpoint)
@@ -597,6 +614,15 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
 
     fn stats(&self) -> StoreStats {
         let mut stats = self.inner.stats();
+        if let Some(counters) = &self.decode {
+            let pool = *counters.lock().unwrap();
+            stats.decode.original_bytes += pool.original_bytes;
+            stats.decode.stored_bytes += pool.stored_bytes;
+            stats.decode.transform_ns += pool.transform_ns;
+            stats.decode.failed_windows += pool.failed_windows;
+            stats.decode.stored_failures += pool.stored_failures;
+            stats.decode.original_failures += pool.original_failures;
+        }
         stats.fetched += self.pool_fetched.iter().sum::<u64>();
         for (count, pool) in stats.restores_by_tier.iter_mut().zip(self.pool_fetched) {
             *count += pool;
@@ -655,6 +681,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 row: true,
                 tier: Tier::Gpu,
                 bytes: heir.tail_pages as u64 * self.page_record_bytes + self.row_record_bytes,
+                packed: false,
+                required_profiles: Vec::new(),
             }),
         );
     }

@@ -174,8 +174,8 @@ pub(super) fn prepare_validated_inference(
     let structured = opts.constraint.is_some();
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
     let (rendered, echo) = if let Some(raw) = raw {
-        let (mut token_ids, echo) = match raw {
-            RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone()),
+        let (mut token_ids, echo, decoded_text) = match raw {
+            RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
                 if ids.is_empty()
                     || ids
@@ -184,7 +184,8 @@ pub(super) fn prepare_validated_inference(
                 {
                     return Err("token prompt must contain valid vocabulary IDs".into());
                 }
-                (ids.clone(), frontend.decode(ids, false)?)
+                let decoded = frontend.decode(ids, false)?;
+                (ids.clone(), decoded.clone(), Some(decoded))
             }
         };
         if token_ids.is_empty() {
@@ -194,10 +195,14 @@ pub(super) fn prepare_validated_inference(
                     .ok_or("empty prompt requires a BOS token declared by the core")?,
             );
         }
+        let text = match decoded_text {
+            Some(text) => text,
+            None => frontend.decode(&token_ids, false)?,
+        };
         (
             crate::frontend::RenderedPrompt {
                 message_boundaries: Vec::new(),
-                text: frontend.decode(&token_ids, false)?,
+                text,
                 token_ids,
                 image_sources: Vec::new(),
                 image_checkpoint_hints: Vec::new(),
@@ -325,6 +330,9 @@ pub(super) fn prepare_validated_inference(
     }
     let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&opts.core_parameters)?;
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
@@ -373,9 +381,16 @@ pub(super) fn prepare_validated_inference(
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
                 let after = max_new_tokens - budget;
+                let mut tokens = vec![close];
+                if grammar.is_none() {
+                    let tail = output.reasoning_close_tail();
+                    if !tail.is_empty() && tokens.len() + tail.len() < after as usize {
+                        tokens.extend(tail);
+                    }
+                }
                 max_new_tokens = budget;
                 ReasoningCut {
-                    close,
+                    close: tokens,
                     after,
                     output: Some(output.clone()),
                 }
@@ -390,6 +405,25 @@ pub(super) fn prepare_validated_inference(
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
     }
+    let grammar_reasoning = grammar
+        .is_some()
+        .then(|| {
+            output
+                .as_ref()
+                .filter(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                        || envelope.as_ref().is_some_and(|env| {
+                            env.recipient.is_some()
+                                && matches!(
+                                    out.content.start,
+                                    crate::output::tagged::OutputStart::RecipientHeader
+                                        | crate::output::tagged::OutputStart::RecipientFrame
+                                )
+                        })
+                })
+                .cloned()
+        })
+        .flatten();
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -398,11 +432,13 @@ pub(super) fn prepare_validated_inference(
             conditioned_inputs,
             conditioning,
             sampling,
+            core_parameters,
             max_new_tokens,
             reasoning_cut,
             stop_sequences,
             stop_strings,
             grammar,
+            grammar_reasoning,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
@@ -525,13 +561,17 @@ pub(super) fn thinking_budget_close(
     config: &ModelConfig,
     start: crate::output::tagged::OutputStart,
 ) -> Result<Option<u32>> {
+    use crate::model::contract::ReasoningParserKind;
     use crate::output::tagged::OutputStart;
-    if !matches!(start, OutputStart::Reasoning | OutputStart::Content) {
-        return Ok(None);
-    }
     let Some(syntax) = &config.contract.frontend.reasoning else {
         return Ok(None);
     };
+    let supported_start = matches!(start, OutputStart::Reasoning | OutputStart::Content)
+        || (matches!(start, OutputStart::RecipientFrame | OutputStart::RecipientHeader)
+            && syntax.kind == ReasoningParserKind::ContentHeaders);
+    if !supported_start {
+        return Ok(None);
+    }
     let close = frontend.encode(&syntax.close, false)?;
     Ok(match close.as_slice() {
         [close] => Some(*close),
