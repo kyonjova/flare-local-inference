@@ -149,6 +149,7 @@ impl RankCodec {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         rank: usize,
@@ -156,17 +157,34 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
         let mut stats = DecodeStats::default();
         let result = match job.direction {
-            Direction::In => {
-                self.restore_window(rank, geometry, layout, stream, event, job, window, &mut stats)
-            }
-            Direction::Out => {
-                self.capture_window(rank, geometry, layout, stream, event, job, window, &mut stats)
-            }
+            Direction::In => self.restore_window(
+                rank,
+                geometry,
+                layout,
+                stream,
+                event,
+                copy_gate,
+                job,
+                window,
+                &mut stats,
+            ),
+            Direction::Out => self.capture_window(
+                rank,
+                geometry,
+                layout,
+                stream,
+                event,
+                copy_gate,
+                job,
+                window,
+                &mut stats,
+            ),
         };
         {
             let mut totals = self.counters.lock().unwrap();
@@ -206,6 +224,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -261,13 +280,15 @@ impl RankCodec {
                             owned_batches.push((units, spans_per_page));
                             page_offset += chunk.len();
                         }
-                        let start = Instant::now();
                         let batch_refs: Vec<(&[PackedUnit], &[Vec<DeviceSpan>])> = owned_batches
                             .iter()
                             .map(|(u, s)| (u.as_slice(), s.as_slice()))
                             .collect();
-                        let stored_len = {
+                        let (stored_len, elapsed) = {
                             let mut guard = gpu.codec.lock().unwrap();
+                            let _ce =
+                                copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+                            let start = Instant::now();
                             let res = guard.encode_pages_batches_with(
                                 page_plan,
                                 &batch_refs,
@@ -276,10 +297,9 @@ impl RankCodec {
                                 event,
                                 |unit, bytes| capture.push_slice(unit, bytes),
                             );
-                            sync_on_err(stream, res)
-                        }
-                        .map_err(decode_error)?;
-                        stats.transform_ns += start.elapsed().as_nanos() as u64;
+                            (sync_on_err(stream, res).map_err(decode_error)?, start.elapsed())
+                        };
+                        stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                     }
                     transferred += (page_bytes * job.pages.len()) as u64;
@@ -292,9 +312,11 @@ impl RankCodec {
                             stored_rank: rank as u32,
                             ..Default::default()
                         };
-                        let start = Instant::now();
-                        let stored_len = {
+                        let (stored_len, elapsed) = {
                             let mut guard = gpu.codec.lock().unwrap();
+                            let _ce =
+                                copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+                            let start = Instant::now();
                             let res = guard.encode_from_device_with(
                                 page_plan,
                                 base_unit,
@@ -308,10 +330,9 @@ impl RankCodec {
                                     slen
                                 },
                             );
-                            sync_on_err(stream, res)
-                        }
-                        .map_err(decode_error)?;
-                        stats.transform_ns += start.elapsed().as_nanos() as u64;
+                            (sync_on_err(stream, res).map_err(decode_error)?, start.elapsed())
+                        };
+                        stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                         transferred += page_bytes as u64;
                     }
@@ -325,9 +346,11 @@ impl RankCodec {
                         stored_rank: rank as u32,
                         ..Default::default()
                     };
-                    let start = Instant::now();
-                    let stored_len = {
+                    let (stored_len, elapsed) = {
                         let mut guard = gpu.codec.lock().unwrap();
+                        let _ce =
+                            copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+                        let start = Instant::now();
                         let res = guard.encode_from_device_with(
                             &self.cpu.gpu_row,
                             base_unit,
@@ -341,10 +364,9 @@ impl RankCodec {
                                 slen
                             },
                         );
-                        sync_on_err(stream, res)
-                    }
-                    .map_err(decode_error)?;
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
+                        (sync_on_err(stream, res).map_err(decode_error)?, start.elapsed())
+                    };
+                    stats.transform_ns += elapsed.as_nanos() as u64;
                     stored += stored_len;
                     transferred += n as u64;
                 }
@@ -370,6 +392,7 @@ impl RankCodec {
                     copy_spans_batch(
                         stream,
                         event,
+                        copy_gate,
                         Direction::Out,
                         &batch_spans,
                         self.cpu.staging_alias,
@@ -440,6 +463,7 @@ impl RankCodec {
                     copy_spans_batch(
                         stream,
                         event,
+                        copy_gate,
                         Direction::Out,
                         &[(0, spans)],
                         self.cpu.staging_alias,
@@ -509,6 +533,7 @@ impl RankCodec {
         batch_spans: &[(usize, Vec<DeviceSpan>)],
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         stats: &mut DecodeStats,
     ) -> Result<()> {
         let pool = cpu_pool()?;
@@ -542,6 +567,7 @@ impl RankCodec {
         copy_spans_batch(
             stream,
             event,
+            copy_gate,
             Direction::In,
             batch_spans,
             self.cpu.staging_alias,
@@ -556,6 +582,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -597,7 +624,7 @@ impl RankCodec {
                     items.push((u, route, chunks));
                     batch_spans.push((slot_idx * page_bytes, spans));
                 }
-                self.decode_pages_cpu_batch(&items, &batch_spans, stream, event, stats)?;
+                self.decode_pages_cpu_batch(&items, &batch_spans, stream, event, copy_gate, stats)?;
                 transferred += (chunk.len() * page_bytes) as u64;
                 remaining_pages_offset += chunk.len();
             }
@@ -634,9 +661,11 @@ impl RankCodec {
                         j += 1;
                     }
                     if run_chunks.len() > 1 {
-                        let start = Instant::now();
-                        let gpu_ran = {
+                        let gpu_elapsed = {
                             if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
+                                let _ce = copy_gate
+                                    .map(super::super::CopyEngineGate::enter_offload_batch);
+                                let start = Instant::now();
                                 let packets: Vec<(&[&[u8]], u32, u32)> = run_chunks
                                     .iter()
                                     .zip(&run_units)
@@ -650,13 +679,13 @@ impl RankCodec {
                                     event,
                                 );
                                 sync_on_err(stream, res).map_err(decode_error)?;
-                                true
+                                Some(start.elapsed())
                             } else {
-                                false
+                                None
                             }
                         };
-                        if gpu_ran {
-                            stats.transform_ns += start.elapsed().as_nanos() as u64;
+                        if let Some(elapsed) = gpu_elapsed {
+                            stats.transform_ns += elapsed.as_nanos() as u64;
                         } else {
                             // Background GPU capture currently holds the codec mutex: decode this
                             // critical-path restore run on the bounded CPU pool instead of blocking.
@@ -680,6 +709,7 @@ impl RankCodec {
                                     &batch_spans,
                                     stream,
                                     event,
+                                    copy_gate,
                                     stats,
                                 )?;
                                 off += take;
@@ -716,9 +746,10 @@ impl RankCodec {
                 } else {
                     &self.cpu.gpu_page
                 };
-                let start = Instant::now();
-                let gpu_ran = {
+                let gpu_elapsed = {
                     if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
+                        let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+                        let start = Instant::now();
                         let res = guard.decode_to_device(
                             plan,
                             &chunks,
@@ -729,13 +760,13 @@ impl RankCodec {
                             event,
                         );
                         sync_on_err(stream, res).map_err(decode_error)?;
-                        true
+                        Some(start.elapsed())
                     } else {
-                        false
+                        None
                     }
                 };
-                if gpu_ran {
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
+                if let Some(elapsed) = gpu_elapsed {
+                    stats.transform_ns += elapsed.as_nanos() as u64;
                 } else {
                     route = DecodeRoute::GpuOnCpu;
                 }
@@ -757,6 +788,7 @@ impl RankCodec {
                 copy_spans_batch(
                     stream,
                     event,
+                    copy_gate,
                     Direction::In,
                     &[(0, spans)],
                     self.cpu.staging_alias,
@@ -926,26 +958,25 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
 fn copy_spans_batch(
     stream: &Stream,
     event: &Event,
+    copy_gate: Option<&super::super::CopyEngineGate>,
     direction: Direction,
     batch: &[(usize, Vec<DeviceSpan>)],
     host: u64,
 ) -> Result<()> {
-    struct Fence<'a>(&'a Stream);
-    impl Drop for Fence<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.synchronize();
-        }
-    }
-    let fence = Fence(stream);
+    let mut copies = GatedCopies::new(stream, event, copy_gate);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
     let mut queued = 0usize;
-    let flush = |dsts: &mut Vec<u64>, srcs: &mut Vec<u64>, lens: &mut Vec<usize>, queued: &mut usize| -> Result<()> {
+    let mut flush = |dsts: &mut Vec<u64>,
+                     srcs: &mut Vec<u64>,
+                     lens: &mut Vec<usize>,
+                     queued: &mut usize|
+     -> Result<()> {
         if !lens.is_empty() {
             // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
             unsafe {
-                stream.copy_batch(dsts, srcs, lens)?;
+                copies.batch(dsts, srcs, lens)?;
             }
             dsts.clear();
             srcs.clear();
@@ -976,15 +1007,13 @@ fn copy_spans_batch(
         }
     }
     flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
-    stream.record(event)?;
-    event.synchronize()?;
-    std::mem::forget(fence);
-    Ok(())
+    copies.finish()
 }
 
 #[cfg(all(test, target_os = "linux", feature = "runtime-core"))]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use crate::runtime_core::driver::Driver;
     use flare_selene::{
         PageId, StateSlotId,
@@ -994,7 +1023,10 @@ mod tests {
         shared::wire::packed_unit::Kind,
     };
 
-    fn run_roundtrip_mode(placement: KvCompression) {
+    fn run_roundtrip_mode(
+        placement: KvCompression,
+        copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+    ) {
         let driver = Driver::load().unwrap();
         let mut ctx = std::ptr::null_mut();
         unsafe {
@@ -1078,17 +1110,18 @@ mod tests {
             let path = std::env::var("FLARE_TEST_KV_CODEC_CUBIN")
                 .expect("set FLARE_TEST_KV_CODEC_CUBIN to a compiled kv_codec_gpu.cubin");
             let cubin = Arc::new(std::fs::read(path).unwrap());
-            Copiers::new(vec![cubin])
+            Copiers::with_gate(vec![cubin], copy_gate.clone())
                 .start(&[(context, 0)], vec![geometry.clone()], None)
                 .unwrap()
         } else {
-            Copiers::new(Vec::new())
+            Copiers::with_gate(Vec::new(), copy_gate.clone())
                 .start(&[(context, 0)], vec![geometry.clone()], None)
                 .unwrap()
         };
 
         // 1. Capture VRAM -> packed host (Direction::Out) across multiple pages + row.
         let cap_win = Window::capture(0);
+        let peer_guard = copy_gate.as_ref().map(|g| g.enter_peer_graph().unwrap());
         transfers
             .submit(Job {
                 id: flare_selene::JobId(1),
@@ -1100,6 +1133,16 @@ mod tests {
                 codec: Some(cap_win.clone()),
             })
             .unwrap();
+        if let Some(guard) = peer_guard {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut early = Vec::new();
+            transfers.poll(&mut early);
+            assert!(
+                early.is_empty(),
+                "gated codec capture completed while PeerGraphGuard was held"
+            );
+            drop(guard);
+        }
         let cap_reply = loop {
             let mut out = Vec::new();
             transfers.poll(&mut out);
@@ -1209,13 +1252,21 @@ mod tests {
     #[test]
     #[ignore = "exercises CPU VRAM <-> DRAM capture and restore onto a GPU"]
     fn cpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption() {
-        run_roundtrip_mode(KvCompression::Cpu);
+        run_roundtrip_mode(KvCompression::Cpu, None);
     }
 
     #[test]
     #[ignore = "exercises GPU GKV1 VRAM <-> DRAM capture and restore onto a GPU"]
     fn gpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption() {
-        run_roundtrip_mode(KvCompression::Gpu);
+        run_roundtrip_mode(KvCompression::Gpu, None);
+    }
+
+    #[test]
+    #[ignore = "exercises gated CPU and GPU codec capture and restore against CopyEngineGate"]
+    fn gated_cpu_and_gpu_codec_capture_and_restore_defer_while_peer_graph_holds_gate() {
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        run_roundtrip_mode(KvCompression::Cpu, Some(Arc::clone(&gate)));
+        run_roundtrip_mode(KvCompression::Gpu, Some(gate));
     }
 
     #[test]

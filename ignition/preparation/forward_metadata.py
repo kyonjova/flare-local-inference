@@ -179,10 +179,15 @@ class _ForwardPickler(pickle.Pickler):
         from triton.compiler import CompiledKernel
         from cutlass.base_dsl.jit_executor import JitCompiledFunction
         from cutlass.cute.runtime import _Tensor as CuTeRuntimeTensor
-        from b12x._lib.compile_plan import CompiledCuTeProgram, DeferredCuTeKernel, DeferredTritonKernel
-        from b12x.preparation import PreparationSession
+        from b12x.preparation import (
+            CompiledCuTeProgram,
+            DeferredCuTeKernel,
+            DeferredTritonKernel,
+            PreparationSession,
+            PreparedSlot,
+            PreparedState,
+        )
         from b12x.preparation.device import DetectedDevice
-        from b12x.preparation.types import _PreparedSlot, _Prepared
         from torch._dynamo.aot_compile_types import _deserialize_triton_kernel, _serialize_triton_kernel
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
@@ -208,10 +213,10 @@ class _ForwardPickler(pickle.Pickler):
             if user_attrs:
                 return _tensor, args, user_attrs, None, None, _set_state
             return _tensor, args
-        if isinstance(value, _PreparedSlot):
+        if isinstance(value, PreparedSlot):
             # Tracing needs selected layouts; normal plan pickling clears prepared state.
             return _object, (type(value),), dict(vars(value)), None, None, _set_state
-        if isinstance(value, _Prepared):
+        if isinstance(value, PreparedState):
             state = dict(vars(value))
             for name in ('retained', 'owners', 'closers', 'users'):
                 state[name] = _Unavailable(f'b12x prepared {name}')

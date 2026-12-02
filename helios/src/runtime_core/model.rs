@@ -24,6 +24,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
+    copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
@@ -271,9 +272,11 @@ impl NativeModel {
                 Self::load_agreeing(authorized, devices, options, progress, agree)
             },
             super::ModelCore::Payload(payload) => unsafe {
+                let loadable = payload.is_loadable();
                 Self::load_agreeing(
                     AuthorizedCore {
                         kind: AuthorizedKind::Payload(payload),
+                        loadable,
                     },
                     devices,
                     options,
@@ -295,6 +298,7 @@ impl NativeModel {
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
+        authorized.require_loadable()?;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -658,6 +662,7 @@ impl NativeModel {
             server_config,
             engram: Vec::new(),
             offload: Default::default(),
+            copy_gate: None,
             gpu_codec_cubins,
             cluster,
             roce,
@@ -799,6 +804,9 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, path| {
                 rank.load_payload(path, core, &phase, devices.len())
             })?;
+            if model.ranks.iter().any(|rank| rank.integrated) {
+                Files::release_page_cache(&files);
+            }
             phase.finish(format!(
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
@@ -822,6 +830,11 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, files| {
                 rank.prepare_graphs(files, core, &phase)
             })?;
+            model.copy_gate = model
+                .ranks
+                .iter()
+                .any(NativeResources::has_any_peer_copy_graphs)
+                .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
                 let phase = progress.phase("Prepare embedding tables", None);
@@ -963,7 +976,7 @@ impl NativeModel {
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
         let integrated = self.ranks.iter().any(|rank| rank.integrated);
-        let prepared = crate::offload::prepare_with_inputs_budget(
+        let prepared = crate::offload::prepare_with_inputs_budget_with_progress(
             &options.prefix_cache,
             identity,
             geometry,
@@ -975,14 +988,22 @@ impl NativeModel {
                 integrated,
             },
             planned_host_budget,
+            |step| phase.detail(step),
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
     }
 
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
-        let copiers = crate::offload::transfer::Copiers::new(self.gpu_codec_cubins.clone());
+        let copiers = crate::offload::transfer::Copiers::with_gate(
+            self.gpu_codec_cubins.clone(),
+            self.copy_gate.clone(),
+        );
         Ok(self.offload.attach(prepared, &copiers)?)
+    }
+
+    pub fn copy_gate(&self) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
+        self.copy_gate.clone()
     }
 
     fn parallel<F: super::payload::Files>(
@@ -1024,10 +1045,13 @@ impl NativeModel {
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
-                manifest.offload = self
-                    .offload
-                    .binding(index)
-                    .map(|b| crate::offload::Binding::new(b, self.gpu_codec_cubins.clone()));
+                manifest.offload = self.offload.binding(index).map(|b| {
+                    crate::offload::Binding::new(
+                        b,
+                        self.gpu_codec_cubins.clone(),
+                        self.copy_gate.clone(),
+                    )
+                });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
                     let events = shared
                         .index
@@ -1294,6 +1318,7 @@ mod tests {
             server_config: serde_json::Value::Null,
             engram: Vec::new(),
             offload: Default::default(),
+            copy_gate: None,
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),

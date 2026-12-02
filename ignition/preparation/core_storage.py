@@ -100,6 +100,7 @@ class CoreStorage:
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
         self.gpudirect = bool(gpudirect.value) and not self.integrated
         self.HOST_BASE = layout["host_base"]
+        self.HOST_RESERVATION_BYTES = layout.get("host_extent", self.HOST_RESERVATION_BYTES)
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
         # WDDM retains its low allocation pool; export rejects retained storage below the floor.
@@ -365,7 +366,7 @@ class CoreStorage:
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
@@ -433,7 +434,7 @@ class HostRegion:
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         self.cuda, self.address, self.extent = cuda, address, extent
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -491,7 +492,7 @@ class WindowsHostRegion:
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         self.cuda, self.address = cuda, address
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -615,6 +616,9 @@ class DeviceRegion:
             return
         cuda, device = self.cuda, self.device
         address, size = self.address + self.nbytes, nbytes - self.nbytes
+        import torch
+
+        stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
         properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
                                  (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
@@ -628,7 +632,7 @@ class DeviceRegion:
                 cuda.call("cuMemRelease", handle)
             access = _Access(_Location(1, device), 3)
             cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(size), C.byref(access), C.c_size_t(1))
-            cuda.call("cuMemsetD8_v2", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size))
+            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))

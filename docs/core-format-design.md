@@ -377,8 +377,10 @@ bytes exactly. They validate their inputs and final closure. Identity promotion
 through `ignition sign` is a signing operation and is not equivalent to
 container conversion.
 
-The exporter preserves kernel and global symbol names in cubins and their
-execution bindings. Cubin debug sections and assertion source paths are stripped.
+The exporter preserves referenced kernel and surviving global symbol names in
+cubins and their execution bindings. Cubin debug sections and assertion source
+paths are stripped, and unreferenced kernel sections and companion metadata are
+pruned from standard ELF64 cubins.
 Each executable resource is written as one zstd frame at level 3.
 `ExecutableResource.stored` addresses the frame and `decoded_nbytes` is its
 signed decoded length. `chunk_nbytes` is 4 MiB and `chunk_sha256` holds the

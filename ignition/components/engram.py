@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 from b12x.preparation import PreparedCall
 from b12x.sequence import engram
-from b12x.sequence.engram._kernels import hash_op, lookup_op
+from b12x.sequence.engram import hash_op, lookup_op
 
 from ignition.components.ngram_delivery import publish_advisory_requests, publish_requests
 from ignition.components.readiness import PreparedReadinessWait, ReadinessTimings, wait_for_readiness

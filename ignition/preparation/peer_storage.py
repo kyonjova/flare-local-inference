@@ -14,7 +14,7 @@ except ImportError:
     # The forward pickler imports this module on Windows; descriptor passing is POSIX-only.
     DupFd = None
 
-from b12x.comm.pcie._cuda_ipc import CudaRTLibrary
+from b12x.comm.pcie import CudaRTLibrary
 
 
 class _Location(C.Structure):
@@ -22,7 +22,7 @@ class _Location(C.Structure):
 
 
 class _Access(C.Structure):
-    _fields_ = [("location", _Location), ("flags", C.c_uint64)]
+    _fields_ = [("location", _Location), ("flags", C.c_uint32)]
 
 
 class PeerStorage(CudaRTLibrary):

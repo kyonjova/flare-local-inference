@@ -137,6 +137,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     &agent_args.listen,
                     orbit::store::AgentDir::new(orbit::store::AgentDir::default_root()),
                     orbit::cache::default_root(),
+                    agent_args
+                        .core_cache
+                        .unwrap_or_else(|| cache_support::default_core_root(&home)),
                     configuration
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
@@ -145,7 +148,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     join_code,
                     accept_first,
                     listen,
-                }) => orbit::agent::install(&listen, join_code.as_deref(), accept_first),
+                    core_cache,
+                }) => orbit::agent::install(
+                    &listen,
+                    join_code.as_deref(),
+                    accept_first,
+                    core_cache.as_deref(),
+                ),
                 Some(cli::AgentCommand::Pair {
                     hosts,
                     code,
@@ -191,6 +200,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
     }
     let bind = args.bind_address();
+    let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
@@ -353,7 +363,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing)?;
+    serve(owner, config, progress, cluster, routing, advertise)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -439,7 +449,11 @@ fn load_core(
         let entry = hub::download(
             text,
             &hub_options,
-            args.gpus.len(),
+            if !args.hosts.is_empty() {
+                args.hosts.len() + 1
+            } else {
+                args.gpus.len()
+            },
             &args.publisher_keys,
             args.trust_store.as_deref(),
             &[],
@@ -601,9 +615,10 @@ fn serve(
         Vec<flare_helios::execution::RankStream>,
     )>,
     routing: cluster::Routing,
+    advertise: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress);
+        return serve_local(owner, config, progress, advertise);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -659,10 +674,13 @@ fn serve(
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
     progress.finish_animation();
+    let advertisement = advertised(&server, advertise);
     if let Err(error) = server.start_dashboard() {
         eprintln!("Could not start dashboard: {error}");
     }
     while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    // Clients stop discovering the endpoint before its listener closes.
+    drop(advertisement);
     server.stop_dashboard();
     // Allow the terminal multiplexer to finish restoring the main screen.
     std::thread::sleep(Duration::from_millis(50));
@@ -691,11 +709,24 @@ fn serve(
     Ok(())
 }
 
+/// Advertises a started server's HTTP endpoint over mDNS unless `enabled` is false or its
+/// listener is bound to a loopback address. A failure is reported and leaves serving unchanged.
+fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertisement> {
+    if !enabled {
+        return None;
+    }
+    flare::mdns::Advertisement::start(server).unwrap_or_else(|error| {
+        eprintln!("Could not advertise over mDNS: {error}");
+        None
+    })
+}
+
 /// Terminal lifecycle around the same owning server session used by native applications.
 fn serve_local(
     owner: NativeModel,
     config: serde_json::Value,
     mut progress: StartupProgress,
+    advertise: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
@@ -711,10 +742,13 @@ fn serve_local(
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
     progress.finish_animation();
+    let advertisement = advertised(server, advertise);
     if let Err(error) = server.start_dashboard() {
         eprintln!("Could not start dashboard: {error}");
     }
     while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    // Clients stop discovering the endpoint before its listener closes.
+    drop(advertisement);
     server.stop_dashboard();
     std::thread::sleep(Duration::from_millis(50));
     let phase = progress.phase("Shut down server", None);

@@ -870,10 +870,12 @@ impl ThreadedExecutor {
             return Err(error);
         }
         let barrier = grammar
-            || !matches!(
-                self.local.manifest().graphs.get(graph).map(|g| g.kind),
-                Some(super::GraphKind::Decode | super::GraphKind::Speculative)
-            );
+            || !self
+                .local
+                .manifest()
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
         if !self.can_submit(barrier) {
             return Ok(None);
         }

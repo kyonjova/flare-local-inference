@@ -259,8 +259,13 @@ impl TensorParallelExecutor {
         if self.shutdown.is_some() {
             return Err(invalid("tensor-parallel executor is closed"));
         }
-        let barrier = grammar || !matches!(self.local.manifest().graphs.get(graph).map(|g| g.kind),
-            Some(super::GraphKind::Decode | super::GraphKind::Speculative));
+        let barrier = grammar
+            || !self
+                .local
+                .manifest()
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
         if !self.can_submit(barrier) { return Ok(None); }
         let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
             return Ok(None);
@@ -560,6 +565,10 @@ pub unsafe fn serve_rank(
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
+    let mut leases = crate::offload::PeerGraphLeases::new(
+        manifest.offload.as_ref().and_then(|b| b.copy_gate()),
+        manifest.peer_copy_graphs.clone(),
+    );
     let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
@@ -599,6 +608,7 @@ pub unsafe fn serve_rank(
             executor.finish_startup()?;
             channel.send(STARTED, &[])?;
             let mut prepared: Option<(Fence, usize, bool, Vec<OwnedUpload>)> = None;
+            let mut ready_pending = false;
             let mut prepared_at: Option<Instant> = None;
             let mut started = VecDeque::new();
             loop {
@@ -630,11 +640,19 @@ pub unsafe fn serve_rank(
                             if executor.validate_submission(graph, &uploads, grammar)? != Some(fence) {
                                 return Err(invalid("rank submission sequence or capacity differs"));
                             }
-                            channel.send(READY, &identity(fence, graph))?;
                             prepared = Some((fence, graph, grammar, owned));
-                            prepared_at = Some(Instant::now());
+                            if leases.should_drain_for_offload() {
+                                ready_pending = true;
+                                prepared_at = None;
+                            } else {
+                                channel.send(READY, &identity(fence, graph))?;
+                                prepared_at = Some(Instant::now());
+                            }
                         }
                         COMMIT => {
+                            if ready_pending {
+                                return Err(invalid("rank commit arrived before READY"));
+                            }
                             let (fence, graph) = read_identity(&bytes)?;
                             prepared_at = None;
                             let (expected, expected_graph, grammar, owned) = prepared.take()
@@ -645,17 +663,27 @@ pub unsafe fn serve_rank(
                             let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                                 buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                             }).collect();
+                            let guard = leases.enter(graph)?;
                             if executor.submit(graph, &uploads, grammar)? != Some(fence) {
                                 return Err(invalid("rank lost its prepared submission"));
                             }
+                            leases.track(Some(fence), guard);
                             started.push_back(Instant::now());
                         }
                         _ => return Err(invalid("unexpected rank command")),
                     }
                 }
                 if let Some(completed) = executor.poll()? {
+                    leases.release_through(completed.fence);
                     started.pop_front();
                     channel.send(COMPLETE, &completion(&completed))?;
+                }
+                if ready_pending && !leases.should_drain_for_offload() {
+                    if let Some((fence, graph, _, _)) = prepared.as_ref() {
+                        channel.send(READY, &identity(*fence, *graph))?;
+                        prepared_at = Some(Instant::now());
+                    }
+                    ready_pending = false;
                 }
                 if prepared_at.is_some_and(|time| time.elapsed() > TIMEOUT) {
                     return Err(invalid("rank commit deadline expired after preparation"));
@@ -663,11 +691,12 @@ pub unsafe fn serve_rank(
                 if started.front().is_some_and(|time| time.elapsed() > TIMEOUT) {
                     return Err(invalid("rank graph completion deadline expired"));
                 }
-                // A peer waiting only on its own running frame parks on it; a prepared frame waits
+                // A peer waiting only on its own running frame (or draining active frames
+                // before sending READY for an offload turn) parks on it; a ready frame waits
                 // for rank zero's commit over the socket, which cannot end a park. The yield keeps
                 // the old loop's cooperative handoff after either.
                 if active {
-                    if prepared.is_none() { executor.park(); }
+                    if prepared.is_none() || ready_pending { executor.park(); }
                     std::thread::yield_now();
                 }
             }
@@ -678,8 +707,10 @@ pub unsafe fn serve_rank(
         }
         result
     })();
-    match result {
+    let shutdown = match result {
         Ok(()) => executor.close(),
         Err(error) => executor.abandon(error),
-    }
+    };
+    leases.clear();
+    shutdown
 }

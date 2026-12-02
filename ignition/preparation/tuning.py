@@ -18,9 +18,8 @@ import torch
 from b12x.preparation import (
     AutotuneEffort, FrozenMapping, MemoryRequirements, PreparationDisplay, PreparationSession,
     autotune_effort as b12x_autotune_effort,
+    declaration_key, iter_plans,
 )
-from b12x.preparation.session import _declaration_key, _plans_of
-from b12x.preparation.types import _CompositePlan
 
 from .scratch import ScratchArena
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
@@ -133,7 +132,7 @@ class RecordedPreparationSession(PreparationSession):
         self.tuning_report = None
 
     def _require_collecting(self):
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "collecting":
             raise RuntimeError("preparation declarations are closed after tuning begins")
 
@@ -297,7 +296,7 @@ class RecordedPreparationSession(PreparationSession):
         self._scratch_arena = arena
 
     def benchmark_resource(self, key: Hashable, factory):
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("shared benchmark resources exist only during candidate tuning")
         if key not in self._benchmark_resources:
@@ -311,7 +310,7 @@ class RecordedPreparationSession(PreparationSession):
 
     def release_benchmark_cache(self):
         """Drop cached fixtures; live trial calls and borrowed state retain their owners."""
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("benchmark fixtures can only be retired during tuning")
         self._benchmark_resources = {key: value for key, value in self._benchmark_resources.items()
@@ -331,7 +330,7 @@ class RecordedPreparationSession(PreparationSession):
     def _restore_benchmark_resources(self):
         if not self._benchmark_restorers:
             return
-        self._synchronize()
+        self.synchronize()
         failures = []
         for restore in self._benchmark_restorers.values():
             try:
@@ -339,7 +338,7 @@ class RecordedPreparationSession(PreparationSession):
             except BaseException as error:
                 failures.append(error)
         try:
-            self._synchronize()
+            self.synchronize()
         except BaseException as error:
             failures.append(error)
         if failures:
@@ -355,7 +354,7 @@ class RecordedPreparationSession(PreparationSession):
         arena = self._scratch_arena
         groups, keys, envelopes = {}, {}, {}
         for request in requests:
-            key = _declaration_key(request.plan)
+            key = declaration_key(request.plan)
             keys[id(request.plan)] = key
             # Memory bounds are independent of execution order. Each subset must
             # stand alone while the tuning batch retains its dependency graph.
@@ -414,10 +413,11 @@ class RecordedPreparationSession(PreparationSession):
         self._tune_status = "tuning"
         results = []
         try:
-            if self._stop.is_set():
+            if self.is_cancelled():
                 raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
+            shard_rank = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -439,12 +439,16 @@ class RecordedPreparationSession(PreparationSession):
                 # Candidate shards must cover the same local races on every rank.
                 self._sharded = self._coordinator.same_on_every_rank(
                     (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                # Seed every host with rank zero's cached selections before tuning,
+                # whether the catalog is fully sharded or partially sharded, so
+                # independent host caches cannot diverge on warm retries.
+                if self._coordinator.spans_hosts:
+                    self._coordinator.share_selections(self.selection_cache())
                 if self._sharded:
-                    self.configure_tuning_shard(dist.get_rank(), self._coordinator.ranks)
+                    shard_rank = dist.get_rank()
+                    self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
                 else:
                     partial_shards = True
-                    if self._coordinator.spans_hosts:
-                        self._coordinator.share_selections(self._selection_cache())
             scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
                 device = self.device
@@ -452,7 +456,7 @@ class RecordedPreparationSession(PreparationSession):
                     getattr(device, "identity", None),
                     getattr(device, "max_shared_memory_per_block", None),
                     getattr(device, "max_shared_memory_per_multiprocessor", None),
-                    getattr(self, "_scratch_limit", None),
+                    self.scratch_limit,
                 )) and getattr(device, "identity", None) is not None
             release_unused()
             # Compiler pools share the memory and CPUs of ranks on this host only.
@@ -495,17 +499,23 @@ class RecordedPreparationSession(PreparationSession):
                             result = self._prepare_mixed_batch(batch, coordination, update)
                             if result is not None:
                                 results.append(result)
-            if self._stop.is_set():
+            if self.is_cancelled():
                 raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
-                    and not self._sharded and self._replica_coordinator is None):
+                    and self._replica_coordinator is None):
                 configs, changed = self._coordinator.reconcile_selections(requests)
                 if changed:
-                    for job in self._jobs(requests):
-                        plans = {plan for request in job for plan in _plans_of(request)}
-                        results.append(self._coordinator.prepare(self, job, progress=progress,
-                            autotune=self.autotune,
-                            selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    if self._sharded:
+                        self.configure_tuning_shard(0, (0,))
+                    try:
+                        for job in self._jobs(requests):
+                            plans = {plan for request in job for plan in iter_plans(request)}
+                            results.append(self._coordinator.prepare(self, job, progress=progress,
+                                autotune=self.autotune,
+                                selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    finally:
+                        if self._sharded:
+                            self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:
@@ -522,7 +532,7 @@ class RecordedPreparationSession(PreparationSession):
             if self._scratch_arena is not None:
                 if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
                     raise RuntimeError("candidate binding exceeded the planned scratch envelope")
-                self._synchronize()
+                self.synchronize()
                 selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
                 parallel = self._scratch_arena.parallel_nbytes(lambda plan:
                     plan.memory_requirements().scratch_nbytes)
@@ -537,7 +547,7 @@ class RecordedPreparationSession(PreparationSession):
                                      reserved_bytes=self._scratch_arena.nbytes)
             for callback in self._finalizers:
                 callback()
-            self._synchronize()
+            self.synchronize()
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),
                 "autotune_effort": self.autotune_effort,
@@ -630,12 +640,12 @@ class RecordedPreparationSession(PreparationSession):
         self._finalizers.clear()
         self._recorded_requests.clear()
 
-    def _reclaim_programs(self):
+    def reclaim_programs(self):
         terminal = self.state == "CLOSED"
         if terminal:
             # Include Ignition's tuning owners in b12x's terminal heap collection.
             self._clear_tuning_owners()
-        super()._reclaim_programs()
+        super().reclaim_programs()
         if terminal:
             self._terminal_collected = True
 
@@ -653,7 +663,7 @@ class RecordedPreparationSession(PreparationSession):
                     gc.collect()
                     self._terminal_collected = True
                 self._restore_benchmark_resources()
-                self._synchronize()
+                self.synchronize()
                 if self._scratch_arena is not None:
                     self._scratch_arena._finalizers.clear()
                 self._scratch_arena = None

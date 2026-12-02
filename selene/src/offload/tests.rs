@@ -771,7 +771,10 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
             panic!("missing store");
         };
         let pool_mem = prepared.memory_pool.as_ref().unwrap();
-        assert_eq!(pool_mem.intake_slots(), intake_slots(&layout, 16));
+        assert_eq!(
+            pool_mem.intake_slots(),
+            intake_slots(&layout, if integrated { 1 } else { 16 })
+        );
         assert!(prepared.intake_warning().is_none());
     }
 
@@ -987,8 +990,8 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     );
     drop(discrete);
 
-    // Discrete GPUs, nonzero warm memory on integrated GPUs, disabled disk_limit = 0,
-    // and pool-only capture keep concurrency-scaled or capture-chain sizing.
+    // Discrete GPUs keep concurrency-scaled intake; integrated GPUs with nonzero warm memory
+    // (composite or memory-only) also bound intake to two streaming windows without warnings.
     let (_, discrete_host) = disk_only
         .headroom_with_inputs(1, &layout, inputs(active), None)
         .unwrap();
@@ -1005,11 +1008,11 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     let (_, warm_host) = warm_and_disk
         .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
         .unwrap();
-    assert_eq!(warm_host, warm_bytes + full_bytes);
+    assert_eq!(warm_host, warm_bytes + bounded_bytes);
     let Preparation::Store(warm_prepared) = super::prepare_with_inputs_budget(
         &warm_and_disk,
         [0; 32],
-        geometry,
+        geometry.clone(),
         vec![(0, 0)],
         integrated_inputs,
         Some(warm_host - warm_bytes),
@@ -1018,12 +1021,27 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     .unwrap() else {
         panic!("no warm+disk store")
     };
+    assert_eq!(warm_prepared.required_intake, bounded);
+    assert_eq!(warm_prepared.sized_concurrency, 1);
     assert_eq!(
         warm_prepared.memory_pool.as_ref().unwrap().intake_slots(),
-        full
+        bounded
     );
     assert!(warm_prepared.intake_warning().is_none());
     drop(warm_prepared);
+
+    let warm_only = PrefixCacheOffload {
+        memory_bytes: Some(warm_bytes),
+        ..Default::default()
+    };
+    let (_, warm_only_host) = warm_only
+        .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
+        .unwrap();
+    assert_eq!(warm_only_host, warm_bytes + bounded_bytes);
+    let (_, discrete_warm_host) = warm_and_disk
+        .headroom_with_inputs_for_budget(1, &layout, inputs(active), None, soc_budget)
+        .unwrap();
+    assert_eq!(discrete_warm_host, warm_bytes + full_bytes);
 
     let disabled_disk = PrefixCacheOffload {
         disk_limit: Some(0),
@@ -1100,6 +1118,280 @@ fn degraded_disk_with_pool_stays_restore_only_under_planned_budget() {
             "no local prefix cache available: restores only"
         );
     }
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+struct SyntheticSplitMapping {
+    base: usize,
+    nbytes: usize,
+    part_offsets: Vec<usize>,
+}
+
+impl crate::SplitMapping for SyntheticSplitMapping {
+    fn address(&self) -> usize {
+        self.base
+    }
+
+    fn nbytes(&self) -> usize {
+        self.nbytes
+    }
+
+    fn part_address(&self, index: usize) -> usize {
+        self.base + self.part_offsets[index]
+    }
+}
+
+struct SplitFixtureRegistrar;
+
+impl crate::HostRegistrar for SplitFixtureRegistrar {
+    fn register(
+        &self,
+        _context: usize,
+        _address: usize,
+        _bytes: usize,
+    ) -> Result<Box<dyn crate::Registration>> {
+        Err("contiguous registration should not run for a split pool".into())
+    }
+
+    fn map_split(&self, requests: &[(usize, i32, usize)]) -> Result<Box<dyn crate::SplitMapping>> {
+        let mut offset = 0usize;
+        let mut part_offsets = Vec::with_capacity(requests.len());
+        for &(_, _, bytes) in requests {
+            part_offsets.push(offset);
+            offset += bytes;
+        }
+        Ok(Box::new(SyntheticSplitMapping {
+            base: 0x4000_0000,
+            nbytes: offset,
+            part_offsets,
+        }))
+    }
+}
+
+#[test]
+fn prepare_reports_split_by_rank_timings_and_steps() {
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(16 * 4096),
+        ..Default::default()
+    };
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
+    let mut steps = Vec::new();
+    let Preparation::Store(mut prepared) = super::prepare_with_inputs_budget_with_progress(
+        &options,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        inputs(1),
+        None,
+        &SplitFixtureRegistrar,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("missing memory store");
+    };
+    let (size, slot_count, has_rank_parts) = {
+        let pool = prepared.memory_pool.as_ref().unwrap();
+        (
+            gibibytes(pool.bytes()),
+            pool.slot_count(),
+            pool.rank_parts().is_some(),
+        )
+    };
+    assert!(has_rank_parts);
+    assert_eq!(steps, vec![format!("allocating {size} split host slab")]);
+    assert!(prepared.timings.slab_populate.is_some());
+    assert!(prepared.timings.cuda_register.is_none());
+    assert!(prepared.timings.disk_scan.is_none());
+
+    prepared.timings.slab_populate = Some(Duration::from_millis(1_200));
+    assert_eq!(
+        prepared.summary(),
+        format!("memory {size} ({slot_count} slots, split by rank, allocate 1.2s)")
+    );
+}
+
+#[test]
+fn prepare_reports_split_fallback_to_contiguous_timings_and_steps() {
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(16 * 4096),
+        ..Default::default()
+    };
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
+    let registrar = UnsupportedSplitRegistrar {
+        inner: crate::testing::TrackingRegistrar::default(),
+        split_error: None,
+    };
+    let mut steps = Vec::new();
+    let Preparation::Store(mut prepared) = super::prepare_with_inputs_budget_with_progress(
+        &options,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        inputs(1),
+        None,
+        &registrar,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("missing memory store");
+    };
+    let (size, slot_count, has_rank_parts) = {
+        let pool = prepared.memory_pool.as_ref().unwrap();
+        (
+            gibibytes(pool.bytes()),
+            pool.slot_count(),
+            pool.rank_parts().is_some(),
+        )
+    };
+    assert!(!has_rank_parts);
+    assert_eq!(
+        steps,
+        vec![
+            format!("allocating {size} split host slab"),
+            format!("populating {size} host slab"),
+            format!("registering {size} host slab with CUDA"),
+        ]
+    );
+    assert!(prepared.timings.slab_populate.is_some());
+    assert!(prepared.timings.cuda_register.is_some());
+    assert!(prepared.timings.disk_scan.is_none());
+
+    prepared.timings = PrepareTimings {
+        slab_populate: Some(Duration::from_millis(2_400)),
+        cuda_register: Some(Duration::from_millis(700)),
+        disk_scan: None,
+    };
+    assert_eq!(
+        prepared.summary(),
+        format!("memory {size} ({slot_count} slots, populate 2.4s, register 0.7s)")
+    );
+}
+
+#[test]
+fn prepare_reports_contiguous_and_disk_timings_and_steps() {
+    let directory = test_directory();
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(16 * 4096),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
+        ..Default::default()
+    };
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
+    let mut steps = Vec::new();
+    let Preparation::Store(mut prepared) = super::prepare_with_inputs_budget_with_progress(
+        &options,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        inputs(1),
+        None,
+        &crate::testing::IdentityRegistrar,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("missing composite store");
+    };
+    let (size, slot_count) = {
+        let pool = prepared.memory_pool.as_ref().unwrap();
+        (gibibytes(pool.bytes()), pool.slot_count())
+    };
+    let record_dir = prepared
+        .resolved
+        .directory
+        .as_ref()
+        .unwrap()
+        .display()
+        .to_string();
+    assert_eq!(
+        steps,
+        vec![
+            format!("populating {size} host slab"),
+            format!("registering {size} host slab with CUDA"),
+            "scanning disk records".to_owned(),
+        ]
+    );
+    assert!(prepared.timings.slab_populate.is_some());
+    assert!(prepared.timings.cuda_register.is_some());
+    assert!(prepared.timings.disk_scan.is_some());
+
+    prepared.timings = PrepareTimings {
+        slab_populate: Some(Duration::from_millis(12_300)),
+        cuda_register: Some(Duration::from_millis(4_800)),
+        disk_scan: Some(Duration::from_millis(900)),
+    };
+    assert_eq!(
+        prepared.summary(),
+        format!(
+            "memory {size} ({slot_count} slots, populate 12.3s, register 4.8s) · disk {record_dir} (limit {}, 0 records, staged, scan 0.9s)",
+            gibibytes(1 << 30),
+        )
+    );
+    drop(prepared);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prepare_restore_only_emits_no_steps_and_preserves_summary() {
+    let directory = test_directory();
+    std::fs::create_dir_all(&directory).unwrap();
+    let blocker = directory.join("not-a-directory");
+    std::fs::write(&blocker, b"file").unwrap();
+
+    let degraded_options = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        disk: Some(blocker.join("records")),
+        disk_limit: Some(1 << 30),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let mut steps = Vec::new();
+    let Preparation::Store(degraded) = super::prepare_with_inputs_budget_with_progress(
+        &degraded_options,
+        [0; 32],
+        vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)],
+        vec![(0, 0)],
+        inputs(1),
+        None,
+        &crate::testing::IdentityRegistrar,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("missing degraded restore-only store");
+    };
+    assert!(steps.is_empty());
+    assert_eq!(degraded.timings, PrepareTimings::default());
+    assert_eq!(
+        degraded.summary(),
+        "no local prefix cache available: restores only"
+    );
+
+    let shard_options = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let Preparation::Store(sharded) = super::prepare_with_inputs_budget_with_progress(
+        &shard_options,
+        [0; 32],
+        vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)],
+        vec![(0, 0)],
+        PrepareInputs {
+            shard: Some((1, 2)),
+            ..inputs(1)
+        },
+        None,
+        &crate::testing::IdentityRegistrar,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("missing sharded restore-only store");
+    };
+    assert!(steps.is_empty());
+    assert_eq!(sharded.timings, PrepareTimings::default());
+    assert_eq!(
+        sharded.summary(),
+        "pool only across rank processes: restores only"
+    );
 
     std::fs::remove_dir_all(directory).unwrap();
 }

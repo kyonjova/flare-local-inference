@@ -18,6 +18,7 @@ fn tools() -> Vec<inference::Tool> {
     vec![inference::Tool {
         name: "lookup".into(),
         namespace: None,
+        namespace_description: None,
         description: "Find a value".into(),
         parameters: json!({"type":"object"}),
         declared_parameters: true,
@@ -1850,6 +1851,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
                 declared_parameters: true,
@@ -2215,6 +2217,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
                 declared_parameters: true,
@@ -2563,6 +2566,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 vec![inference::Tool {
                     name: "lookup".into(),
                     namespace: None,
+                    namespace_description: None,
                     description: String::new(),
                     parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
                     declared_parameters: true,
@@ -2659,6 +2663,1145 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+fn assert_synthesized_protocol_tool_call_id(id: &str) {
+    assert_eq!(id.len(), 37, "unexpected synthesized tool-call ID length: {id}");
+    assert!(id.len() <= 40, "synthesized tool-call ID exceeds 40 chars: {id}");
+    let hex = id
+        .strip_prefix("call_")
+        .expect("synthesized tool-call ID must start with call_");
+    assert_eq!(hex.len(), 32);
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "synthesized tool-call ID must be lowercase hex: {id}"
+    );
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "synthesized tool-call ID must satisfy [a-zA-Z0-9_-]+: {id}"
+    );
+}
+
+#[test]
+fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() {
+    use std::collections::HashSet;
+
+    let run_a = "0123456789abcdef";
+    let run_b = "fedcba9876543210";
+
+    // Chat Completions: six-digit (100000) and u64::MAX request counters, multi-choice,
+    // 12 parallel calls, streaming and buffered parity, and distinct IDs across server restarts.
+    let mut chat_all_ids = HashSet::new();
+    for (run, seq) in [(run_a, 100_000u64), (run_b, 100_000), (run_a, u64::MAX)] {
+        let req_id = format!("chatcmpl-{run}-{seq}");
+        let mut enc = Encoder::new(
+            Protocol::Chat,
+            req_id,
+            "model".into(),
+            1,
+            2,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            tools(),
+            ToolChoice::Auto,
+            true,
+            true,
+            json!({}),
+        );
+        let mut frames = enc.start();
+        for choice in 0..2 {
+            let mut evs = Vec::new();
+            for index in 0..12 {
+                evs.push(Event::ToolBegin {
+                    index,
+                    name: "lookup".into(),
+                    id: None,
+                });
+                evs.push(Event::ToolArguments {
+                    index,
+                    text: format!(r#"{{"q":"c{choice}_{index}"}}"#),
+                });
+                evs.push(Event::ToolEnd { index });
+            }
+            frames.extend(enc.apply(choice, evs).unwrap());
+            frames.extend(enc.finish(choice, Termination::Eos, 12, 0, None).unwrap());
+        }
+        let response = enc.response();
+        for choice in 0..2 {
+            let streamed_ids: Vec<String> = frames
+                .iter()
+                .filter(|f| f.data["choices"][0]["index"].as_u64() == Some(choice as u64))
+                .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .filter_map(|call| call["id"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(streamed_ids.len(), 12);
+            if choice == 0 {
+                let buffered_ids: Vec<String> = response["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|call| call["id"].as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(streamed_ids, buffered_ids);
+            }
+            for id in streamed_ids {
+                assert_synthesized_protocol_tool_call_id(&id);
+                assert!(chat_all_ids.insert(id));
+            }
+        }
+    }
+
+    // Responses (function_call and custom_tool_call) and Messages (tool_use) at u64::MAX across restarts.
+    for (protocol, prefix, custom) in [
+        (Protocol::Responses, "resp", false),
+        (Protocol::Responses, "resp", true),
+        (Protocol::Messages, "msg", false),
+    ] {
+        let mut run_ids = HashSet::new();
+        for run in [run_a, run_b] {
+            let req_id = format!("{prefix}-{run}-{}", u64::MAX);
+            let mut declared = tools();
+            declared[0].custom = custom;
+            let mut enc = Encoder::new(
+                protocol,
+                req_id,
+                "model".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: 17,
+                    image_tokens: 0,
+                }],
+                declared,
+                ToolChoice::Auto,
+                true,
+                true,
+                json!({}),
+            );
+            let mut frames = enc.start();
+            let mut evs = Vec::new();
+            for index in 0..12 {
+                evs.push(Event::ToolBegin {
+                    index,
+                    name: "lookup".into(),
+                    id: None,
+                });
+                let args = if custom {
+                    format!(r#"{{"input":"payload_{index}"}}"#)
+                } else {
+                    format!(r#"{{"q":"item_{index}"}}"#)
+                };
+                evs.push(Event::ToolArguments { index, text: args });
+                evs.push(Event::ToolEnd { index });
+            }
+            frames.extend(enc.apply(0, evs).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            let response = enc.response();
+
+            let (streamed_ids, buffered_ids) = match protocol {
+                Protocol::Responses => {
+                    let expected_type = if custom {
+                        "custom_tool_call"
+                    } else {
+                        "function_call"
+                    };
+                    let added_ids: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "response.output_item.added")
+                        .map(|f| {
+                            assert_eq!(f.data["item"]["type"], expected_type);
+                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    let done_ids: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "response.output_item.done")
+                        .map(|f| {
+                            assert_eq!(f.data["item"]["type"], expected_type);
+                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    assert_eq!(added_ids, done_ids);
+                    let buffered: Vec<String> = response["output"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| {
+                            assert_eq!(item["type"], expected_type);
+                            item["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    (done_ids, buffered)
+                }
+                Protocol::Messages => {
+                    let streamed: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "content_block_start")
+                        .map(|f| {
+                            assert_eq!(f.data["content_block"]["type"], "tool_use");
+                            f.data["content_block"]["id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    let buffered: Vec<String> = response["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|block| {
+                            assert_eq!(block["type"], "tool_use");
+                            block["id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    (streamed, buffered)
+                }
+                _ => unreachable!(),
+            };
+
+            assert_eq!(streamed_ids.len(), 12);
+            assert_eq!(streamed_ids, buffered_ids);
+            for id in buffered_ids {
+                assert_synthesized_protocol_tool_call_id(&id);
+                assert!(run_ids.insert(id));
+            }
+        }
+    }
+
+    // Strict function tools (buffered via pending_strict_calls before re-emission) also synthesize
+    // bounded, identical streaming and buffered IDs.
+    let compiler = crate::grammar::GrammarCompiler::new(
+        &crate::grammar::tests::byte_tokenizer(),
+        320,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": false
+    });
+    for (protocol, req_id) in [
+        (Protocol::Chat, format!("chatcmpl-{run_a}-100000")),
+        (Protocol::Responses, format!("resp-{run_a}-{}", u64::MAX)),
+    ] {
+        let validator =
+            crate::grammar::strict::validate_strict_tool_schema(&compiler, "lookup", &schema)
+                .unwrap();
+        let strict_tools = vec![inference::Tool {
+            name: "lookup".into(),
+            namespace: None,
+            namespace_description: None,
+            description: String::new(),
+            parameters: schema.clone(),
+            declared_parameters: true,
+            strict: true,
+            custom: false,
+            grammar: None,
+        }];
+        let mut enc = Encoder::new(
+            protocol,
+            req_id,
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            strict_tools,
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        let mut validators = std::collections::HashMap::new();
+        validators.insert("lookup".to_owned(), validator);
+        enc.set_strict_validators(validators);
+        let mut frames = enc.start();
+        frames.extend(
+            enc.apply(
+                0,
+                vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: None,
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"q":"strict"}"#.into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                ],
+            )
+            .unwrap(),
+        );
+        frames.extend(enc.finish(0, Termination::Eos, 8, 0, None).unwrap());
+        let response = enc.response();
+        let (streamed_id, buffered_id) = match protocol {
+            Protocol::Chat => (
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                    .flatten()
+                    .find_map(|call| call["id"].as_str().map(str::to_owned))
+                    .unwrap(),
+                response["choices"][0]["message"]["tool_calls"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            Protocol::Responses => (
+                frames
+                    .iter()
+                    .find(|f| f.data["type"] == "response.output_item.done")
+                    .unwrap()
+                    .data["item"]["call_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                response["output"][0]["call_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(streamed_id, buffered_id);
+        assert_synthesized_protocol_tool_call_id(&buffered_id);
+    }
+}
+
+#[test]
+fn synthesized_high_counter_tool_call_ids_round_trip_through_decode_and_template_messages() {
+    let cases = [
+        (Protocol::Chat, "chatcmpl-0123456789abcdef-100000"),
+        (
+            Protocol::Responses,
+            "resp-0123456789abcdef-18446744073709551615",
+        ),
+        (
+            Protocol::Messages,
+            "msg-0123456789abcdef-18446744073709551615",
+        ),
+    ];
+
+    for (protocol, req_id) in cases {
+        let mut enc = Encoder::new(
+            protocol,
+            req_id.into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            tools(),
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        let _ = enc.start();
+        enc.apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"q":"first"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+                Event::ToolBegin {
+                    index: 1,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                Event::ToolArguments {
+                    index: 1,
+                    text: r#"{"q":"second"}"#.into(),
+                },
+                Event::ToolEnd { index: 1 },
+            ],
+        )
+        .unwrap();
+        enc.finish(0, Termination::Eos, 12, 0, None).unwrap();
+        let response = enc.response();
+
+        let (id0, id1, follow_up) = match protocol {
+            Protocol::Chat => {
+                let message = &response["choices"][0]["message"];
+                let calls = message["tool_calls"].as_array().unwrap();
+                let id0 = calls[0]["id"].as_str().unwrap().to_owned();
+                let id1 = calls[1]["id"].as_str().unwrap().to_owned();
+                let body = json!({
+                    "messages": [
+                        {"role": "user", "content": "Look up both"},
+                        message,
+                        {"role": "tool", "tool_call_id": id1, "content": "second_result"},
+                        {"role": "tool", "tool_call_id": id0, "content": "first_result"}
+                    ],
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}]
+                });
+                (id0, id1, body)
+            }
+            Protocol::Responses => {
+                let items = response["output"].as_array().unwrap();
+                let id0 = items[0]["call_id"].as_str().unwrap().to_owned();
+                let id1 = items[1]["call_id"].as_str().unwrap().to_owned();
+                let mut input = vec![json!({"role": "user", "content": "Look up both"})];
+                input.extend(items.iter().cloned());
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id1,
+                    "output": "second_result"
+                }));
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id0,
+                    "output": "first_result"
+                }));
+                let body = json!({
+                    "input": input,
+                    "tools": [{"type": "function", "name": "lookup"}]
+                });
+                (id0, id1, body)
+            }
+            Protocol::Messages => {
+                let blocks = response["content"].as_array().unwrap();
+                let id0 = blocks[0]["id"].as_str().unwrap().to_owned();
+                let id1 = blocks[1]["id"].as_str().unwrap().to_owned();
+                let body = json!({
+                    "messages": [
+                        {"role": "user", "content": "Look up both"},
+                        {"role": "assistant", "content": blocks},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": id1, "content": "second_result"},
+                            {"type": "tool_result", "tool_use_id": id0, "content": "first_result"}
+                        ]}
+                    ],
+                    "tools": [{"name": "lookup"}],
+                    "max_tokens": 64
+                });
+                (id0, id1, body)
+            }
+            _ => unreachable!(),
+        };
+
+        assert_synthesized_protocol_tool_call_id(&id0);
+        assert_synthesized_protocol_tool_call_id(&id1);
+        assert_ne!(id0, id1);
+
+        let decoded = decode(protocol, follow_up, false).unwrap().request;
+        let Input::Conversation(messages) = decoded.input else {
+            panic!("expected conversation input");
+        };
+        let rendered = template_messages(&messages, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(rendered.len(), 4);
+        let rendered_calls = rendered[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(rendered_calls[0]["id"], id0);
+        assert_eq!(rendered_calls[1]["id"], id1);
+        // Reversed tool results are reordered to match the emitted synthesized call order.
+        assert_eq!(rendered[2]["role"], "tool");
+        assert_eq!(rendered[2]["tool_call_id"], id0);
+        assert_eq!(rendered[2]["content"], "first_result");
+        assert_eq!(rendered[3]["role"], "tool");
+        assert_eq!(rendered[3]["tool_call_id"], id1);
+        assert_eq!(rendered[3]["content"], "second_result");
+    }
+}
+
+#[test]
+fn responses_tools_echo_and_round_trip_standalone_custom_and_namespaces() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": false
+    });
+    let declared_tools = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping"
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note"
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL"
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op"}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat"}
+            ]
+        }
+    ]);
+    let expected_echoed = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping",
+            "parameters": null,
+            "strict": false
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note",
+            "format": {"type": "text"}
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL",
+                    "format": {"type": "text"}
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op", "parameters": null, "strict": false}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat", "parameters": null, "strict": false}
+            ]
+        }
+    ]);
+
+    for (choice, expected_choice) in [
+        (json!("auto"), json!("auto")),
+        (json!("none"), json!("none")),
+        (json!("required"), json!("required")),
+        (
+            json!({"type": "function", "name": "search"}),
+            json!({"type": "function", "name": "search"}),
+        ),
+        (
+            json!({"type": "custom", "name": "patch"}),
+            json!({"type": "custom", "name": "patch"}),
+        ),
+        (
+            json!({"type": "function", "name": "db__query"}),
+            json!({"type": "function", "name": "db__query"}),
+        ),
+    ] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": declared_tools, "tool_choice": choice}),
+            false,
+        )
+        .unwrap();
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_rt".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 5,
+                image_tokens: 0,
+            }],
+            decoded.request.tools.clone(),
+            decoded.request.tool_choice.clone(),
+            decoded.request.parallel_tool_calls,
+            false,
+            json!({}),
+        );
+        let started = enc.start();
+        assert_eq!(started[0].data["response"]["tools"], expected_echoed);
+        assert_eq!(started[1].data["response"]["tools"], expected_echoed);
+        assert_eq!(enc.response()["tools"], expected_echoed);
+        assert_eq!(enc.response()["tool_choice"], expected_choice);
+
+        // Round-trip: decode(encode(decode(x))) == decode(x)
+        let round_tripped = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "tools": enc.response()["tools"],
+                "tool_choice": enc.response()["tool_choice"]
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(round_tripped.request, decoded.request);
+    }
+
+    // Verify template_inputs preserves namespace description ordering before grammar instructions
+    // and adds no spurious leading newline for omitted or empty namespace descriptions.
+    let decoded = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": declared_tools}),
+        false,
+    )
+    .unwrap();
+    let round_tripped = {
+        let enc = Encoder::new(
+            Protocol::Responses,
+            "resp_tpl".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            decoded.request.tools.clone(),
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": enc.response()["tools"]}),
+            false,
+        )
+        .unwrap()
+    };
+    let frontend = {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, TokenizerSettings};
+        use sha2::{Digest, Sha256};
+        let vocabulary: tokenizers::models::bpe::Vocab = [("a".into(), 0u32), ("b".into(), 1u32)]
+            .into_iter()
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocabulary, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("<eos>", true)])
+            .unwrap();
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}";
+        let path = std::env::temp_dir().join(format!(
+            "flare-protocol-tools-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let template_path = path.with_extension("jinja");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&template_path, template).unwrap();
+        let settings: FrontendSettings =
+            serde_json::from_value(json!({"tokenizer": {}, "eos_token_ids": [eos]})).unwrap();
+        let loaded = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(Asset {
+                    path: template_path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(template.as_bytes())),
+                }),
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(template_path).unwrap();
+        loaded
+    };
+    let (m1, r1, o1) =
+        crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+    let (m2, r2, o2) =
+        crate::server::request::template_inputs(&frontend, &round_tripped.request, 0).unwrap();
+    assert_eq!((&m1, &r1, &o1), (&m2, &r2, &o2));
+    let lowered_tools = o1["tools"].as_array().unwrap();
+    let by_name = |name: &str| {
+        lowered_tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(by_name("db__query"), "Database helpers\nRun SQL");
+    assert_eq!(by_name("db__raw"), "Database helpers\nRaw SQL");
+    assert!(by_name("db__regex_sql").starts_with(
+        "Database helpers\nMatched SQL\nPut the complete tool input in the input string. It must match this regex grammar exactly:\nSELECT [a-z]+"
+    ));
+    assert_eq!(by_name("empty_desc__noop"), "No-op");
+    assert_eq!(by_name("omitted_desc__stat"), "Stat");
+
+    // Empty namespace wrapper produces no callable tools and echoes [].
+    let empty_ns = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": [{"type": "namespace", "name": "empty", "description": "Unused", "tools": []}]}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_ns.request.tools.is_empty());
+    let enc = Encoder::new(
+        Protocol::Responses,
+        "resp_empty_ns".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage::default()],
+        empty_ns.request.tools,
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    assert_eq!(enc.response()["tools"], json!([]));
+
+    // Duplicate namespace names in one request are rejected.
+    for dup_tools in [
+        json!([
+            {"type": "namespace", "name": "db", "description": "First", "tools": [{"type": "function", "name": "a"}]},
+            {"type": "namespace", "name": "db", "description": "Second", "tools": [{"type": "function", "name": "b"}]}
+        ]),
+        json!([
+            {"type": "namespace", "name": "db", "tools": []},
+            {"type": "namespace", "name": "db", "tools": [{"type": "function", "name": "a"}]}
+        ]),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": dup_tools}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("duplicate tool namespace"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_text_format_validation_echo_and_grammar_exclusion() {
+    use crate::server::inference::Constraint;
+
+    // Default when text or text.format is omitted or null: Decoded leaves text_format as None
+    // and Encoder materializes {"type": "text"}. Explicit {"type": "text"} is preserved as Some.
+    for (body, expected_decoded) in [
+        (json!({"input": "Hello"}), None),
+        (json!({"input": "Hello", "text": null}), None),
+        (json!({"input": "Hello", "text": {}}), None),
+        (json!({"input": "Hello", "text": {"format": null}}), None),
+        (
+            json!({"input": "Hello", "text": {"format": {"type": "text"}}}),
+            Some(json!({"type": "text"})),
+        ),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, expected_decoded);
+        assert_eq!(decoded.request.options.constraint, None);
+        let mut enc = encoder(Protocol::Responses);
+        enc.set_text_format(decoded.text_format);
+        assert_eq!(enc.response()["text"]["format"], json!({"type": "text"}));
+    }
+
+    // json_object echoes {"type": "json_object"} and sets Constraint::JsonObject.
+    let json_obj = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "text": {"format": {"type": "json_object"}}}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(json_obj.text_format, Some(json!({"type": "json_object"})));
+    assert_eq!(json_obj.request.options.constraint, Some(Constraint::JsonObject));
+
+    // json_schema echoes validated schema + optional metadata, omitting null/absent/extra fields.
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    let full = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "reply",
+                    "description": "Reply payload",
+                    "strict": true,
+                    "schema": schema,
+                    "extra_ignored": 42
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    let expected_full = json!({
+        "type": "json_schema",
+        "name": "reply",
+        "description": "Reply payload",
+        "strict": true,
+        "schema": schema
+    });
+    assert_eq!(full.text_format, Some(expected_full.clone()));
+    assert_eq!(
+        full.request.options.constraint,
+        Some(Constraint::Json(schema.clone()))
+    );
+
+    let minimal_and_nulls = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": null,
+                    "description": null,
+                    "strict": null,
+                    "schema": schema
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal_and_nulls.text_format,
+        Some(json!({"type": "json_schema", "schema": schema}))
+    );
+
+    // Boolean schemas match helios/src/grammar.rs and preserve strict: false.
+    for bool_schema in [true, false] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "text": {"format": {"type": "json_schema", "schema": bool_schema, "strict": false}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.text_format,
+            Some(json!({"type": "json_schema", "schema": bool_schema, "strict": false}))
+        );
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Json(json!(bool_schema)))
+        );
+    }
+
+    // Encoder echoes configured text_format in response() and all SSE lifecycle events.
+    let mut enc = encoder(Protocol::Responses);
+    enc.set_text_format(full.text_format.clone());
+    let started = enc.start();
+    assert_eq!(started[0].data["response"]["text"]["format"], expected_full);
+    assert_eq!(started[1].data["response"]["text"]["format"], expected_full);
+    assert_eq!(enc.response()["text"]["format"], expected_full);
+    let failed = enc.failure(&"boom".into());
+    assert_eq!(failed.data["response"]["text"]["format"], expected_full);
+
+    // Invalid text and text.format shapes are rejected with clear errors.
+    for (body, expected_error) in [
+        (json!({"input": "x", "text": "bad"}), "text must be a JSON object"),
+        (json!({"input": "x", "text": 1}), "text must be a JSON object"),
+        (json!({"input": "x", "text": []}), "text must be a JSON object"),
+        (json!({"input": "x", "text": {"format": "text"}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": []}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": {"type": "xml"}}}), "unsupported output format"),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": null}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": 7}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": "obj"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": []}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "name": 3}}}),
+            "name must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "description": true}}}),
+            "description must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "strict": "true"}}}),
+            "strict must be boolean",
+        ),
+    ] {
+        let err = decode(Protocol::Responses, body.clone(), false).err().unwrap();
+        assert!(
+            err.to_string().contains(expected_error),
+            "body={body} err={err}"
+        );
+    }
+
+    // grammar succeeds with omitted/null text.format (echoing {"type": "text"}) and rejects explicit text.format.
+    for body in [
+        json!({"input": "x", "grammar": "start: /ok/"}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": null}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {}}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {"format": null}}),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, None);
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Lark("start: /ok/".into()))
+        );
+    }
+    for format in [
+        json!({"type": "text"}),
+        json!({"type": "json_object"}),
+        json!({"type": "json_schema", "schema": {"type": "object"}}),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "x", "grammar": "start: /ok/", "text": {"format": format}}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
+    let image_url = "data:image/png;base64,AA==";
+    for kind in ["function_call_output", "custom_tool_call_output"] {
+        // Explicit true, false, null, and omitted.
+        for (flag_value, expected) in [
+            (Some(json!(true)), true),
+            (Some(json!(false)), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
+            let mut item = json!({
+                "type": kind,
+                "call_id": "call_1",
+                "output": [
+                    {"type": "input_text", "text": "timeout"},
+                    {"type": "input_image", "image_url": image_url}
+                ]
+            });
+            if let Some(value) = flag_value {
+                item["is_error"] = value;
+            }
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [
+                        {"role": "user", "content": "Go"},
+                        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                        item
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(messages) = &decoded.request.input else {
+                panic!()
+            };
+            assert_eq!(
+                messages[2].parts,
+                vec![Part::ToolResult {
+                    id: Some("call_1".into()),
+                    name: None,
+                    content: vec![
+                        Part::Text("timeout".into()),
+                        Part::Image(image_url.into()),
+                    ],
+                    is_error: expected,
+                }]
+            );
+
+            // Parity with Chat Completions and Anthropic Messages.
+            let chat = request(
+                Protocol::Chat,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "is_error": expected,
+                            "content": [
+                                {"type": "text", "text": "timeout"},
+                                {"type": "image_url", "image_url": {"url": image_url}}
+                            ]
+                        }
+                    ]
+                }),
+            );
+            let anthropic = request(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 8,
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": "{}"}]},
+                        {
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "is_error": expected,
+                                "content": [
+                                    {"type": "text", "text": "timeout"},
+                                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                                ]
+                            }]
+                        }
+                    ]
+                }),
+            );
+            let Input::Conversation(chat_msgs) = &chat.input else { panic!() };
+            let Input::Conversation(anth_msgs) = &anthropic.input else { panic!() };
+            for failure_text in [false, true] {
+                let resp_lowered =
+                    template_messages(messages, ToolChoice::Auto, &[], failure_text).unwrap();
+                let chat_lowered =
+                    template_messages(chat_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                let anth_lowered =
+                    template_messages(anth_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                assert_eq!(resp_lowered, chat_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered, anth_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered[2]["is_error"], expected);
+                if expected && failure_text {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "Tool execution failed:");
+                    assert_eq!(resp_lowered[2]["content"][1]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][2]["image_url"]["url"], image_url);
+                } else {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][1]["image_url"]["url"], image_url);
+                }
+            }
+        }
+
+        // Non-boolean is_error is rejected.
+        for bad in [json!("true"), json!(1), json!([]), json!({})] {
+            let err = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [{"type": kind, "call_id": "call_1", "output": "err", "is_error": bad}]
+                }),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("is_error must be boolean"),
+                "{kind} {bad}: {err}"
+            );
         }
     }
 }

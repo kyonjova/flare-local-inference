@@ -194,7 +194,7 @@ def _tuning_results(contributions):
 
 
 def _selected_plan_catalog(requests):
-    from b12x.preparation.types import _CompositePlan
+    from b12x.preparation import is_composite_plan, plan_variants
     from .tuning_shards import portable_declaration
 
     by_name = {request.name: request for request in requests}
@@ -210,8 +210,8 @@ def _selected_plan_catalog(requests):
     entries = []
 
     def selected(plan, key):
-        if isinstance(plan, _CompositePlan):
-            for count, child in plan.variants.items():
+        if is_composite_plan(plan):
+            for count, child in plan_variants(plan).items():
                 selected(child, (key, count))
         else:
             config = plan.selection.config
@@ -369,7 +369,7 @@ class CollectivePreparation:
             # The session's agreed records, which b12x's own cross-rank reconciliation sets, take
             # precedence over the rank's file. Saving a newly tuned key reloads that file, so
             # replacing only the loaded records would restore the rank's own choices.
-            cache._agreed_records = dict(records[0])
+            cache.set_agreed_records(records[0])
 
     def agree_selections(self, selections):
         """Fail before compilation when ranks selected different kernels for the same request."""

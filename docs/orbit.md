@@ -23,10 +23,10 @@ processes to hosts and authenticates control and file-transfer requests.
 
 | Command | Where | Effect |
 | --- | --- | --- |
-| `flare agent install [--join-code CODE] [--accept-first] [--listen ADDR]` | Node | Installs the executable copy and user unit, restarts the service, requests linger, and prints pairing details |
+| `flare agent install [--join-code CODE] [--accept-first] [--listen ADDR] [--core-cache PATH]` | Node | Installs the executable copy and user unit, restarts the service, requests linger, and prints pairing details |
 | `flare agent pair HOST... [--code CODE]` | Head or controller | Pairs the shared agent identities without a cluster definition |
 | `flare agent reset` | Node | Removes authorized controllers; the node becomes unpaired |
-| `flare agent --listen ADDR` | Node | Runs the service (the unit's command) |
+| `flare agent [--listen ADDR] [--core-cache PATH]` | Node | Runs the service (the unit's command) |
 | `flare orbit pair HOST... [--code CODE]` | Controller | Pairs and records nodes |
 | `flare orbit controllers add NAME PUBLIC_KEY` / `remove KEY` | Controller | Writes and distributes the next controller-set revision |
 | `flare orbit run [CORE] [--cluster NAME \| --nodes NODE,...] [--name GROUP] [--persistent] [--gpus N,...] [--dry-run] [--detach] ...` | Controller | Places a group on the candidate nodes' GPUs, starts it and attaches; `--persistent` saves its named definition; `--dry-run` prints the placement only |
@@ -287,7 +287,12 @@ sequenceDiagram
    `/health` response.
 
 Rank zero's `--host` and `--port` apply on rank zero's host; the controller
-prints the resulting URL and does not proxy requests.
+prints the resulting URL and does not proxy requests. Rank zero advertises a
+non-loopback endpoint over [mDNS](api.md#mdns-advertisement) unless the launch
+passes `--no-advertise`, which Orbit forwards to rank zero alone. A saved group
+that lists `--no-advertise` in its `rank_zero` options keeps it on later
+launches; no flag re-enables the advertisement, so remove the option from the
+orbit file.
 
 ## Process ownership
 
@@ -482,80 +487,69 @@ selected rank order.
 
 ## Core caching
 
-An agent stores the files it receives through PUT and TRANSFER under
-`~/.cache/flare` in its account:
+An agent stores uploaded executables and publisher profiles under `~/.cache/flare`
+and stores verified model cores in the host's managed Flare model cache
+(`--core-cache`, then `[paths].core_cache`, then `~/.cache/flare/cores`):
 
 | Location | Contents |
 | --- | --- |
-| `cores/<export>-<primary-size>/` | Complete core for rank zero or single-host serving |
-| `cores/<export>-<primary-size>-rank<R>/` | Files and ranges of a peer rank staged by `orbit push` |
-| `blobs/<sha256>.safetensors` | Immutable payloads shared by core directories through hardlinks |
-| `bin/flare-<digest-prefix>` | Uploaded executable overrides |
-| `publishers/` | Public publisher profiles passed by controllers |
+| `<core-cache>/models/<model-key>/<entry-id>/` | Published immutable complete cores and per-rank slices (`model.safetensors` plus companions) |
+| `<core-cache>/sources/` | Lookup selectors shared between Orbit (`orbit:<dir>`, `<export>-complete`) and serving bootstrap (`<export>-rank<R>`) |
+| `<core-cache>/staging/orbit/` | In-flight PUT and TRANSFER files prior to verification and publication |
+| `~/.cache/flare/bin/flare-<digest-prefix>` | Uploaded executable overrides |
+| `~/.cache/flare/publishers/` | Public publisher profiles passed by controllers |
 
-An agent starts every rank with `--core-cache` set to that directory, which
-makes it the root of the rank's Flare model cache. A peer rank that receives
-its data during serving bootstrap publishes it as a model-cache entry,
-`models/<model-key>/<entry-id>/` with the primary named `model.safetensors`,
-writes a `.flare-verified.json` marker there after verifying stored data, and
-resolves that entry again on a later launch of the same export and rank. The
-serving receiver does not read the agent's `cores/<export>-<primary-size>-rank<R>/`
-directory. A manually started peer uses `--core-cache`, then `paths.core_cache`,
-then `~/.cache/flare/cores` as its model-cache root, so it shares entries with
-an agent-started peer only when given the agent's directory.
+An agent starts every rank with `--core-cache` set to that managed model-cache
+root. Both `orbit push` and serving bootstrap publish verified rank slices into
+`<core-cache>` under the shared `<export>-rank<R>` source reference with a
+`.flare-verified.json` marker, so a peer rank started after `orbit push` or a
+manual `flare run` reuses the cached entry without re-transferring payloads.
 
 A packed core is one `.safetensors` file. A directory core has a primary and
 companion files: payload-format companions have readable relative paths such as
 `weights/layer-000.safetensors`, and legacy companions are named by their
 SHA-256 beside the primary. No size threshold splits payloads. Peers receive
-only the files and ranges their rank needs. An agent transfers a
-digest-named companion whole, checks it against its filename hash, stores it
-under `blobs/`, and hardlinks it into the core directory, so another core with
-the same file reuses those bytes. Every other file receives its selected
-ranges into a sparse file. Sparse logical lengths can greatly exceed allocated
-disk space; use `du` to inspect allocation.
+only the files and ranges their rank needs into sparse files; sparse logical
+lengths can greatly exceed allocated disk space, so use `du` to inspect
+allocation.
 
 The source of `NODE:PATH` is read in place. A source outside the agent cache is
 not copied merely to launch on that node. A repository core is acquired into the
-downloading node's Flare model cache and read from that entry, while transfers
-to other hosts populate each agent's own cache.
-Keep source primaries, payloads, and symlink targets available while peers fetch
-and ranks serve.
+downloading node's managed model cache and read from that entry, while transfers
+to other hosts populate each agent's managed model cache. Keep source primaries,
+payloads, and symlink targets available while peers fetch and ranks serve.
 
-An agent verifies data fetched by TRANSFER before writing a `.verified` marker
-in that `cores/` directory. New writes
-invalidate the marker; a repeated transfer requiring no bytes can reuse it.
-Verification failure removes the core directory. Data sent directly by an
-authorized controller is not given that marker by PUT. `--verify-weights` asks
-each serving rank to digest its stored data during loading as well.
+An agent verifies staged core data during TRANSFER—including controller-uploaded
+cores on rank zero—before committing the entry into `<core-cache>` and writing
+its `.verified` and `.flare-verified.json` markers. Verification failure removes
+the staged directory without publishing an entry. `--verify-weights` asks each
+serving rank to digest its stored data during loading as well.
 
-Transfer sessions and running groups pin cache entries. Native receivers hold
-file locks through serving, preventing agent eviction or concurrent replacement
-of active rank cores. Receiving files can
-evict unpinned executable overrides or core directories, but keeps reusable
-blobs. Group-history pruning and `orbit rm` remove neither cores nor blobs.
-The agent has no blob garbage-collection command; core-directory eviction
-alone may reclaim little space when hardlinks still exist in the blob store.
+Running groups and active controller sessions hold `flock` leases on published
+model-cache entries. Receiving a core never sweeps or evicts published entries
+inside `<core-cache>/models/`; abandoned unleased directories under
+`<core-cache>/staging/orbit/` are reclaimed on agent startup, after subsequent
+core transfers, and by `flare models gc`. Use `flare models remove` and
+`flare models gc` to reclaim unleased published entries and unreachable blobs.
+Receiving an executable override evicts only unpinned files in
+`~/.cache/flare/bin/`. Flat rank directories left directly under
+`<core-cache>/` (or `~/.cache/flare/cores/`) by older agents are not migrated
+automatically and can be removed manually once unused.
 
 ## Prestaging
 
 `flare orbit push CORE --to NODE,... [--roce-ring | --roce-chain]` places a core on nodes ahead of
 any launch. It starts no ranks and sends no executable. With one node per
 multi-host rank, the first node receives the complete core and each peer
-receives its rank's data, in the
-listed order. With any other number of nodes, each receives the complete core.
-Single-host cores are always staged complete. A node that holds the core
-outside its cache is skipped. Node-to-node fetches are verified; a direct upload
-from the controller follows PUT's verification rules. `flare orbit cores` lists
-every node's cache directories with their file counts, bytes on disk and
-verification state. A launch whose rank zero runs on a node holding the staged
-complete core reuses it. Peer ranks receive their data again through serving
-bootstrap unless their model cache already holds the entry, because the serving
-receiver does not read a per-rank directory staged by `orbit push`; placement
-still prefers a node whose STATUS lists that directory as verified. An explicit
-executable override may still need uploading. Pre-staged core directories are
-unpinned
-after transfer and can be evicted when another core arrives.
+receives its rank's data, in the listed order. With any other number of nodes,
+each receives the complete core. Single-host cores are always staged complete.
+A node that holds the core outside its cache is skipped. Both rank zero and
+peer nodes verify staged data and publish entries into their managed model cache
+with `.verified` and `.flare-verified.json` markers. `flare orbit cores` lists
+every node's published and staged entries with their file counts, bytes on disk,
+and verification state. Subsequent launches reuse both the verified complete core
+on rank zero and the verified per-rank entries on peers without re-transferring
+payloads. An explicit executable override may still need uploading.
 
 With `--roce-ring`, list exactly one node per multi-host rank in physical ring
 order. Core bytes follow the fabric TCP paths described below, without

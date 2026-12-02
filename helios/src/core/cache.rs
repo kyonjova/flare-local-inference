@@ -51,6 +51,11 @@ use crate::core::container::{
 
 const MAX_NAME: usize = 128;
 
+/// Top-level directories owned by a [`Root`] cache layout.
+pub const ROOT_DIRECTORIES: &[&str] = &[
+    "blobs", "models", "refs", "sources", "origins", "staging", "locks",
+];
+
 static TRANSACTION: AtomicU64 = AtomicU64::new(0);
 
 /// Lossless, filesystem-safe cache namespace for a model identity.
@@ -2589,6 +2594,25 @@ impl Root {
         Ok(reference)
     }
 
+    /// List every valid source reference stored in this cache root.
+    pub fn source_refs(&self) -> Result<Vec<SourceRef>> {
+        let mut references = Vec::new();
+        for path in read_dir(&self.root.join("sources"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if PayloadId::parse(name).is_err() {
+                continue;
+            }
+            if let Ok(Some(reference)) = Self::read_source_file(&path)
+                && PayloadId::of(reference.selector().as_bytes()).to_string() == name
+            {
+                references.push(reference);
+            }
+        }
+        Ok(references)
+    }
+
     /// Acquisition references retained by caches without a per-version origin record.
     pub fn entry_source_refs(&self, entry: &Entry) -> Result<Vec<SourceRef>> {
         let mut references = Vec::new();
@@ -3155,6 +3179,28 @@ impl Root {
             remove_tree(&tree)?;
             collected.staging += 1;
         }
+        let orbit_cores = self.root.join("staging/orbit/cores");
+        if orbit_cores.is_dir() {
+            for item in read_dir(&orbit_cores)? {
+                let Some(name) = item.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Some(_lease) = Lock::try_exclusive(orbit_cores.join(".locks").join(name))?
+                else {
+                    collect_inodes(&item, &mut live)?;
+                    continue;
+                };
+                if item.is_dir() {
+                    remove_tree(&item)?;
+                } else {
+                    remove_file(&item).map_err(failure)?;
+                }
+                collected.staging += 1;
+            }
+        }
         for (directory, legacy) in [("blobs", false), ("blobs/legacy", true)] {
             let path = self.root.join(directory);
             for item in read_dir(&path)? {
@@ -3178,6 +3224,22 @@ impl Root {
                 collected.legacy += usize::from(legacy);
             }
             syncdir(&path)?;
+        }
+        let orbit_blobs = self.root.join("staging/orbit/blobs");
+        if orbit_blobs.is_dir() {
+            for item in read_dir(&orbit_blobs)? {
+                let Some(identity) = inode(&item) else {
+                    continue;
+                };
+                if live.contains(&identity) {
+                    continue;
+                }
+                if item.is_file() {
+                    remove_file(&item).map_err(failure)?;
+                    collected.objects += 1;
+                }
+            }
+            syncdir(&orbit_blobs)?;
         }
         for directory in ["staging/incoming", "staging/wrapped"] {
             for item in read_dir(&self.root.join(directory))? {
@@ -4181,9 +4243,20 @@ impl Pruned {
     }
 }
 
-/// Process-owned file lock; dropping the descriptor releases it.
+/// Process-owned file lock; dropping it releases the lock immediately.
 #[allow(dead_code)]
 struct Lock(File);
+
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrent `fork()` can briefly inherit this open file description before `execve`
+        // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
+        // immediately instead of keeping it held until the child reaches `execve`.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
 
 impl Lock {
     fn shared(path: impl AsRef<Path>) -> Result<Self> {
@@ -9498,6 +9571,72 @@ mod selection_tests {
         assert!(root
             .capture_streaming_payload(|writer| writer.write_all(&body))
             .is_err());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn collect_reclaims_unleased_orbit_staging_and_preserves_leased() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-orbit-staging-gc-{}",
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let root = Root::open(&path).unwrap();
+        let orbit_cores = path.join("staging/orbit/cores");
+        let orbit_blobs = path.join("staging/orbit/blobs");
+        fs::create_dir_all(orbit_cores.join("abandoned-1")).unwrap();
+        fs::create_dir_all(orbit_cores.join("active-2")).unwrap();
+        fs::create_dir_all(&orbit_blobs).unwrap();
+
+        let abandoned_file = orbit_cores.join("abandoned-1/data.safetensors");
+        let active_file = orbit_cores.join("active-2/data.safetensors");
+        fs::write(&abandoned_file, b"abandoned payload").unwrap();
+        fs::write(&active_file, b"active payload").unwrap();
+        let abandoned_blob = orbit_blobs.join("abandoned.safetensors");
+        let active_blob = orbit_blobs.join("active.safetensors");
+        fs::hard_link(&abandoned_file, &abandoned_blob).unwrap();
+        fs::hard_link(&active_file, &active_blob).unwrap();
+
+        let _active_lock = Lock::shared(orbit_cores.join(".locks/active-2")).unwrap();
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.staging, 1);
+        assert_eq!(collected.objects, 1);
+        assert!(!orbit_cores.join("abandoned-1").exists());
+        assert!(!abandoned_blob.exists());
+        assert!(orbit_cores.join("active-2").is_dir());
+        assert!(active_blob.is_file());
+
+        drop(_active_lock);
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.staging, 1);
+        assert_eq!(collected.objects, 1);
+        assert!(!orbit_cores.join("active-2").exists());
+        assert!(!active_blob.exists());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_drop_releases_flock_even_with_duplicate_descriptor() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-lock-drop-{}",
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let lock_file = path.join("entry.lock");
+        let lock = Lock::exclusive(&lock_file).unwrap();
+        // Simulate a concurrent `fork()` inheriting the open file description before `execve`.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(Lock::try_exclusive(&lock_file).unwrap().is_none());
+        drop(lock);
+        let reacquired = Lock::try_exclusive(&lock_file).unwrap();
+        assert!(
+            reacquired.is_some(),
+            "dropping Lock must unlock the open file description even while an inherited descriptor remains open"
+        );
+        drop(reacquired);
+        drop(inherited);
         let _ = fs::remove_dir_all(path);
     }
 }

@@ -50,6 +50,8 @@ pub const RENDEZVOUS_PORT: u16 = 29800;
 pub const GRANT_SECONDS: u64 = 600;
 /// How long peers may keep running after rank zero exits before they receive STOP.
 const PEER_GRACE: Duration = Duration::from_secs(30);
+/// Maximum time `stop_group` waits for rank zero to drain before forcing peer shutdown.
+const RANK_ZERO_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 /// An agent sends an empty LOG frame after 20 silent seconds, so an attachment silent for longer
 /// has lost its node.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
@@ -250,9 +252,13 @@ pub struct CoreNeeds {
 /// core, or one member holding the complete core for a single-host one.
 #[derive(Clone, Debug)]
 pub struct ResolvedCore {
-    /// The export identity every rank's file records, or the primary's stem for a single-host
-    /// core; with the primary's length it names cache directories.
+    /// The export identity every rank's file records, or the primary's stem plus envelope
+    /// digest prefix for a single-host core; with the primary's length it names cache directories.
     pub export: String,
+    /// SHA-256 of the signed core envelope (`AuthorizedCore::envelope_digest`).
+    pub envelope_digest: [u8; 32],
+    /// Selected tensor-parallel deployment size, when known.
+    pub tensor_parallel: Option<u32>,
     /// The primary file, then its companions.
     pub files: Vec<CoreEntry>,
     /// Each member's files and ranges, indexed by rank.
@@ -715,6 +721,23 @@ impl Controller {
         });
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
+        // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
+        // `spec.serving` so overriding `--roce-ring` <-> `--roce-chain` never conflicts.
+        serving.retain(|arg| arg != "--roce-ring" && arg != "--roce-chain");
+        // Keep only the last `--tensor-parallel` so CLI overrides replace a saved group's value
+        // rather than appending into clap's `Vec<u32>`, and feed it to `resolve_core` when the
+        // command line omitted it.
+        if let Some(last_tp) = deduplicate_tensor_parallel(&mut serving)
+            && options.run_args.serving.hub.tensor_parallel.is_empty()
+        {
+            options.run_args.serving.hub.tensor_parallel = last_tp
+                .split(',')
+                .map(|part| {
+                    part.parse::<u32>()
+                        .map_err(|_| Failure::from(format!("invalid --tensor-parallel value {last_tp:?}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
         let verify_weights = options.verify_weights
             || options.run_args.serving.verify_weights
             || serving.iter().any(|arg| arg == "--verify-weights");
@@ -1387,6 +1410,8 @@ impl Controller {
                         path: path.clone(),
                     }),
                 },
+                envelope_digest: core.envelope_digest,
+                tensor_parallel: core.tensor_parallel,
             },
             members: nodes
                 .iter()
@@ -1432,7 +1457,7 @@ impl Controller {
                 let send_binary = match &binary {
                     Some((name, bytes))
                         if !options.stage_only
-                            && !have(session, "binary", name, bytes.len() as u64)? =>
+                            && !have(session, "binary", name, bytes.len() as u64, None)? =>
                     {
                         needed += bytes.len() as u64;
                         Some((name, *bytes))
@@ -1441,9 +1466,11 @@ impl Controller {
                 };
                 let mut sends = Vec::new();
                 if let (0, Holder::Controller { primary }) = (rank, &core.holder) {
+                    let expected_envelope =
+                        (core.envelope_digest != [0u8; 32]).then_some(core.envelope_digest);
                     for file in &core.files {
                         let name = format!("{complete}/{}", file.name);
-                        if !have(session, "core", &name, file.size)? {
+                        if !have(session, "core", &name, file.size, expected_envelope)? {
                             needed += file.size;
                             let root = primary.parent().unwrap_or_else(|| Path::new("."));
                             sends.push((root.join(&file.name), name, file.size));
@@ -1471,6 +1498,33 @@ impl Controller {
             .map_err(|e| at(&nodes[rank].name, e))
         }))?;
 
+        // Controller-uploaded files on rank zero still need agent-side verification and
+        // publication into the managed model cache before peers fetch or ranks launch.
+        let expected_envelope = grant.core.expected_envelope();
+        if matches!(&core.holder, Holder::Controller { .. }) {
+            let files: Vec<RankFile> = core
+                .files
+                .iter()
+                .map(|f| RankFile {
+                    name: f.name.clone(),
+                    size: f.size,
+                    ranges: vec![(0, f.size)],
+                })
+                .collect();
+            transfer(
+                &mut sessions[0],
+                &nodes[0],
+                &statuses[0],
+                &transfer_grant,
+                &core.publisher,
+                &nodes[0],
+                &complete,
+                &files,
+                1,
+                expected_envelope,
+            )
+            .map_err(|e| at(&nodes[0].name, e))?;
+        }
         // Launch needs the complete source on rank zero. Prestaging also fetches peer ranges;
         // serving launches leave those ranges to the rank processes.
         let mut source = match &core.holder {
@@ -1502,6 +1556,7 @@ impl Controller {
                 &complete,
                 &files,
                 1,
+                expected_envelope,
             )?;
             source = nodes[0].clone();
         }
@@ -1533,6 +1588,7 @@ impl Controller {
                 &directory,
                 &files,
                 streams,
+                expected_envelope,
             )
             .map_err(|e| at(&nodes[rank].name, e))
         }))?;
@@ -1815,10 +1871,12 @@ impl Controller {
             });
             if stopping {
                 eprintln!(
-                    "stopping rank 0 on {}; waiting for it to drain (Ctrl-C stops every rank now)",
-                    zero.name
+                    "stopping rank 0 on {}; waiting up to {}s for it to drain (Ctrl-C stops every rank now)",
+                    zero.name,
+                    RANK_ZERO_STOP_TIMEOUT.as_secs()
                 );
                 grace = PEER_GRACE;
+                let deadline = Instant::now() + RANK_ZERO_STOP_TIMEOUT;
                 loop {
                     match self.group_running(zero, group) {
                         Ok(true) => {}
@@ -1832,6 +1890,15 @@ impl Controller {
                         }
                     }
                     if interrupted() {
+                        grace = Duration::ZERO;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        eprintln!(
+                            "rank 0 on {} did not exit within {}s; stopping peers now",
+                            zero.name,
+                            RANK_ZERO_STOP_TIMEOUT.as_secs()
+                        );
                         grace = Duration::ZERO;
                         break;
                     }
@@ -1908,14 +1975,52 @@ fn status_on(session: &mut Session, toward: Option<&str>) -> Result<NodeStatus, 
     )?)
 }
 
-/// Whether the node's cache holds the entry at `size` bytes; a held entry stays pinned for the
-/// session.
-fn have(session: &mut Session, kind: &str, name: &str, size: u64) -> Result<bool, Failure> {
-    let reply = session.request(
-        frame::HAVE,
-        &json!({"kind": kind, "name": name, "size": size}),
-    )?;
+/// Whether the node's cache holds the entry at `size` bytes (and matching `expected_envelope`
+/// when provided); a held entry stays pinned for the session.
+fn have(
+    session: &mut Session,
+    kind: &str,
+    name: &str,
+    size: u64,
+    expected_envelope: Option<[u8; 32]>,
+) -> Result<bool, Failure> {
+    let mut request = json!({"kind": kind, "name": name, "size": size});
+    if let Some(digest) = expected_envelope {
+        request["envelope_digest"] = json!(digest);
+    }
+    let reply = session.request(frame::HAVE, &request)?;
     Ok(reply == [1])
+}
+
+/// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
+fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
+    let mut last: Option<String> = None;
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--tensor-parallel" {
+            if let Some(value) = args.get(index + 1) {
+                last = Some(value.clone());
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--tensor-parallel=") {
+            last = Some(value.to_owned());
+            index += 1;
+            continue;
+        }
+        cleaned.push(arg.clone());
+        index += 1;
+    }
+    if let Some(value) = &last {
+        cleaned.extend(["--tensor-parallel".into(), value.clone()]);
+    }
+    *args = cleaned;
+    last
 }
 
 /// Store `size` bytes read from `source` as a complete cache entry on the node.
@@ -1957,26 +2062,30 @@ fn transfer(
     directory: &str,
     files: &[RankFile],
     streams: u8,
+    expected_envelope: Option<[u8; 32]>,
 ) -> Result<(), Failure> {
-    let mut needed = 0;
-    for file in files {
-        if !have(
-            session,
-            "core",
-            &format!("{directory}/{}", file.name),
-            file.size,
-        )? {
-            needed += cache::range_bytes(&file.ranges);
+    if source.public_key != node.public_key {
+        let mut needed = 0;
+        for file in files {
+            if !have(
+                session,
+                "core",
+                &format!("{directory}/{}", file.name),
+                file.size,
+                expected_envelope,
+            )? {
+                needed += cache::range_bytes(&file.ranges);
+            }
         }
-    }
-    check_space(status, needed)?;
-    if needed > 0 {
-        eprintln!(
-            "{}: fetching {} from {}, then verifying",
-            node.name,
-            gib(needed),
-            source.name
-        );
+        check_space(status, needed)?;
+        if needed > 0 {
+            eprintln!(
+                "{}: fetching {} from {}, then verifying",
+                node.name,
+                gib(needed),
+                source.name
+            );
+        }
     }
     let request = json!({
         "grant": grant,
@@ -2345,18 +2454,23 @@ fn describe(
         .ok_or("the core path names no file")?
         .to_owned();
     let cluster = runtime_core::core_cluster(authorized);
-    let hardware = authorized.identity().map_err(|e| e.to_string())?.hardware;
+    let identity = authorized.identity().map_err(|e| e.to_string())?;
+    let envelope_digest = authorized.envelope_digest();
+    let tensor_parallel = (identity.tensor_parallel > 0).then_some(identity.tensor_parallel);
     let needs = CoreNeeds {
-        revision: super::gpu::core_revision(&hardware, first.architecture[0], first.architecture[1]),
+        revision: super::gpu::core_revision(
+            &identity.hardware,
+            first.architecture[0],
+            first.architecture[1],
+        ),
         multi_host: cluster.is_some(),
         rank_bytes: rank_needs.iter().map(|r| r.device_bytes).collect(),
         reserve_bytes: runtime_core::reserve_bytes(authorized),
     };
     let (world, export) = match cluster {
         Some((world, export)) => (world, export),
-        None => (
-            1,
-            primary_name
+        None => {
+            let stem: String = primary_name
                 .trim_end_matches(".safetensors")
                 .chars()
                 .map(|c| {
@@ -2366,8 +2480,15 @@ fn describe(
                         '_'
                     }
                 })
-                .collect(),
-        ),
+                .collect();
+            let digest_prefix = hex(&envelope_digest[..8]);
+            let export = if stem.is_empty() {
+                digest_prefix
+            } else {
+                format!("{stem}-{digest_prefix}")
+            };
+            (1, export)
+        }
     };
     let mut files = vec![CoreEntry {
         name: primary_name.clone(),
@@ -2410,6 +2531,8 @@ fn describe(
     }
     Ok(ResolvedCore {
         export,
+        envelope_digest,
+        tensor_parallel,
         files,
         ranks,
         needs,
@@ -3194,6 +3317,8 @@ mod tests {
         fs::write(&primary, &bytes).unwrap();
         let core = ResolvedCore {
             export: "export".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: None,
             files: vec![CoreEntry {
                 name: "model.safetensors".into(),
                 size: bytes.len() as u64,
@@ -3313,18 +3438,23 @@ mod tests {
         }
         assert_eq!(exits, BTreeMap::from([(0, 0), (1, 0)]));
 
-        // Rank zero holds the complete core. Peer processes fetch their own shards during
-        // serving bootstrap; the controller starts them without a local core.
-        let complete = zero.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.complete_directory()
-        ));
+        // Rank zero holds the complete core in its unified `helios::core::cache::Root`. Peer
+        // processes fetch their own shards during serving bootstrap; the controller starts them
+        // without a local core.
+        let complete_entry = zero
+            .agent
+            .resolve_orbit_entry(&launch.grant.complete_directory())
+            .unwrap()
+            .expect("complete core published in rank zero Root");
+        let complete = complete_entry.directory().join("model.safetensors");
         assert_eq!(fs::read(&complete).unwrap(), bytes);
-        let partial = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.cache_directory(1)
-        ));
-        assert!(!partial.exists());
+        assert!(complete.with_file_name(".verified").is_file());
+        assert!(
+            one.agent
+                .resolve_orbit_entry(&launch.grant.cache_directory(1))
+                .unwrap()
+                .is_none()
+        );
         for harness in [&zero, &one] {
             let selected = match executable {
                 Some(bytes) => {
@@ -3392,9 +3522,14 @@ mod tests {
                 .is_empty()
         );
         assert!(complete.is_file());
-        assert!(!partial.exists());
+        assert!(
+            one.agent
+                .resolve_orbit_entry(&launch.grant.cache_directory(1))
+                .unwrap()
+                .is_none()
+        );
 
-        // Staging places and verifies the core without executables or ranks.
+        // Staging places and verifies the core on BOTH rank zero and peers without executables or ranks.
         let staged = ResolvedCore {
             export: "export2".into(),
             ..core.clone()
@@ -3415,18 +3550,22 @@ mod tests {
             .unwrap();
         assert!(launch.ranks.is_empty());
         assert_eq!(launch.grant.name, "push-model");
+        let zero_staged = zero
+            .agent
+            .resolve_orbit_entry(&launch.grant.complete_directory())
+            .unwrap()
+            .expect("nodes[0] verified and published after orbit push");
         assert_eq!(
-            fs::read(zero.agent.cache.join(format!(
-                "cores/{}/model.safetensors",
-                launch.grant.complete_directory()
-            )))
-            .unwrap(),
+            fs::read(zero_staged.directory().join("model.safetensors")).unwrap(),
             bytes
         );
-        let staged_rank = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.cache_directory(1)
-        ));
+        assert!(zero_staged.directory().join(".verified").is_file());
+        let staged_rank_entry = one
+            .agent
+            .resolve_orbit_entry(&launch.grant.cache_directory(1))
+            .unwrap()
+            .expect("peer rank published in helios::core::cache::Root");
+        let staged_rank = staged_rank_entry.directory().join("model.safetensors");
         assert_eq!(
             fs::read(&staged_rank).unwrap()[40_000..48_000],
             bytes[40_000..48_000]
@@ -3463,16 +3602,22 @@ mod tests {
                 },
             )
             .unwrap();
-        let complete = zero.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            staged.grant.complete_directory()
-        ));
+        let complete = zero
+            .agent
+            .resolve_orbit_entry(&staged.grant.complete_directory())
+            .unwrap()
+            .expect("external complete core published on rank zero")
+            .directory()
+            .join("model.safetensors");
         assert_eq!(fs::read(&complete).unwrap(), bytes);
         assert!(complete.with_file_name(".verified").is_file());
-        let partial = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            staged.grant.cache_directory(1)
-        ));
+        let partial = one
+            .agent
+            .resolve_orbit_entry(&staged.grant.cache_directory(1))
+            .unwrap()
+            .expect("external peer rank published on rank one")
+            .directory()
+            .join("model.safetensors");
         assert_eq!(
             fs::read(&partial).unwrap()[40_000..48_000],
             bytes[40_000..48_000]
@@ -3763,6 +3908,184 @@ mod tests {
                 .unwrap()
                 .len(),
             fs::metadata(&nested).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn single_host_describe_derives_distinct_exports_from_envelope_digest() {
+        use flare_helios::core::{PayloadId, container, export as publish, schema::wire};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17u8; 32]).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Single".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "single".into(),
+            identity: "single-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let build = |name: &str, fill: u8, core_id_byte: u8| {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let weights = vec![fill; 4096];
+            let id = PayloadId::of(&weights);
+            let raw = temp.path().join(format!("{name}-weights.bin"));
+            fs::write(&raw, &weights).unwrap();
+            let graph = temp.path().join(format!("{name}-graph.bin"));
+            fs::write(&graph, b"graph-bytes").unwrap();
+            let request = publish::PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "owner/single".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                    sampling_defaults: Some(
+                        flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                    ),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "local-development".into(),
+                        official_source: "local-development".into(),
+                        development: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![publish::PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: "sm120-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(contract.clone()),
+                        cluster: None,
+                        ..Default::default()
+                    },
+                    ranks: vec![publish::PublishRank {
+                        body: wire::RankBody {
+                            rank: 0,
+                            deployment_id: "sm120-tp1".into(),
+                            context: Some(Default::default()),
+                            allocations: vec![wire::Allocation {
+                                name: "device-0".into(),
+                                nbytes: weights.len() as u64,
+                                alignment: 4096,
+                                ..Default::default()
+                            }],
+                            initializers: vec![wire::Initializer {
+                                allocation: "device-0".into(),
+                                destination_offset: 0,
+                                source: Some(wire::PayloadUse {
+                                    slice: Some(wire::PayloadSlice {
+                                        payload_id: id.as_bytes().to_vec(),
+                                        offset: 0,
+                                        nbytes: weights.len() as u64,
+                                    }),
+                                    role: wire::PayloadRole::Weights as i32,
+                                }),
+                            }],
+                            graphs: vec![wire::Graph {
+                                name: "decode".into(),
+                                resource: 0,
+                                node_count: 1,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        payloads: vec![publish::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-000.safetensors".into(),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(File::open(&raw).unwrap()),
+                                0,
+                                weights.len() as u64,
+                            )
+                            .unwrap(),
+                            id,
+                            tensor: None,
+                        }],
+                        resources: vec![publish::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: graph,
+                            nbytes: 11,
+                        }],
+                    }],
+                    payloads: vec![],
+                }],
+                core_id: [core_id_byte; 32],
+                public_key,
+                accepted: "local-development".into(),
+                no_weights: false,
+            };
+            publish::publish(&request, &key, publish::Destination::Directory(&dir)).unwrap();
+            let primary = dir.join("model.safetensors");
+            let verified = flare_helios::runtime_core::VerifiedCore::open(
+                &primary,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            let authorized = verified.authorize("local-development", false).unwrap();
+            describe(
+                &authorized,
+                &primary,
+                publisher.clone(),
+                Holder::Controller {
+                    primary: primary.clone(),
+                },
+            )
+            .unwrap()
+        };
+
+        let first = build("v1", 0x11, 1);
+        let second = build("v2", 0x22, 2);
+        // Same-arch single-host Payload cores share `model.safetensors` and identical lengths.
+        assert_eq!(first.files[0].name, "model.safetensors");
+        assert_eq!(second.files[0].name, "model.safetensors");
+        assert_eq!(first.files[0].size, second.files[0].size);
+        assert_ne!(first.envelope_digest, second.envelope_digest);
+        assert_ne!(
+            first.export, second.export,
+            "single-host Payload cores must not collide on export=\"model\""
+        );
+        assert!(
+            first.export.starts_with("model-")
+                && first.export.ends_with(&hex(&first.envelope_digest[..8])),
+            "{}",
+            first.export
+        );
+        assert_eq!(first.tensor_parallel, Some(1));
+        assert_eq!(second.tensor_parallel, Some(1));
+
+        // Saved `--tensor-parallel` overridden on the CLI keeps only the last value.
+        let mut serving = vec![
+            "--tensor-parallel".into(),
+            "2".into(),
+            "--max-concurrency".into(),
+            "8".into(),
+            "--tensor-parallel=4".into(),
+        ];
+        assert_eq!(deduplicate_tensor_parallel(&mut serving), Some("4".into()));
+        assert_eq!(
+            serving,
+            vec!["--max-concurrency", "8", "--tensor-parallel", "4"]
         );
     }
 }

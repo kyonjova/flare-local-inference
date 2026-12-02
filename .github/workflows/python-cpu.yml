@@ -31,3 +31,11 @@ jobs:
         env:
           CUDA_VISIBLE_DEVICES: ""
         run: .venv/bin/python -m pytest tests/ -q
+      - name: Test heliopause Rust library
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          LIBDIR="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib

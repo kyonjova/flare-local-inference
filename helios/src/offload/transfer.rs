@@ -16,7 +16,10 @@
 //! is reported only after the stream has drained, so destination ids are
 //! quiescent when the scheduler frees them. The model stream never waits on
 //! these streams: host-observed completion orders later model work after the
-//! copies.
+//! copies. When a loaded model contains CUDA graphs with in-graph peer-to-peer
+//! Copy Engine nodes, offload batches coordinate with those graphs through
+//! [`super::CopyEngineGate`] so host copies never overlap peer-copy graphs on
+//! the same devices while leaving single-GPU and non-peer-copy models ungated.
 //!
 //! Copies within one batch execute in no defined order, so a job may not name
 //! a page id or a slab address twice: either would be two writes to one range
@@ -282,6 +285,92 @@ fn lower_priority() {
     crate::os::lower_priority(NICE);
 }
 
+/// Wait for every copy issued on `stream` so far, sleeping on `event` where it
+/// can be recorded and spinning on the stream otherwise.
+pub(super) fn drain_stream(stream: &Stream, event: &Event) {
+    if stream.record(event).is_err() || event.synchronize().is_err() {
+        let _ = stream.synchronize();
+    }
+}
+
+/// Sequences one or more batched Copy Engine transfers with optional `CopyEngineGate`
+/// coordination and automatic stream drain on error.
+///
+/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
+/// synchronizes before releasing it (including on error). When `None`, batches enqueue
+/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
+/// dropping before `finish` drains any already-enqueued ungated batches.
+pub(super) struct GatedCopies<'a> {
+    stream: &'a Stream,
+    event: &'a Event,
+    copy_gate: Option<&'a super::CopyEngineGate>,
+    needs_drain: bool,
+}
+
+impl<'a> GatedCopies<'a> {
+    pub(super) fn new(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a super::CopyEngineGate>,
+    ) -> Self {
+        Self {
+            stream,
+            event,
+            copy_gate,
+            needs_drain: false,
+        }
+    }
+
+    /// # Safety
+    /// Every `(destination, source, bytes)` entry must point to live, mapped,
+    /// non-overlapping ranges valid for the duration of the copy.
+    pub(super) unsafe fn batch(
+        &mut self,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        if let Some(gate) = self.copy_gate {
+            let _ce = gate.enter_offload_batch();
+            let result = (|| -> Result<()> {
+                unsafe {
+                    self.stream.copy_batch(destinations, sources, sizes)?;
+                }
+                self.stream.record(self.event)?;
+                self.event.synchronize()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                drain_stream(self.stream, self.event);
+            }
+            result
+        } else {
+            self.needs_drain = true;
+            unsafe {
+                self.stream.copy_batch(destinations, sources, sizes)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        if self.copy_gate.is_none() {
+            self.stream.record(self.event)?;
+            self.event.synchronize()?;
+        }
+        self.needs_drain = false;
+        Ok(())
+    }
+}
+
+impl Drop for GatedCopies<'_> {
+    fn drop(&mut self) {
+        if self.needs_drain {
+            drain_stream(self.stream, self.event);
+        }
+    }
+}
+
 struct RankWorker {
     codec: Option<codec::RankCodec>,
     rank: usize,
@@ -290,6 +379,7 @@ struct RankWorker {
     /// Resolves slab identities to GPU addresses; without it host addresses are
     /// already GPU-addressable, as for memory registered with identical addresses.
     part: Option<RankPart>,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
     descriptors: Vec<Descriptor>,
@@ -301,6 +391,7 @@ struct RankWorker {
 impl RankWorker {
     /// Bind the rank's context to the calling thread and size the descriptor
     /// arrays for one window and one batch.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         rank: usize,
         context: usize,
@@ -310,6 +401,7 @@ impl RankWorker {
         decode: Option<flare_selene::codec_copy::DecodeCounters>,
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
@@ -341,6 +433,7 @@ impl RankWorker {
             geometry,
             layout,
             part: None,
+            copy_gate,
             stream,
             event,
             descriptors: Vec::with_capacity(window),
@@ -363,6 +456,7 @@ impl RankWorker {
                     &self.layout,
                     &self.stream,
                     &self.event,
+                    self.copy_gate.as_deref(),
                     job,
                     window,
                 );
@@ -374,6 +468,7 @@ impl RankWorker {
             job,
             &mut self.descriptors,
         )?;
+        let mut copies = GatedCopies::new(&self.stream, &self.event, self.copy_gate.as_deref());
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
@@ -394,22 +489,18 @@ impl RankWorker {
             // the id checks in `expand`, and the submitting store keeps every
             // slab mapped, registered, and unchanged until this job's reply.
             unsafe {
-                self.stream
-                    .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+                copies.batch(&self.destinations, &self.sources, &self.sizes)?;
             }
             start = end;
         }
-        self.stream.record(&self.event)?;
-        self.event.synchronize()?;
+        copies.finish()?;
         Ok(bytes)
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
     fn drain(&self) {
-        if self.stream.record(&self.event).is_err() || self.event.synchronize().is_err() {
-            let _ = self.stream.synchronize();
-        }
+        drain_stream(&self.stream, &self.event);
     }
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
@@ -446,6 +537,7 @@ impl Transfers {
         parts: Vec<Option<RankPart>>,
         gpu_cubins: &[std::sync::Arc<Vec<u8>>],
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
@@ -505,6 +597,7 @@ impl Transfers {
                 .or_else(|| gpu_cubins.first())
                 .cloned();
             let shared_gpu = shared_gpu.clone();
+            let copy_gate = copy_gate.clone();
             let replies = reply_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
@@ -518,6 +611,7 @@ impl Transfers {
                         decode,
                         gpu_cubin,
                         shared_gpu,
+                        copy_gate,
                     ) {
                         Ok(mut worker) => {
                             worker.part = part;
@@ -1927,6 +2021,43 @@ mod tests {
         }
         transfers.close().unwrap();
         drop(transfers);
+
+        // Also exercise the gated transfer path: holding a PeerGraphGuard must defer
+        // offload batches until dropped, and the transfer must complete cleanly once released.
+        let gate = std::sync::Arc::new(crate::offload::CopyEngineGate::new());
+        let mut gated = Copiers::with_gate(Vec::new(), Some(std::sync::Arc::clone(&gate)))
+            .start(&contexts, geometry.clone(), Some(&pool))
+            .unwrap();
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        gated
+            .submit(Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(3),
+                window: 0,
+                direction: Direction::Out,
+                pages: sources
+                    .iter()
+                    .zip(&slabs)
+                    .map(|(id, slab)| (PageId(*id), *slab))
+                    .collect(),
+                row: Some((StateSlotId(1), vec![row_slab])),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let mut early = Vec::new();
+        gated.poll(&mut early);
+        assert!(
+            early.is_empty(),
+            "gated offload transfer completed while PeerGraphGuard was held"
+        );
+        drop(peer_guard);
+        let reply = wait(&mut gated);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        assert_eq!(reply.bytes, unit_bytes);
+        gated.close().unwrap();
+        drop(gated);
+
         drop(pool);
         let released = free();
         for rank in 0..2 {
@@ -2036,13 +2167,23 @@ mod tests {
 pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
 }
 
 impl Copiers {
+    #[cfg(test)]
     pub(crate) fn new(gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>) -> Self {
+        Self::with_gate(gpu_cubins, None)
+    }
+
+    pub(crate) fn with_gate(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    ) -> Self {
         Self {
             gpu_cubins,
             shared_gpu: Default::default(),
+            copy_gate,
         }
     }
 
@@ -2064,6 +2205,7 @@ impl Copiers {
             parts,
             &self.gpu_cubins,
             Some(self.shared_gpu.clone()),
+            self.copy_gate.clone(),
         )
     }
 }

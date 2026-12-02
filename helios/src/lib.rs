@@ -15,6 +15,7 @@ pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
+pub mod nvml;
 pub mod offload;
 mod os;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
@@ -34,7 +35,7 @@ pub mod startup;
 pub mod frontend;
 
 pub use cuda::current_context;
-pub use flare_eos::raise_open_file_limit;
+pub use flare_eos::{raise_open_file_limit, release_page_cache, release_page_cache_range};
 pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};

@@ -328,6 +328,7 @@ def _cache_options(cache, options=None):
             rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
         )
     return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
+                remote_cache=False if cache is None else cache.remote_cache,
                 reuse_weights=reuse)
 
 
@@ -403,7 +404,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
 
         cubin_path = compile_gpu_codec_cubin(
-            cache_dir=None if cache is None else cache.kernel_cache
+            device=storage.device,
+            cache_dir=None if cache is None else cache.kernel_cache,
         )
         extra_modules[GPU_CODEC_MODULE_NAME] = str(cubin_path)
         if server is not None:

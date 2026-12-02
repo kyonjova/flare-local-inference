@@ -1,3 +1,10 @@
+[ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
+    A/B startup timing checks against `main` under Linux THP `enabled=madvise,
+    defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
+    `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
+    for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
+    unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
+
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.
@@ -73,7 +80,12 @@
     reclamation under growable admission. Large output limits alone do not
     reserve their full page extent; the resident-prompts case exercises pressure.
 
-[ ] Orbit: mDNS discovery, the fabric check with a ring-order proposal,
+[ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
+    with a loaded core on Linux, and through `flare run` and the desktop
+    application on Windows, where flare/src/mdns.rs is type-checked only. See
+    api.md#mdns-advertisement.
+
+[ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
     reconciliation (`flare orbit apply`). See orbit-proposals.md.
 

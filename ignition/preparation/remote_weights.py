@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 
-from b12x.loader._checkpoint import DirectWeightSession, TensorRange
+from b12x.loader import DirectWeightSession, TensorRange
 
 from .checkpoint_source import BLOCK_BYTES, row_extent, tensor_dtype
 

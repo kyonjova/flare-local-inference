@@ -38,10 +38,15 @@ fn load_with(
                 .into(),
         );
     }
-    let tensor_parallel =
-        args.hub.tensor_parallel.first().copied().or_else(|| {
-            (args.rank.is_none() && !args.gpus.is_empty()).then(|| args.gpus.len() as u32)
-        });
+    let tensor_parallel = args.hub.tensor_parallel.first().copied().or_else(|| {
+        if !args.hosts.is_empty() {
+            Some((args.hosts.len() + 1) as u32)
+        } else if args.rank.is_none() && !args.gpus.is_empty() {
+            Some(args.gpus.len() as u32)
+        } else {
+            None
+        }
+    });
     let phase = progress.phase("Verify core", None);
     let review = flare::trust::review(
         root,

@@ -1308,7 +1308,14 @@ fn worker_observes_prefill_decode_and_prerequisite_timings() {
         ];
         frame.timing.wall_ns = 350;
         worker.complete(kind, frame).unwrap();
-        assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(600));
+        if kind == GraphKind::Prefill {
+            // The 13-token tail (200 ns) inside capacity 64 (seeded 1000 ns at full fill)
+            // fits its own fill-ratio regime instead of averaging into the full-chunk cost.
+            let est = worker.scheduler.estimated_duration_ns(&step).unwrap();
+            assert!((195..=210).contains(&est), "partial prefill estimate={est}");
+        } else {
+            assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(600));
+        }
         let metrics = fixture.metrics.snapshot(false);
         assert_eq!(metrics.verification_drafts, 0);
         assert_eq!(
@@ -1806,7 +1813,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
         .unwrap()
         .acceptance();
     assert!(profile.prefix_probability(0).unwrap() > 0.5);
-    assert!(profile.prefix_probability(2).unwrap() < 0.125);
+    assert!(profile.prefix_probability(2).unwrap() < profile.prefix_probability(1).unwrap() * 0.5);
     assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(1000));
     let metrics = fixture.metrics.snapshot(true);
     assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 4));
@@ -4700,6 +4707,248 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
 }
 
 #[tokio::test]
+async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    let json_schema_format = json!({
+        "type": "json_schema",
+        "name": "answer",
+        "description": "Structured answer",
+        "strict": true,
+        "schema": {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        }
+    });
+    let declared_tools = json!([
+        {
+            "type": "function",
+            "name": "lookup",
+            "description": "Find record",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}},
+            "strict": false
+        },
+        {
+            "type": "custom",
+            "name": "note",
+            "description": "Write note",
+            "format": {"type": "text"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "DB tools",
+            "tools": [
+                {"type": "function", "name": "get", "parameters": null, "strict": false}
+            ]
+        }
+    ]);
+    let make_state = || {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}a",
+            &["<eos>"],
+            &["{", "}", "\"", ":", "1"],
+        );
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        (state, receiver)
+    };
+    let send = |state: Arc<super::super::HttpState>, body: Value| async move {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        super::super::http::generate(State(state), Extension(ingress), request).await
+    };
+
+    // Invalid text.format returns HTTP 400 without admitting work to the model queue.
+    {
+        let (state, receiver) = make_state();
+        let response = send(
+            state,
+            json!({
+                "input": "a",
+                "tools": declared_tools,
+                "text": {"format": {"type": "json_schema", "schema": 123}}
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // Completed (json_object and json_schema), incomplete (max_output_tokens), and failed (unsatisfied required tool_choice).
+    for (label, text_format, tool_choice, termination, expected_terminal_event) in [
+        (
+            "completed_json_object",
+            json!({"type": "json_object"}),
+            json!("auto"),
+            crate::output::Termination::Eos,
+            "response.completed",
+        ),
+        (
+            "completed_json_schema",
+            json_schema_format.clone(),
+            json!("auto"),
+            crate::output::Termination::Eos,
+            "response.completed",
+        ),
+        (
+            "incomplete_json_schema",
+            json_schema_format.clone(),
+            json!("auto"),
+            crate::output::Termination::OutputLimit,
+            "response.incomplete",
+        ),
+        (
+            "failed_required_tool_choice",
+            json!({"type": "json_object"}),
+            json!("required"),
+            crate::output::Termination::Eos,
+            "response.failed",
+        ),
+    ] {
+        for stream in [false, true] {
+            let (state, receiver) = make_state();
+            let open_tok = state.frontend.tokenizer().token_to_id("{").unwrap();
+            let full_tokens: Vec<u32> = ["{", "\"", "a", "\"", ":", "1", "}"]
+                .into_iter()
+                .map(|text| state.frontend.tokenizer().token_to_id(text).unwrap())
+                .collect();
+            let body = json!({
+                "input": "a",
+                "stream": stream,
+                "max_output_tokens": if termination == crate::output::Termination::OutputLimit { 1 } else { 16 },
+                "tools": declared_tools,
+                "tool_choice": tool_choice,
+                "text": {"format": text_format}
+            });
+            let handle = tokio::spawn(send(state, body));
+            let incoming = match tokio::task::spawn_blocking(move || {
+                receiver.recv_timeout(std::time::Duration::from_secs(5))
+            })
+            .await
+            .unwrap()
+            {
+                Ok(incoming) => incoming,
+                Err(err) => {
+                    let response = handle.await.unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    panic!(
+                        "{label} stream={stream}: queue recv failed ({err}): status={status} body={}",
+                        String::from_utf8_lossy(&bytes)
+                    );
+                }
+            };
+            incoming[0].notify_admission(Ok(()));
+            if termination == crate::output::Termination::OutputLimit {
+                incoming[0].emit_token(open_tok);
+                incoming[0].emit(GenerationEvent::Finished {
+                    prompt_tokens: incoming[0].prompt.tokens.len(),
+                    generated_tokens: 1,
+                    reused_prompt_tokens: 0,
+                    reason: "length",
+                    stop_sequence: None,
+                    termination,
+                });
+            } else {
+                for tok in full_tokens {
+                    incoming[0].emit_token(tok);
+                }
+                incoming[0].emit(GenerationEvent::Finished {
+                    prompt_tokens: incoming[0].prompt.tokens.len(),
+                    generated_tokens: 7,
+                    reused_prompt_tokens: 0,
+                    reason: "stop",
+                    stop_sequence: None,
+                    termination,
+                });
+            }
+            drop(incoming);
+
+            let response = handle.await.unwrap();
+            let is_failed = expected_terminal_event == "response.failed";
+            if !stream && is_failed {
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "{label}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let err: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    err["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("did not produce a completed tool call")
+                );
+                continue;
+            }
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{label}");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            if stream {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect();
+                assert_eq!(events[0]["type"], "response.created", "{label}");
+                assert_eq!(events[1]["type"], "response.in_progress", "{label}");
+                let last = events.last().unwrap();
+                assert_eq!(last["type"], expected_terminal_event, "{label}");
+                for event in [&events[0], &events[1], last] {
+                    assert_eq!(event["response"]["tools"], declared_tools, "{label}");
+                    assert_eq!(event["response"]["tool_choice"], tool_choice, "{label}");
+                    assert_eq!(event["response"]["text"]["format"], text_format, "{label}");
+                }
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["status"],
+                    if termination == crate::output::Termination::OutputLimit {
+                        "incomplete"
+                    } else {
+                        "completed"
+                    },
+                    "{label}"
+                );
+                assert_eq!(body["tools"], declared_tools, "{label}");
+                assert_eq!(body["tool_choice"], tool_choice, "{label}");
+                assert_eq!(body["text"]["format"], text_format, "{label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() {
     use axum::{Extension, extract::State};
     use futures_util::StreamExt;
@@ -5569,6 +5818,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         reused_prompt_tokens: Some(56),
         generated_tokens: 7,
         seed: Some(99),
+        last_output_ns: None,
     };
     worker.active[0].as_mut().unwrap().last_token = Some(2);
     let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
@@ -8067,4 +8317,98 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
     assert!(incoming.spec().grammar_constrained);
+}
+
+#[test]
+fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without_prior_publication() {
+    // Case 1: With a prior graph publication, host-published close tokens advance
+    // `first_output_wait_ns` on readmission to at least the later host publication time.
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 2);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let arrival_ns = worker.scheduler.request(handle).unwrap().accounting().arrival_ns;
+    let mut seq = 1;
+    advance(&mut worker, GraphKind::Init, seq, None);
+    seq += 1;
+    advance(&mut worker, GraphKind::Prefill, seq, Some(1));
+    seq += 1;
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+    }
+    let prior_graph_pub = worker
+        .scheduler
+        .request(handle)
+        .unwrap()
+        .accounting()
+        .last_output_ns
+        .expect("prefill should record a prior graph publication");
+    advance(&mut worker, GraphKind::Decode, seq, Some(1));
+    seq += 1;
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let before_host_close = crate::server::observation::monotonic_ns();
+    assert!(worker.publish().unwrap());
+    let (_, parked) = worker.parked.front().unwrap();
+    let carried_last_output = parked
+        .carried
+        .last_output_ns
+        .expect("forced reasoning close must carry host publication timestamp");
+    assert!(
+        carried_last_output >= before_host_close && carried_last_output > prior_graph_pub,
+        "expected carried last_output_ns ({carried_last_output}) >= before_host_close ({before_host_close}) > prior_graph_pub ({prior_graph_pub})"
+    );
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active[0].as_ref().unwrap().request;
+    let readmitted_acc = worker.scheduler.request(readmitted).unwrap().accounting();
+    assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
+    assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
+
+    // Case 2: Without any prior graph publication (token held in stop buffer until
+    // forced close flushes/emits on host), readmission still anchors to host publication
+    // rather than stale original arrival time.
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 1);
+    incoming.prompt.stop_sequences = vec![vec![1, 9]];
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let arrival_ns = worker.scheduler.request(handle).unwrap().accounting().arrival_ns;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+    }
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().accounting().last_output_ns,
+        None,
+        "held stop-prefix token must not have recorded a prior graph publication"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let before_host_close = crate::server::observation::monotonic_ns();
+    assert!(worker.publish().unwrap());
+    let (_, parked) = worker.parked.front().unwrap();
+    let carried_last_output = parked
+        .carried
+        .last_output_ns
+        .expect("host-published close token must populate carried last_output_ns");
+    assert!(
+        carried_last_output >= before_host_close && carried_last_output > arrival_ns,
+        "expected carried last_output_ns ({carried_last_output}) >= before_host_close ({before_host_close}) > arrival_ns ({arrival_ns})"
+    );
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active[0].as_ref().unwrap().request;
+    let readmitted_acc = worker.scheduler.request(readmitted).unwrap().accounting();
+    assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
+    assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
 }

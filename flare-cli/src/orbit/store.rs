@@ -37,6 +37,50 @@ pub struct JoinCode {
     pub expires: u64,
 }
 
+/// Atomically create a secret file with mode `0600` before writing any bytes, eliminating any
+/// window where another local user could open the temporary file before `chmod`.
+pub(crate) fn atomic_write_private(
+    path: &Path,
+    contents: &[u8],
+    protect_parent: bool,
+) -> Result<(), Failure> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let parent = path.parent().ok_or("secret path has no parent directory")?;
+    if protect_parent {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("secret path has no filename")?;
+    let nonce = hex(&super::random(8)?);
+    let temporary = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    let write_result = (|| -> Result<(), Failure> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
 impl AgentDir {
     pub fn default_root() -> PathBuf {
         home().join(".config/flare/agent")
@@ -51,13 +95,7 @@ impl AgentDir {
     }
 
     fn private_write(&self, path: &Path, text: &str) -> Result<(), Failure> {
-        fs::create_dir_all(&self.root)?;
-        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, text)?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&temporary, path)?;
-        Ok(())
+        atomic_write_private(path, text.as_bytes(), true)
     }
 
     /// The stored controller-set record and its verified set, or None on an unpaired node.
@@ -259,14 +297,7 @@ impl Orbit {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Failure> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, toml::to_string(self)?)?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&temporary, path)?;
-        Ok(())
+        atomic_write_private(path, toml::to_string(self)?.as_bytes(), false)
     }
 
     pub fn controller_set(&self) -> Result<Option<ControllerSet>, Failure> {

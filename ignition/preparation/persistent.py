@@ -114,7 +114,7 @@ class PersistentTensorArena:
         self.closed = False
 
     def empty(self, shape, stride, dtype, nbytes, alignment):
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         if self.closed:
             raise RuntimeError("persistent tensor storage is closed")

@@ -130,7 +130,10 @@ retains source windows through the last rank's copy fence.
   as a checkpoint are never offloaded.
 - Every model contract is covered through the core's runtime-sized
   allocation groups. The offload path contains no model-specific code.
-- Offload work never blocks the model worker thread or the model stream.
+- Offload work never blocks the model stream, and never blocks the model worker
+  thread except for the bounded Copy Engine drain before launching a graph that
+  contains in-graph peer-to-peer Copy Engine nodes (`Node::Copy` with a
+  `Memory::Peer` endpoint). Single-GPU and non-peer-copy models stay ungated.
   Section 2.10 states the isolation mechanisms and section 4 the measurements
   that gate derived defaults.
 
@@ -164,14 +167,14 @@ holds every rank's bytes in one process. Each disk peer uses its host's intake.
 Automatic registered intake is additional to the warm budget whenever warm
 memory or local disk is enabled. It needs no setting: its slot count is
 `2 × max_active × row_slots + 2 × WINDOW_PAGES`, where `WINDOW_PAGES = 64`,
-except for disk-only offload (`memory = 0` with local disk enabled) on an
+except for local tiers (`memory > 0` or local disk enabled) on an
 integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`), where intake
 targets two streaming windows and two continuation rows,
 `2 × (WINDOW_PAGES + row_slots)` (`intake_slots(layout, 1)`).
 The warm checkpoint budget rounds down to whole slots. If host headroom cannot
 hold the full intake, it shrinks toward two complete windows,
 `2 × (WINDOW_PAGES + row_slots)`, and one warning reports the memory needed for
-full intake; on an integrated-memory disk-only host, the target already equals
+full intake; on an integrated-memory host, the target already equals
 that two-window floor, so host headroom neither shrinks it nor emits a warning.
 Concurrent unique-prefix disk restores and concurrent outbound disk stores on an
 integrated-memory disk-only host share and serialize window allocations through
@@ -516,9 +519,24 @@ offload event.
 
 Transfers move records in windows of at most 64 pages plus the multi-slot row.
 The pool contains warm checkpoint slots plus automatic intake slots. It is one
-4 KiB aligned anonymous mapping (`MAP_PRIVATE`, `MAP_ANONYMOUS`, advised for
-transparent huge pages with `MADV_HUGEPAGE` before prefaulting via
-`MADV_POPULATE_WRITE`), registered once at startup. Rows use each
+page-aligned anonymous mapping (`MAP_PRIVATE`, `MAP_ANONYMOUS`), prefaulted
+writable (in bounded chunks on Unix) and registered once at startup. On Linux,
+`eos::map_host` inspects
+`/sys/kernel/mm/transparent_hugepage/{enabled,defrag,hpage_pmd_size}` to choose
+how to request transparent huge pages without triggering sustained synchronous
+memory compaction: non-blocking defragmentation policies (`defer` or `never`)
+advise `MADV_HUGEPAGE` across the single mapping upfront, while `enabled=always`
+with `defrag=madvise` or `defer+madvise` uses the kernel's opportunistic
+hugepage path without `MADV_HUGEPAGE`. Under policies where `MADV_HUGEPAGE` can
+trigger synchronous direct compaction, `eos::map_host` anchors one shared
+`anon_vma` on the unsplit mapping, walks PMD-aligned chunks up to
+`max(16 MiB, hpage_pmd_size)` while checking `/proc/buddyinfo` free hugepage
+supply across NUMA nodes allowed by `/proc/self/status` (`Mems_allowed_list`),
+chunk fault latency, and consecutive `/proc/vmstat` `compact_stall` increments,
+falls back to base pages for the remainder of the slab when huge pages are scarce
+or compaction stalls begin, and applies a whole-range `madvise` (`MADV_NOHUGEPAGE`
+after fallback, `MADV_HUGEPAGE` otherwise) once all pages are populated so Linux
+merges the mapping back into one contiguous VMA before CUDA registration. Rows use each
 rank's page share across as many slots as needed; their pieces need not be
 contiguous. CPU readers traverse pieces in rank order, preserving disk bytes
 and streaming xxh3 checksum values. After copy-out, Selene compares local ranks'
@@ -911,8 +929,15 @@ Offload limits interference through bounded work and explicit ownership:
   offload streams are created at the least stream priority. Every other Helios
   stream uses the default priority, which CUDA defines as the least priority
   as well, so stream priority does not separate offload work from model work.
-  Creating the model and copy streams at a greater priority requires the
-  section 4 measurements to show a benefit. Measure delays to
+  When a loaded model contains CUDA graphs with in-graph peer-to-peer Copy Engine
+  nodes (`Node::Copy` referencing `Memory::Peer`), Helios coordinates offload
+  batches against those graphs through a per-model `CopyEngineGate`: new offload
+  batches pause between 16 MiB windows while a peer-copy graph executes, waiting
+  peer-copy graphs bound their drain wait at 120 seconds, and continuous pipelined
+  peer-copy execution yields bounded fairness turns to waiting offload workers.
+  Models without peer-copy graphs omit the gate and keep one synchronization per
+  transfer window. Creating the model and copy streams at a greater priority
+  requires the section 4 measurements to show a benefit. Measure delays to
   input uploads, completion downloads, and Engram row copies on shared copy
   engines through per-token latency. Batch size and stream priority alone do
   not bound those delays.
@@ -972,9 +997,13 @@ Offload limits interference through bounded work and explicit ownership:
   rejects unknown keys, including `disk_transport`.
 - `LoadOptions` carries `prefix_cache: PrefixCacheOffload` with the
   memory size, directory, disk limit, shutdown drain, max age, and pool.
-- The `Prepare host prefix cache` startup phase reports the slot pool's size
-  and slot count, CPU input limits, the record directory, the disk limit, the
-  scanned record count, and the `staged` transport.
+- The `Prepare host prefix cache` startup phase updates its live step detail as
+  it allocates a split host slab or populates and CUDA-registers a contiguous
+  host slab and scans existing disk records. On completion, it reports the slot
+  pool's size, slot count, and separate elapsed durations (`allocate` for split
+  pools, or `populate` and `register` for contiguous registered pools), CPU
+  input limits, and the record directory, disk limit, scanned record count,
+  `staged` transport, and `scan` duration.
 - Metrics expose `flare_host_cache_slots_in_use`, `flare_host_cache_slots_total`
   (including intake), and `flare_host_cache_intake_slots`. Used slots include
   pages, every row piece, and staging allocations from the same local pool.
@@ -1012,8 +1041,10 @@ Offload limits interference through bounded work and explicit ownership:
 - In the composite, memory contents are a subset of disk contents, counting
   writes in flight, and memory evicts only durable records.
 - Slab allocation never blocks; an unsatisfiable request fails its job.
-- The model worker thread never waits for offload work, and the model stream
-  never waits on an offload stream. A peer connection that stops accepting
+- The model stream never waits on an offload stream, and the model worker
+  thread waits on offload only for a bounded in-flight 16 MiB copy batch or
+  GPU-codec batch/wave drain before launching a graph that contains in-graph
+  peer-to-peer Copy Engine nodes. A peer connection that stops accepting
   frames fails the job; it never delays the worker.
 - A transfer whose completion can no longer be reported stops the store and the
   worker, so its ids and pins are neither reused nor released.

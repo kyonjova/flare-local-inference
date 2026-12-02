@@ -424,6 +424,9 @@ struct Carried {
     generated_tokens: u32,
     /// The request's own sampling seed, from which each continuation's seed derives.
     seed: Option<u64>,
+    /// Most recent output publication time carried across preemption/readmission so
+    /// readmitted streams do not inherit stale pre-generation arrival age.
+    last_output_ns: Option<u64>,
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -745,15 +748,20 @@ impl ModelRuntime {
                     .manifest()
                     .offload
                     .as_ref()
-                    .and_then(|binding| binding.take())
-                    .map(|(prepared, gpu_cubins)| {
+                    .and_then(|binding| {
+                        let copy_gate = binding.copy_gate();
+                        binding
+                            .take()
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                    })
+                    .map(|(prepared, gpu_cubins, copy_gate)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
                         if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
-                        crate::offload::open(prepared, gpu_cubins)
+                        crate::offload::open(prepared, gpu_cubins, copy_gate)
                     })
                     .transpose()
                 {
@@ -1563,7 +1571,11 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
-            self.scheduler.set_arrival(handle, incoming.arrival_ns)?;
+            self.scheduler.set_arrival(
+                handle,
+                incoming.arrival_ns,
+                parked.as_ref().and_then(|parked| parked.carried.last_output_ns),
+            )?;
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
@@ -2238,6 +2250,7 @@ impl<'a> Worker<'a> {
                                 );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
+                            let publications_before = request.incoming.publications.get();
                             let mut injected = Vec::new();
                             let mut abandon = false;
                             if forced {
@@ -2260,6 +2273,16 @@ impl<'a> Worker<'a> {
                                 }
                             }
                             if forced && !abandon {
+                                if request.incoming.publications.get() != publications_before {
+                                    let published_ns = super::observation::monotonic_ns();
+                                    self.scheduler.advance_to(published_ns)?;
+                                    request.carried.last_output_ns = Some(
+                                        request
+                                            .carried
+                                            .last_output_ns
+                                            .map_or(published_ns, |prev| prev.max(published_ns)),
+                                    );
+                                }
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
@@ -2442,12 +2465,17 @@ impl<'a> Worker<'a> {
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
+        let live_last_output_ns = live.accounting().last_output_ns;
         if publish_terminal {
             self.scheduler.finish(handle)?;
         } else {
             self.scheduler.cancel(handle)?;
         }
         let mut active = self.clear_active_slot(slot).unwrap();
+        let last_output_ns = live_last_output_ns
+            .into_iter()
+            .chain(active.carried.last_output_ns)
+            .max();
         if drop_reasoning {
             active.reasoning = None;
         }
@@ -2481,6 +2509,7 @@ impl<'a> Worker<'a> {
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
                 seed: Some(seed),
+                last_output_ns,
             },
         };
         self.parked.push_back((incoming, parked));
@@ -2581,27 +2610,6 @@ impl<'a> Worker<'a> {
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
         let feedback = self.scheduler.submitted_step(fence)?.requires_feedback;
-        if step
-            .lanes
-            .iter()
-            .enumerate()
-            .any(|(row, _)| step.lane_kind(row).is_prefill())
-            && self.store.is_some()
-        {
-            if self.prefill_started.len() >= 8 {
-                self.prefill_started.pop_front();
-            }
-            self.prefill_started.push_back((
-                fence,
-                std::time::Instant::now(),
-                step.lanes
-                    .iter()
-                    .enumerate()
-                    .filter(|(row, _)| step.lane_kind(*row).is_prefill())
-                    .map(|(_, lane)| lane.tokens as u64)
-                    .sum(),
-            ));
-        }
         let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut selections = Vec::new();
@@ -2658,6 +2666,27 @@ impl<'a> Worker<'a> {
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if step
+            .lanes
+            .iter()
+            .enumerate()
+            .any(|(row, _)| step.lane_kind(row).is_prefill())
+            && self.store.is_some()
+        {
+            if self.prefill_started.len() >= 8 {
+                self.prefill_started.pop_front();
+            }
+            self.prefill_started.push_back((
+                fence,
+                std::time::Instant::now(),
+                step.lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, _)| step.lane_kind(*row).is_prefill())
+                    .map(|(_, lane)| lane.tokens as u64)
+                    .sum(),
+            ));
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics

@@ -115,28 +115,38 @@ impl Peers {
         args.rank = Some(0);
         let issued = orbit::now();
         let group = format!("manual-{}-{}", issued, orbit::hex(&orbit::random(4)?));
-        let mut serving = args
-            .serving
-            .rank_options(Shape::from_flags(args.roce_ring, args.roce_chain));
+        let mut serving = args.serving.rank_options(Shape::Mesh);
         if args.hub.offline {
             serving.push("--offline".into());
         }
         if args.stage_only {
             serving.push("--stage-only".into());
         }
+        let primary = if path.is_dir() {
+            path.join("model.safetensors")
+        } else {
+            path.to_path_buf()
+        };
         let grant = Grant {
             group: group.clone(),
             name: String::new(),
             core: Core {
                 export,
-                length: File::open(path)?.metadata()?.len(),
+                length: File::open(&primary)?.metadata()?.len(),
                 files: vec![
-                    path.file_name()
+                    primary
+                        .file_name()
                         .and_then(|s| s.to_str())
                         .ok_or("core filename must be UTF-8")?
                         .to_owned(),
                 ],
                 source: None,
+                envelope_digest: core.envelope_digest(),
+                tensor_parallel: core
+                    .identity()
+                    .ok()
+                    .map(|id| id.tensor_parallel)
+                    .filter(|&tp| tp > 0),
             },
             members,
             rendezvous,

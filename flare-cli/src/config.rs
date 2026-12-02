@@ -67,6 +67,9 @@ impl Configuration {
                         run.port = port.get();
                     }
                 }
+                if self.server.advertise == Some(false) {
+                    run.no_advertise = true;
+                }
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
@@ -135,6 +138,17 @@ impl Configuration {
                     _ => {}
                 }
             }
+            cli::Command::Agent(args) => match &mut args.command {
+                None => {
+                    args.core_cache.get_or_insert(cache);
+                }
+                Some(cli::AgentCommand::Install { core_cache, .. }) => {
+                    if core_cache.is_none() {
+                        *core_cache = args.core_cache.clone().or_else(|| self.core_cache(home));
+                    }
+                }
+                _ => {}
+            },
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
                     run.serving.hub.core_cache.get_or_insert(cache);
@@ -214,6 +228,19 @@ mod tests {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
             assert!(Configuration::parse(&text).is_err());
         }
+    }
+
+    #[test]
+    fn advertisement_is_on_unless_the_configuration_or_the_flag_disables_it() {
+        let args = ["flare", "run", "model.safetensors"];
+        let flag = ["flare", "run", "model.safetensors", "--no-advertise"];
+        assert!(!configured("", &args, &[]).1.no_advertise);
+        assert!(!configured("[server]\nadvertise=true", &args, &[]).1.no_advertise);
+        assert!(configured("[server]\nadvertise=false", &args, &[]).1.no_advertise);
+        for text in ["", "[server]\nadvertise=true", "[server]\nadvertise=false"] {
+            assert!(configured(text, &flag, &[]).1.no_advertise);
+        }
+        assert!(Configuration::parse("[server]\nadvertise='off'").is_err());
     }
 
     #[test]
@@ -754,5 +781,110 @@ namespace = "publisher"
         for invalid in ["on", "0", "-1s", "NaN", "2d"] {
             assert!(Configuration::parse(&format!("[prefix_cache]\nmax_age='{invalid}'")).is_err());
         }
+    }
+
+    #[test]
+    fn agent_core_cache_uses_config_and_flag_override_and_orbit_omits_roce_from_serving() {
+        let home = Path::new("/home/test-user");
+        let config = Configuration::parse("[paths]\ncore_cache = '/data/flare-cores'\n").unwrap();
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/data/flare-cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent", "--core-cache", "/override/cores"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/override/cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--roce-ring",
+                "--max-concurrency",
+                "8",
+            ])
+            .unwrap();
+        let parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        let cli::Command::Orbit(orbit) = parsed.command else {
+            panic!("expected orbit command");
+        };
+        let cli::OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        let options = run.rank_options(run_matches);
+        assert!(run.roce_ring);
+        assert!(!options.iter().any(|arg| arg == "--roce-ring" || arg == "--roce-chain"));
+        assert!(options.iter().any(|arg| arg == "--max-concurrency"));
+    }
+
+    #[test]
+    fn agent_install_propagates_config_and_top_level_core_cache_with_subcommand_precedence() {
+        let home = Path::new("/home/test-user");
+        let configured =
+            Configuration::parse("[paths]\ncore_cache = '/data/flare-cores'\n").unwrap();
+        let empty = Configuration::default();
+
+        let parse_install = |args: &[&str], cfg: &Configuration| -> Option<PathBuf> {
+            let matches = cli::Cli::command().try_get_matches_from(args).unwrap();
+            let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+            cfg.apply(&mut parsed, &matches, home).unwrap();
+            let cli::Command::Agent(agent) = parsed.command else {
+                panic!("expected agent command");
+            };
+            let Some(cli::AgentCommand::Install { core_cache, .. }) = agent.command else {
+                panic!("expected agent install");
+            };
+            core_cache
+        };
+
+        assert_eq!(parse_install(&["flare", "agent", "install"], &empty), None);
+        assert_eq!(
+            parse_install(&["flare", "agent", "install"], &configured).as_deref(),
+            Some(Path::new("/data/flare-cores"))
+        );
+        assert_eq!(
+            parse_install(
+                &["flare", "agent", "--core-cache", "/top/cores", "install"],
+                &configured
+            )
+            .as_deref(),
+            Some(Path::new("/top/cores"))
+        );
+        assert_eq!(
+            parse_install(
+                &[
+                    "flare",
+                    "agent",
+                    "--core-cache",
+                    "/top/cores",
+                    "install",
+                    "--core-cache",
+                    "/sub/cores"
+                ],
+                &configured
+            )
+            .as_deref(),
+            Some(Path::new("/sub/cores"))
+        );
     }
 }

@@ -373,6 +373,10 @@ pub struct AgentArgs {
     /// Address and port to listen on.
     #[arg(long, value_name = "IP:PORT", default_value = "0.0.0.0:29900")]
     pub listen: String,
+
+    /// Prepared-model cache root shared by staged and served cores.
+    #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
+    pub core_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -399,6 +403,9 @@ pub enum AgentCommand {
         /// Address and port the installed agent listens on.
         #[arg(long, value_name = "IP:PORT", default_value = "0.0.0.0:29900")]
         listen: String,
+        /// Prepared-model cache root passed to the installed agent service.
+        #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
+        core_cache: Option<PathBuf>,
     },
     /// Remove this host's authorized controllers and pairing codes; keep its key and cache.
     Reset,
@@ -542,6 +549,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             rendezvous: None,
@@ -645,6 +653,11 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
+    /// advertised unless rank zero's server.advertise is false.
+    #[arg(long, help_heading = "Serving options")]
+    pub no_advertise: bool,
+
     /// Favor throughput or output cadence [default: saved group or balanced].
     #[arg(long, value_name = "MODE",
         value_parser = ["balanced", "throughput"], help_heading = "Serving options")]
@@ -672,11 +685,9 @@ pub struct OrbitRun {
 }
 
 impl OrbitRun {
-    /// Serving options every rank loads with.
+    /// Serving options every rank loads with. RoCE shape travels in Grant's dedicated fields.
     pub fn rank_options(&self, matches: &clap::ArgMatches) -> Vec<String> {
-        let mut options = self
-            .serving
-            .rank_options(Shape::from_flags(self.roce_ring, self.roce_chain));
+        let mut options = self.serving.rank_options(Shape::Mesh);
         // Explicit defaults must override saved values, while omitted defaults must not.
         if self.serving.kv_cache_limit == KvCacheLimit::Memory
             && matches.value_source("kv_cache_limit")
@@ -698,6 +709,9 @@ impl OrbitRun {
         }
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
+        }
+        if self.no_advertise {
+            options.push("--no-advertise".into());
         }
         if let Some(policy) = &self.scheduler_policy {
             options.extend(["--scheduler-policy".into(), policy.clone()]);
@@ -724,6 +738,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             rendezvous: None,
@@ -772,6 +787,7 @@ pub struct Run {
         long,
         value_name = "ADDR",
         default_value = "127.0.0.1",
+        hide_default_value = true,
         help_heading = "Serving options"
     )]
     pub host: IpAddr,
@@ -781,6 +797,7 @@ pub struct Run {
         long,
         value_name = "N",
         default_value = "8000",
+        hide_default_value = true,
         help_heading = "Serving options"
     )]
     pub port: u16,
@@ -788,6 +805,11 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
+    /// unless server.advertise is false.
+    #[arg(long, help_heading = "Serving options")]
+    pub no_advertise: bool,
 
     /// Experimental ring in rank order: only neighbor RoCE QPs connect;
     /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
@@ -1158,6 +1180,17 @@ impl ServingOptions {
         }
         if self.verify_weights {
             options.push("--verify-weights".into());
+        }
+        if !self.hub.tensor_parallel.is_empty() {
+            options.extend([
+                "--tensor-parallel".into(),
+                self.hub
+                    .tensor_parallel
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ]);
         }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
@@ -2055,6 +2088,42 @@ mod tests {
     }
 
     #[test]
+    fn no_advertise_reaches_rank_zero_alone_and_survives_a_saved_repeat() {
+        use clap::{CommandFactory, FromArgMatches};
+        assert!(!run(&["flare", "run", "model.safetensors"]).no_advertise);
+        assert!(run(&["flare", "run", "model.safetensors", "--no-advertise"]).no_advertise);
+        for disabled in [false, true] {
+            let mut arguments = vec!["flare", "orbit", "run", "model.safetensors"];
+            if disabled {
+                arguments.push("--no-advertise");
+            }
+            let matches = Cli::command().try_get_matches_from(arguments).unwrap();
+            let Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Run(orbit),
+                ..
+            }) = Cli::from_arg_matches(&matches).unwrap().command
+            else {
+                panic!("expected orbit run");
+            };
+            let run_matches = matches
+                .subcommand_matches("orbit")
+                .unwrap()
+                .subcommand_matches("run")
+                .unwrap();
+            let rank_zero = orbit.rank_zero_options();
+            assert_eq!(rank_zero.contains(&"--no-advertise".to_owned()), disabled);
+            assert!(!orbit.rank_options(run_matches).contains(&"--no-advertise".to_owned()));
+            assert_eq!(orbit.run_args().no_advertise, disabled);
+            // A saved group's rank-zero options precede the ones a later launch repeats.
+            let mut rank = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+            rank.extend(rank_zero.iter().cloned());
+            rank.extend(rank_zero);
+            let rank: Vec<_> = rank.iter().map(String::as_str).collect();
+            assert_eq!(run(&rank).no_advertise, disabled);
+        }
+    }
+
+    #[test]
     fn served_model_name_accepts_aliases_and_rejects_blank_values() {
         for name in ["my-model", "organization/model", "local model"] {
             let args = run(&[
@@ -2584,6 +2653,50 @@ mod cache_cli_tests {
         assert!(
             Cli::try_parse_from(["flare", "parallax", "--json", "--plain"]).is_err(),
             "--json and --plain must conflict"
+        );
+    }
+
+    #[test]
+    fn rank_options_forward_tensor_parallel() {
+        use clap::{CommandFactory, FromArgMatches};
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--tensor-parallel",
+            "2",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.rank_options(), vec!["--tensor-parallel", "2"]);
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--tensor-parallel",
+                "4",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            run.rank_options(run_matches),
+            vec!["--tensor-parallel", "4"]
         );
     }
 }

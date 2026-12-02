@@ -70,7 +70,6 @@ impl Drop for Lease {
 }
 
 impl Lease {
-    #[cfg(test)]
     pub fn shared(directory: &Path) -> Result<Self, Failure> {
         let file = Self::open(directory)?;
         let lease = Self(file);
@@ -84,6 +83,12 @@ impl Lease {
         let lease = Self(Self::open(directory)?);
         lease.lock(libc::LOCK_EX)?;
         Ok(lease)
+    }
+
+    /// Atomically convert an exclusive lease into a shared lease on the same open file description.
+    pub fn downgrade(self) -> Result<Self, Failure> {
+        self.lock(libc::LOCK_SH)?;
+        Ok(self)
     }
 
     fn open(directory: &Path) -> Result<File, Failure> {
@@ -237,10 +242,11 @@ pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
     let mut removed = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        let hidden = path
-            .file_name()
-            .is_none_or(|name| name.to_string_lossy().starts_with('.'));
-        if !hidden && !pins.contains_key(&path) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let hidden = name.is_none_or(|name| name.starts_with('.'));
+        let managed = name
+            .is_some_and(|name| flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name));
+        if !hidden && !managed && !pins.contains_key(&path) {
             let Some(_lease) = Lease::evict(&path)? else {
                 continue;
             };
@@ -441,10 +447,12 @@ pub fn store_parallel<R: Read>(
             let mut digest = Sha256::new();
             std::io::copy(&mut &output, &mut digest)?;
             if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+                flare_helios::release_page_cache(&output);
                 return Err(format!("{name}: payload digest mismatch").into());
             }
             output.set_permissions(fs::Permissions::from_mode(0o444))?;
         }
+        flare_helios::release_page_cache(&output);
         Ok(())
     })
 }
@@ -549,6 +557,7 @@ fn store_partial(
         }
         fs::set_permissions(partial, fs::Permissions::from_mode(0o444))?;
     }
+    flare_helios::release_page_cache(&output);
     Ok(())
 }
 
@@ -1924,5 +1933,30 @@ mod entry_path_tests {
         assert!(entry(cache, "cores", "../escape/file").is_err());
         assert!(entry(cache, "bin", "nested/tool").is_err());
         assert!(entry(cache, "bin", "tool").is_ok());
+    }
+
+    #[test]
+    fn evict_never_removes_managed_helios_cache_subdirectories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cores");
+        fs::create_dir_all(&root).unwrap();
+        for managed in flare_helios::core::cache::ROOT_DIRECTORIES {
+            let dir = root.join(managed);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("sentinel"), b"keep").unwrap();
+        }
+        let stale = root.join("old-export-123");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("model.safetensors"), b"stale").unwrap();
+
+        let removed = evict(&root, &Pins::default()).unwrap();
+        assert_eq!(removed, vec![stale.clone()]);
+        assert!(!stale.exists());
+        for managed in flare_helios::core::cache::ROOT_DIRECTORIES {
+            assert!(
+                root.join(managed).join("sentinel").is_file(),
+                "managed directory {managed} must survive evict"
+            );
+        }
     }
 }

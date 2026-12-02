@@ -73,7 +73,7 @@ frontend metadata, and resource owners. File-backed embedding tables supply
 checkpoint ranges; generated tokenizer and template assets supply text.
 Heliopause owns CUPTI callbacks, graph introspection, pointer reachability,
 device-to-host transfers, graph and core serialization, asset materialization,
-cubin debug stripping, hashing, compression, signing, conversion, rank payload channels,
+cubin debug stripping and kernel pruning, hashing, compression, signing, conversion, rank payload channels,
 and publication. Ordinary export retains each captured CUDA template and an
 instantiated executable, together with its external CUDA pool and kernel owners.
 This keeps one executable per exported graph resident during preparation.

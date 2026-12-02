@@ -196,15 +196,27 @@ pub fn root(
             return Err("timed out waiting for serving ranks".into());
         }
         match listener.accept() {
-            Ok((mut socket, _)) => {
-                configure(&socket, IO_TIMEOUT)?;
-                let join: Join = read(&mut socket)?;
+            Ok((mut socket, peer_addr)) => {
+                if let Err(error) = configure(&socket, IO_TIMEOUT) {
+                    eprintln!("ignoring rendezvous probe from {peer_addr}: {error}");
+                    continue;
+                }
+                let join: Join = match read(&mut socket) {
+                    Ok(join) => join,
+                    Err(error) => {
+                        eprintln!("ignoring stray rendezvous connection from {peer_addr}: {error}");
+                        continue;
+                    }
+                };
                 if join.version != VERSION
                     || join.rank == 0
                     || join.rank >= world
                     || peers[join.rank].is_some()
                 {
-                    return Err("serving rank has an incompatible protocol, duplicate rank, or invalid rank".into());
+                    return Err(
+                        "serving rank has an incompatible protocol, duplicate rank, or invalid rank"
+                            .into(),
+                    );
                 }
                 endpoints[join.rank] = join.endpoint;
                 configure(&socket, TIMEOUT)?;
@@ -602,13 +614,18 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], Failure> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0u8; 4 << 20];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
+    let result = (|| -> Result<(), Failure> {
+        loop {
+            let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            context.update(&buffer[..read]);
         }
-        context.update(&buffer[..read]);
-    }
+        Ok(())
+    })();
+    flare_helios::release_page_cache(&file);
+    result?;
     Ok(context
         .finish()
         .as_ref()
@@ -627,15 +644,20 @@ fn entry_file_name(plan: &Plan, file: &FileSpec) -> String {
 
 /// Record the state a successful full verification covered. The marker is written beside the
 /// immutable entry and binds the signed envelope, the primary digest, and every file's identity.
-fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+pub(crate) fn write_verified_marker_for(
+    root: &Path,
+    envelope: [u8; 32],
+    export: &str,
+    rank: usize,
+    file_names: &[String],
+) -> Result<(), Failure> {
     let primary_sha256 = hex_bytes(&sha256_file(&root.join("model.safetensors"))?);
-    let mut files = Vec::with_capacity(plan.files.len());
-    for file in &plan.files {
-        let name = entry_file_name(plan, file);
-        let metadata = fs::metadata(root.join(&name)).map_err(|e| e.to_string())?;
+    let mut files = Vec::with_capacity(file_names.len());
+    for name in file_names {
+        let metadata = fs::metadata(root.join(name)).map_err(|e| e.to_string())?;
         let (inode, device) = inode_device(&metadata);
         files.push(VerifiedFile {
-            name,
+            name: name.clone(),
             size: metadata.len(),
             modified_ns: modified_ns(&metadata),
             changed_ns: changed_ns(&metadata),
@@ -643,10 +665,11 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
             device,
         });
     }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
     let marker = VerifiedMarker {
         version: 2,
-        envelope: hex_bytes(&plan.expected_envelope),
-        export: plan.export.clone(),
+        envelope: hex_bytes(&envelope),
+        export: export.to_owned(),
         rank,
         primary_sha256,
         files,
@@ -672,6 +695,15 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
     Ok(())
 }
 
+fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+    let names: Vec<String> = plan
+        .files
+        .iter()
+        .map(|file| entry_file_name(plan, file))
+        .collect();
+    write_verified_marker_for(root, plan.expected_envelope, &plan.export, rank, &names)
+}
+
 /// True when the entry still matches the state its last full verification covered.
 fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
     let Ok(bytes) = fs::read(root.join(VERIFIED_MARKER)) else {
@@ -689,11 +721,21 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
         return false;
     }
     // Cheap identity checks first: a file that was replaced, truncated, or rewritten fails
-    // without reading its contents.
-    for (file, expected) in plan.files.iter().zip(&marker.files) {
-        if entry_file_name(plan, file) != expected.name {
+    // without reading its contents. Match by filename so marker generation order cannot cause
+    // false misses on multi-file cores.
+    let by_name: std::collections::BTreeMap<&str, &VerifiedFile> = marker
+        .files
+        .iter()
+        .map(|file| (file.name.as_str(), file))
+        .collect();
+    if by_name.len() != plan.files.len() {
+        return false;
+    }
+    for file in &plan.files {
+        let name = entry_file_name(plan, file);
+        let Some(expected) = by_name.get(name.as_str()) else {
             return false;
-        }
+        };
         let Ok(metadata) = fs::metadata(root.join(&expected.name)) else {
             return false;
         };
@@ -828,6 +870,7 @@ fn receive_rank(
                     fs::rename(&source, &destination).map_err(|e| e.to_string())?;
                 }
                 let _ = fs::remove_dir_all(staging_dir.join("cores"));
+                let _ = fs::remove_dir_all(staging_dir.join("blobs"));
                 let path = staging_dir.join("model.safetensors");
                 let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
                 verify_plan(&path, plan, rank, Some(&verify))?;
@@ -1084,6 +1127,16 @@ impl Source {
                 for worker in workers {
                     worker.join().map_err(|_| "core source panicked")?;
                 }
+                // Peer shard files are not opened by rank zero's model loader, so release their
+                // Linux page cache here before CUDA initialization and KV cache sizing.
+                let mut seen = std::collections::HashSet::new();
+                for rank_files in &files {
+                    for file in rank_files {
+                        if seen.insert(Arc::as_ptr(file) as usize) {
+                            flare_helios::release_page_cache(file);
+                        }
+                    }
+                }
                 for result in receiver.try_iter() {
                     if let Err(e) = result {
                         error.get_or_insert(e);
@@ -1159,10 +1212,12 @@ fn serve_source(
             return Err("requested bytes are outside the rank's core ranges".into());
         }
         socket.write_all(&cache::range_bytes(&request.ranges).to_le_bytes())?;
-        io::copy(
-            &mut cache::RangeReader::new(&files[rank][request.file], &request.ranges),
-            &mut socket,
-        )?;
+        let file = &files[rank][request.file];
+        let copied = io::copy(&mut cache::RangeReader::new(file, &request.ranges), &mut socket);
+        for &(offset, size) in &request.ranges {
+            flare_helios::release_page_cache_range(file, offset, size);
+        }
+        copied?;
     }
 }
 
@@ -1580,6 +1635,75 @@ mod tests {
         .unwrap();
         assert!(socket.read_exact(&mut [0; 8]).is_err());
         assert!(source.finish().is_err());
+    }
+
+    #[test]
+    fn verified_marker_matches_independent_of_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(root.join("weights/b.safetensors"), b"companion-b").unwrap();
+        fs::write(root.join("weights/a.safetensors"), b"companion-a").unwrap();
+
+        let envelope = [0x42u8; 32];
+        // Write marker with unsorted order (as raw read_dir could produce).
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            1,
+            &[
+                "weights/b.safetensors".into(),
+                "model.safetensors".into(),
+                "weights/a.safetensors".into(),
+            ],
+        )
+        .unwrap();
+
+        let plan = Plan {
+            version: VERSION,
+            rank: 1,
+            export: "exp-order".into(),
+            primary: "orig-primary.safetensors".into(),
+            directory: "exp-order-rank1".into(),
+            files: vec![
+                FileSpec {
+                    name: "orig-primary.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+                FileSpec {
+                    name: "weights/b.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+                FileSpec {
+                    name: "weights/a.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+            ],
+            model: "fixture".into(),
+            platform: "gb10".into(),
+            tensor_parallel: 2,
+            expected_envelope: envelope,
+            publisher: Publisher {
+                name: "Fixture".into(),
+                namespace: "local-development".into(),
+                development: true,
+                public_key: [0; 32],
+            },
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false)
+                .unwrap(),
+            streams: 1,
+            stage_only: false,
+        };
+        assert!(verified_marker_matches(root, &plan, 1));
+
+        // Mutating one companion invalidates the marker.
+        fs::write(root.join("weights/a.safetensors"), b"companion-a-mutated").unwrap();
+        assert!(!verified_marker_matches(root, &plan, 1));
     }
 }
 

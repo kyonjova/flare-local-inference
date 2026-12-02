@@ -1883,6 +1883,22 @@ fn with_allocation_commits<T>(
     })
 }
 
+fn pass_one_skip_numeric(
+    request: &CaptureRequest,
+    allocations: &[Allocation],
+) -> ExportResult<(bool, Vec<(u64, u64)>)> {
+    // Declared captures with a cache persist only semantic objects; the scan
+    // validates reachability outside numeric ranges and records sparse spans,
+    // while owner bytes are downloaded once through the live downloader later.
+    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
+    let skip_numeric = if cache_scan {
+        merge_ranges(request.numeric.clone())
+    } else {
+        super::weight_reuse::numeric_ranges(request, allocations)?
+    };
+    Ok((cache_scan, skip_numeric))
+}
+
 fn allocation_scan_ranges(
     allocation: &Allocation,
     reused_numeric: &[(u64, u64)],
@@ -2136,53 +2152,20 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     let slot = attribute("cuDeviceGetAttribute", 34, b"cuDeviceGetAttribute\0")?;
     let domain = attribute("cuDeviceGetAttribute", 50, b"cuDeviceGetAttribute\0")?;
     let bus_id = std::ffi::CString::new(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))?;
-    let soname = if cfg!(windows) {
-        "nvml.dll"
-    } else {
-        "libnvidia-ml.so.1"
-    };
-    let library = unsafe { Library::new(soname) }
+    let nvml = helios_core::nvml::Nvml::load()
         .map_err(|error| invalid(format!("NVML is required to name an export: {error}")))?;
-    #[repr(C)]
-    struct PciInfo {
-        _bus_id_legacy: [c_char; 16],
-        _domain: c_uint,
-        _bus: c_uint,
-        _device: c_uint,
-        device_id: c_uint,
-        _subsystem_id: c_uint,
-        _bus_id: [c_char; 32],
-    }
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        cuda.check("nvmlInit_v2", init())?;
-        let result = (|| -> ExportResult<Option<String>> {
-            let mut handle: *mut c_void = std::ptr::null_mut();
-            let get = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int>(
-                    b"nvmlDeviceGetHandleByPciBusId_v2\0",
-                )?;
-            cuda.check(
-                "nvmlDeviceGetHandleByPciBusId_v2",
-                get(bus_id.as_ptr(), &mut handle),
-            )?;
-            let mut pci = std::mem::zeroed::<PciInfo>();
-            let get_pci = library
-                .get::<unsafe extern "C" fn(*mut c_void, *mut PciInfo) -> c_int>(
-                    b"nvmlDeviceGetPciInfo_v3\0",
-                )?;
-            cuda.check("nvmlDeviceGetPciInfo_v3", get_pci(handle, &mut pci))?;
-            match helios_core::core::naming::platform_from_pci(pci.device_id) {
-                Some(platform) => Ok(Some(platform.to_string())),
-                None => Err(invalid(format!(
-                    "NVML reports unsupported GPU PCI id {:#010x}",
-                    pci.device_id
-                ))),
-            }
-        })();
-        let _ = shutdown();
-        result
+    let handle = nvml
+        .device_by_pci_bus_id(&bus_id)
+        .map_err(|code| invalid(format!("nvmlDeviceGetHandleByPciBusId_v2: NVML error {code}")))?;
+    let pci = nvml
+        .device_pci_info(handle)
+        .map_err(|code| invalid(format!("nvmlDeviceGetPciInfo_v3: NVML error {code}")))?;
+    match helios_core::core::naming::platform_from_pci(pci.device_id) {
+        Some(platform) => Ok(Some(platform.to_string())),
+        None => Err(invalid(format!(
+            "NVML reports unsupported GPU PCI id {:#010x}",
+            pci.device_id
+        ))),
     }
 }
 
@@ -2281,6 +2264,7 @@ fn resolve_weight_payload(
         Vec<u8>,
         u64,
     )> = Vec::with_capacity(payloads.len());
+    let mut remote_cached: Vec<helios_core::core::schema::wire::PayloadDescriptor> = Vec::new();
     for (is_weight, name, storage, spans) in payloads.drain(..) {
         if let Some(root) = &root {
             let mut download = device_reader
@@ -2288,9 +2272,10 @@ fn resolve_weight_payload(
                 .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
                 .transpose()?;
             let mut cache_reader = RetainedReader::new(&retained, &parts);
-            let Some((object, mapped, length)) = capture_group_into_cache(
+            let Some((captured, mapped, length)) = capture_group_into_cache(
                 root,
                 request.options.no_weights,
+                request.options.remote_cache,
                 is_weight,
                 &name,
                 spans,
@@ -2302,8 +2287,20 @@ fn resolve_weight_payload(
             else {
                 continue;
             };
-            let payload_id = object.id();
-            output.payload_leases.0.push(object);
+            let payload_id = match captured {
+                CapturedGroupPayload::Local(object) => {
+                    let id = object.id();
+                    output.payload_leases.0.push(object);
+                    id
+                }
+                CapturedGroupPayload::Remote(id) => {
+                    remote_cached.push(helios_core::core::schema::wire::PayloadDescriptor {
+                        id: id.as_bytes().to_vec(),
+                        nbytes: length,
+                    });
+                    id
+                }
+            };
             resolved.push((
                 is_weight,
                 name,
@@ -2406,8 +2403,18 @@ fn resolve_weight_payload(
         spans: Vec::new(),
         payload_id: Vec::new(),
     });
-    let cached = reused.as_ref().map(|groups| groups.iter().map(|group|
-        helios_core::core::schema::wire::PayloadDescriptor { id: group.payload_id.clone(), nbytes: group.nbytes }).collect()).unwrap_or_default();
+    let cached = reused
+        .as_ref()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|group| helios_core::core::schema::wire::PayloadDescriptor {
+                    id: group.payload_id.clone(),
+                    nbytes: group.nbytes,
+                })
+                .collect()
+        })
+        .unwrap_or(remote_cached);
     let sources = WeightPayloadSources {
         cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
@@ -2516,25 +2523,32 @@ where
     Ok(())
 }
 
+enum CapturedGroupPayload {
+    Local(helios_core::core::cache::PayloadObject),
+    Remote(helios_core::core::PayloadId),
+}
+
 /// Capture one weight or state group directly into the core cache in a single
 /// source read pass.
 ///
 /// For `--no-weights` weight groups, hashes the source stream once and verifies
-/// the installed cached blob on disk without writing a staging file. For all
-/// other groups, streams non-zero blocks once into the cache's deterministic
-/// companion wrapper, discarding the temporary file on a cache hit and publishing
-/// it directly on a miss.
+/// the installed cached blob on disk without writing a staging file (or returns
+/// only the computed identity when `remote_cache` defers cache verification to
+/// the multi-host coordinator). For all other groups, streams non-zero blocks
+/// once into the cache's deterministic companion wrapper, discarding the
+/// temporary file on a cache hit and publishing it directly on a miss.
 #[allow(clippy::type_complexity)]
 fn capture_group_into_cache<R>(
     root: &helios_core::core::cache::Root,
     no_weights: bool,
+    remote_cache: bool,
     is_weight: bool,
     name: &str,
     spans: &[weight_payload::PayloadSpan],
     read_into: &mut R,
 ) -> ExportResult<
     Option<(
-        helios_core::core::cache::PayloadObject,
+        CapturedGroupPayload,
         Vec<WeightPayloadSourceSpan>,
         u64,
     )>,
@@ -2552,11 +2566,6 @@ where
             // catalog entry; `no_weights` must not look for an empty object.
             return Ok(None);
         }
-        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
-            invalid(format!(
-                "no-weights export is missing cached payload {payload_id} (group {name})"
-            ))
-        })?;
         let mapped = blocks
             .into_iter()
             .map(|(allocation, destination_offset, source_offset, nbytes)| {
@@ -2568,7 +2577,23 @@ where
                 }
             })
             .collect();
-        return Ok(Some((object, mapped, length)));
+        if remote_cache {
+            return Ok(Some((
+                CapturedGroupPayload::Remote(payload_id),
+                mapped,
+                length,
+            )));
+        }
+        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
+            invalid(format!(
+                "no-weights export is missing cached payload {payload_id} (group {name})"
+            ))
+        })?;
+        return Ok(Some((
+            CapturedGroupPayload::Local(object),
+            mapped,
+            length,
+        )));
     }
 
     let mut mapped = Vec::new();
@@ -2609,7 +2634,11 @@ where
             "streamed payload length {length} differs from recorded span total {total} (group {name})"
         )));
     }
-    Ok(Some((object, mapped, length)))
+    Ok(Some((
+        CapturedGroupPayload::Local(object),
+        mapped,
+        length,
+    )))
 }
 
 /// Sequential reader over the same blocks, used by tests to cross-check block streams.
@@ -3296,13 +3325,19 @@ pub(crate) fn capture_rank(
     let mut downloader = Downloader::new(&cuda)?;
     for (index, (name, image)) in modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
-        let exported = cubin::strip_debug(&image)?;
+        let keep_functions: BTreeSet<&str> = output.index.ranks[0]
+            .functions
+            .iter()
+            .filter(|f| f.module == name)
+            .map(|f| f.symbol.as_str())
+            .collect();
+        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), exported)?;
+        fs::write(stage.path.join(&file), &exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&image)?.is_empty() {
+            if !cubin::global_symbols(&exported)?.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
@@ -3323,7 +3358,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&image)? {
+        for symbol in cubin::global_symbols(&exported)? {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -3414,11 +3449,7 @@ pub(crate) fn capture_rank(
     let storage_download_start = downloader.downloaded;
     let mut scanned = 0u64;
     let mut stored_bytes = 0u64;
-    // Declared captures with a cache persist only semantic objects; the scan
-    // validates reachability and records sparse spans, and owner bytes are read
-    // through the live downloader later.
-    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
-    let reused_numeric = super::weight_reuse::numeric_ranges(request, &allocations)?;
+    let (cache_scan, skip_numeric) = pass_one_skip_numeric(request, &allocations)?;
     let budget = super::io::IoBudget::for_capture(local_ranks)?;
     let store = if cache_scan {
         None
@@ -3452,9 +3483,9 @@ pub(crate) fn capture_rank(
                     &mut reach,
                     if cache_scan { None } else { store.as_ref() },
                     commits,
-                    request.options.no_weights,
+                    request.options.no_weights && !request.options.remote_cache,
                     !cache_scan,
-                    &reused_numeric,
+                    &skip_numeric,
                     &storage_phase,
                     &mut scanned,
                 )?;
@@ -5204,8 +5235,9 @@ mod tests {
         // 1. Cold miss: reads each of the 3 blocks exactly once (3 reads, not 6).
         let miss_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &miss_reads);
-        let (object, mapped, length) = capture_group_into_cache(
+        let (captured, mapped, length) = capture_group_into_cache(
             &root,
+            false,
             false,
             true,
             "layer-000",
@@ -5213,6 +5245,9 @@ mod tests {
             &mut reader,
         )?
         .expect("non-empty weight group must publish");
+        let CapturedGroupPayload::Local(object) = captured else {
+            panic!("cold miss must produce a local cached object");
+        };
         assert_eq!(miss_reads.get(), 3, "cold miss must read source in one pass");
         assert_eq!(object.id(), expected_id);
         assert_eq!(length, (2 * block) as u64);
@@ -5225,8 +5260,9 @@ mod tests {
         // 2. Warm hit: reads each block once and returns the verified cached object.
         let hit_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &hit_reads);
-        let (hit_object, hit_mapped, hit_length) = capture_group_into_cache(
+        let (captured, hit_mapped, hit_length) = capture_group_into_cache(
             &root,
+            false,
             false,
             true,
             "layer-000",
@@ -5234,6 +5270,9 @@ mod tests {
             &mut reader,
         )?
         .expect("warm hit must return cached object");
+        let CapturedGroupPayload::Local(hit_object) = captured else {
+            panic!("warm hit must produce a local cached object");
+        };
         assert_eq!(hit_reads.get(), 3, "warm hit must read source in one pass");
         assert_eq!(hit_object.id(), expected_id);
         assert_eq!(hit_length, length);
@@ -5243,15 +5282,19 @@ mod tests {
         let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
         let no_weights_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &no_weights_reads);
-        let (nw_object, nw_mapped, nw_length) = capture_group_into_cache(
+        let (captured, nw_mapped, nw_length) = capture_group_into_cache(
             &root,
             true,
+            false,
             true,
             "layer-000",
             &spans,
             &mut reader,
         )?
         .expect("no-weights hit must return verified cached object");
+        let CapturedGroupPayload::Local(nw_object) = captured else {
+            panic!("local no-weights hit must produce a local cached object");
+        };
         assert_eq!(
             no_weights_reads.get(),
             3,
@@ -5279,6 +5322,7 @@ mod tests {
         let err = match capture_group_into_cache(
             &root,
             true,
+            false,
             true,
             "layer-000",
             &spans,
@@ -5294,20 +5338,97 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        // 4b. Remote peer `--no-weights` hashes in one pass on a completely cold/empty local cache
+        // without requiring a local blob or writing anything to staging.
+        let cold_peer_temp = tempfile::tempdir()?;
+        let cold_peer_root = helios_core::core::cache::Root::open(cold_peer_temp.path())?;
+        let remote_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &remote_reads);
+        let (remote_captured, remote_mapped, remote_length) = capture_group_into_cache(
+            &cold_peer_root,
+            true,
+            true,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("remote no-weights peer must return hashed identity");
+        let CapturedGroupPayload::Remote(remote_id) = remote_captured else {
+            panic!("remote no-weights peer must defer cache lookup to coordinator");
+        };
+        assert_eq!(remote_reads.get(), 3);
+        assert_eq!(remote_length, length);
+        assert_eq!(remote_mapped.len(), 2);
+        assert_ne!(remote_id, expected_id);
+        assert!(cold_peer_root.payload(remote_id)?.is_none());
+        let blob_files = fs::read_dir(cold_peer_root.path().join("blobs"))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+            .count();
+        assert_eq!(blob_files, 0);
+
         // 5. `--no-weights` for initial-state (`is_weight == false`) publishes in one pass.
         let state_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&missing_backing, &state_reads);
-        let (state_object, _, _) = capture_group_into_cache(
+        let (state_captured, _, _) = capture_group_into_cache(
             &root,
             true,
+            false,
             false,
             "initial-state",
             &spans,
             &mut reader,
         )?
         .expect("state group under no-weights must publish");
+        let CapturedGroupPayload::Local(state_object) = state_captured else {
+            panic!("initial-state must publish a local object");
+        };
         assert_eq!(state_reads.get(), 3);
         assert_ne!(state_object.id(), expected_id);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_scan_skips_numeric_ranges_in_pass_one_without_dropping_data_spans() -> ExportResult<()>
+    {
+        let allocation: Allocation = serde_json::from_value(serde_json::json!({
+            "name": "weights",
+            "address": 0x10_0000u64,
+            "nbytes": 0x4000u64,
+            "memory": "device",
+            "initialize": "snapshot",
+            "preserve_address": true
+        }))?;
+        let mut request: CaptureRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/out.flare",
+            "context": 0,
+            "graphs": [],
+            "allocations": [],
+            "numeric": [[0x10_1000u64, 0x10_3000u64], [0x10_2800u64, 0x10_3800u64]],
+            "execution": null,
+            "server": null,
+            "rebuild_weights": null,
+            "weight_payload": {"views": []},
+            "core_data": null,
+            "options": {"cache": "/tmp/cache"}
+        }))?;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(cache_scan);
+        assert_eq!(skip_numeric, vec![(0x10_1000, 0x10_3800)]);
+
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0x0, 0x1000), (0x3800, 0x800)]);
+        assert_eq!(reused, vec![(0x1000, 0x2800)]);
+
+        // Without a cache, Pass 1 must scan the full allocation (no reuse_weights).
+        request.options.cache = None;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(!cache_scan);
+        assert!(skip_numeric.is_empty());
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0, 0x4000)]);
+        assert!(reused.is_empty());
         Ok(())
     }
 }
