@@ -155,6 +155,9 @@ pub struct RequestSpec {
     /// request decodes. When pages run out the scheduler may preempt such a request:
     /// it finishes through its terminal checkpoint and the runtime readmits its history.
     pub growable_output: bool,
+    /// Retain the last eligible interior message boundary as the conversation anchor
+    /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split.
+    pub preserve_message_anchor: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,6 +228,7 @@ pub struct LiveRequest {
     pub generated_tokens: u32,
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
+    pub preserve_message_anchor: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -628,7 +632,7 @@ struct Ticket {
     pages: Vec<PageId>,
     snapshot: SnapshotId,
     history: PrefixHistory,
-    waiters: Vec<RequestHandle>,
+    waiters: Vec<(RequestHandle, bool)>,
     demand_epoch: u64,
     role: RetentionRole,
 }
@@ -659,6 +663,7 @@ pub struct RequestScheduler {
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
+    terminal_prefill_window: usize,
     scored_prefill_catalog: Vec<usize>,
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
@@ -753,6 +758,7 @@ impl RequestScheduler {
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
+            terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             forecasts,
@@ -803,6 +809,7 @@ impl RequestScheduler {
             );
         }
         self.prefill_catalog = catalog;
+        self.recompute_terminal_prefill_window();
         Ok(())
     }
 
@@ -837,7 +844,21 @@ impl RequestScheduler {
             );
         }
         self.terminal_prefill_catalog = catalog;
+        self.recompute_terminal_prefill_window();
         Ok(())
+    }
+
+    fn recompute_terminal_prefill_window(&mut self) {
+        self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
+            0
+        } else {
+            self.prefill_catalog
+                .iter()
+                .copied()
+                .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
+                .max()
+                .unwrap_or(0)
+        };
     }
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
@@ -845,15 +866,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
-        if self.terminal_prefill_catalog.is_empty() {
-            return 0;
-        }
-        self.prefill_catalog
-            .iter()
-            .copied()
-            .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
-            .max()
-            .unwrap_or(0)
+        self.terminal_prefill_window
     }
 
     pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
@@ -890,7 +903,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill && needs_terminal {
+            return if request.deferred_prefill {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -946,6 +959,70 @@ impl RequestScheduler {
         self.terminal_prefill_catalog
             .binary_search(&smallest_fit)
             .is_ok()
+    }
+
+    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`.
+    /// Terminal-capable `Prefill` shapes absent from `terminal_prefill_catalog` remain legal
+    /// when `!request.deferred_prefill`, alongside terminal-catalog chunks that stop before
+    /// the tail-protection window and `next_stop`.
+    pub(super) fn prefill_must_complete_terminally_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if !self.prefill_requires_terminal_completion_from(request, start, cut) {
+            return false;
+        }
+        let catalog = if request.deferred_prefill {
+            &self.terminal_prefill_catalog
+        } else {
+            &self.prefill_catalog
+        };
+        let limit = if request.deferred_prefill { 0 } else { self.terminal_prefill_window };
+        for &capacity in catalog {
+            let work = self.prefill_work_from(request, start, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            if self.resolve_prefill_kind_from(request, start, capacity, work, cut)
+                == GraphKind::Prefill
+            {
+                return false;
+            }
+            if capacity >= limit {
+                return true;
+            }
+        }
+        true
+    }
+
+    pub(super) fn has_active_age_priced_stream(&self) -> bool {
+        self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+            if policy::terminal_cleanup(r) {
+                self.policy.terminal_age_price > 0.0
+            } else {
+                self.policy.decode_age_price > 0.0
+                    && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+            }
+        })
+    }
+
+    pub(super) fn prefill_requires_terminal_completion_for_age(
+        &self,
+        request: &LiveRequest,
+        cut: Option<usize>,
+        age_price: f64,
+    ) -> bool {
+        if age_price > 0.0 {
+            self.prefill_must_complete_terminally_from(
+                request,
+                Self::prefill_cursor(request),
+                cut,
+            )
+        } else {
+            self.prefill_requires_terminal_completion(request, cut)
+        }
     }
 
     pub fn snapshot_slot(&self, snapshot: SnapshotId) -> StateSlotId {
@@ -1112,6 +1189,9 @@ impl RequestScheduler {
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        if self.has_active_age_priced_stream() {
+            return true;
+        }
         if plan
             .checkpoint_plans
             .iter()
@@ -1679,6 +1759,7 @@ impl RequestScheduler {
             slot: slot as u32,
             generation,
         };
+        let fresh_admission = accounting.is_none();
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
@@ -1695,7 +1776,7 @@ impl RequestScheduler {
                         pages: pages.clone(),
                         snapshot,
                         history: history.clone(),
-                        waiters: vec![handle],
+                        waiters: vec![(handle, fresh_admission)],
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                     },
@@ -1710,7 +1791,7 @@ impl RequestScheduler {
                     .get_mut(&inbound.key)
                     .unwrap()
                     .waiters
-                    .push(handle);
+                    .push((handle, fresh_admission));
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -1735,7 +1816,13 @@ impl RequestScheduler {
         };
         checkpoints.clear_reservations();
         let demand_epoch = checkpoints.demand_epoch;
-        if let Some(id) = lookup.checkpoint { self.cache.touch(id, demand_epoch)?; }
+        if let Some(id) = lookup.checkpoint {
+            if fresh_admission {
+                self.cache.touch_hit(id, demand_epoch)?;
+            } else {
+                self.cache.touch(id, demand_epoch)?;
+            }
+        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -1762,6 +1849,7 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
+            preserve_message_anchor: spec.preserve_message_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -1853,7 +1941,14 @@ impl RequestScheduler {
             },
             ready_after: self.completed,
         };
-        let result = match self.cache.publish_with_retention(&ticket.history, &proposal, ticket.role, ticket.demand_epoch) {
+        let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
+        let result = match self.cache.publish_with_retention_with_hit(
+            &ticket.history,
+            &proposal,
+            ticket.role,
+            ticket.demand_epoch,
+            has_fresh_waiter,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 self.fail_ticket(ticket)?;
@@ -1874,18 +1969,23 @@ impl RequestScheduler {
         if !ready {
             // The checkpoint becomes ready at a later fence; the waiters are
             // re-admitted rather than left waiting without a ticket.
-            for handle in &ticket.waiters {
-                self.retire(*handle, false)?;
+            for &(handle, _) in &ticket.waiters {
+                self.retire(handle, false)?;
             }
-            return Ok(ticket.waiters);
+            return Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect());
         }
         if matches!(result, PublishResult::Created { .. }) {
             self.stats.snapshot_publications += 1;
+            if has_fresh_waiter {
+                self.cache.touch_hit(id, ticket.demand_epoch)?;
+            } else {
+                self.cache.touch(id, ticket.demand_epoch)?;
+            }
         }
         self.record_publication(id);
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
-        for handle in ticket.waiters {
+        for (handle, _) in ticket.waiters {
             self.request(handle)?;
             self.cache.pin(id)?;
             let request = self.request_mut(handle)?;
@@ -1907,10 +2007,10 @@ impl RequestScheduler {
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
         }
-        for handle in &ticket.waiters {
-            self.retire(*handle, false)?;
+        for &(handle, _) in &ticket.waiters {
+            self.retire(handle, false)?;
         }
-        Ok(ticket.waiters)
+        Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect())
     }
 
     /// Queue GPU-ready checkpoint notifications for an attached host store.
@@ -3083,7 +3183,7 @@ impl RequestScheduler {
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
         if self.request(handle)?.phase == RequestPhase::Inbound {
             for ticket in self.tickets.values_mut() {
-                ticket.waiters.retain(|waiter| *waiter != handle);
+                ticket.waiters.retain(|(waiter, _)| *waiter != handle);
             }
         }
         let request = self.request(handle)?;

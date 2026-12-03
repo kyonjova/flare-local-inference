@@ -21,6 +21,8 @@ mod pipeline;
 #[cfg(feature = "server")]
 mod recipient;
 #[cfg(feature = "server")]
+mod tagged_json;
+#[cfg(feature = "server")]
 pub(crate) mod tml;
 pub mod tagged;
 #[cfg(feature = "server")]

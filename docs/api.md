@@ -254,9 +254,12 @@ over `max_body_bytes` returns 413 (`request_too_large`); an unknown
 `Content-Encoding` returns 415; exhausted HTTP admission slots return 429
 (`rate_limit_error`); and a full model request queue, paused admission, or an
 unavailable runtime return 503. Execution and output-validation failures
-return 500. 5xx errors use `server_error`, or `api_error` on Messages.
-Responses for requests that reach model submission carry an `x-request-id`
-header.
+return 500. 5xx errors use `server_error`, or `api_error` on Messages. On Chat
+Completions, Completions, and Responses, typed HTTP 400 rejections set
+`error.code` to `context_length_exceeded`, `unsupported_feature`,
+`invalid_grammar`, or `invalid_image` while keeping `error.type` as
+`invalid_request_error`. Responses for requests that reach model submission
+carry an `x-request-id` header.
 
 Streaming requests return HTTP 200 and SSE headers after frontend validation and
 bounded enqueue, without waiting for GPU admission or prefill. Admission failures
@@ -584,17 +587,19 @@ cannot grow past page capacity also reports the limit reason before the
 declared limit is reached.
 
 A reasoning delimiter that the tokenizer encodes as one token, such as
-`<think>`, `</think>`, `</mm:think>`, or Gemma 4's `<channel|>`, opens or
-closes reasoning only when the model generates that token. When a model writes
-the same text in ordinary pieces, for example while explaining a chat template,
-the text remains reasoning or answer text. Delimiters that span several tokens,
-such as Gemma 4's `<|channel>thought`, are matched as text, as are DeepSeek's
-delimiters, which the official parser recognizes. Structured-output grammars
-follow the same rule: they end reasoning only at the delimiter token. A
-structured answer may contain the delimiter token, which it returns as text. If
-a model ever writes its real closing delimiter in ordinary pieces, the rest of
-its output remains reasoning. Under a structured-output grammar, reasoning then
-cannot end, so the request runs to its token limit without an answer.
+`<think>`, `</think>`, `</mm:think>`, Gemma 4's `<channel|>`, or a
+contract-defined think-tag delimiter, opens or closes reasoning only when the
+model generates that token. When a model writes the same text in ordinary
+pieces, for example while explaining a chat template, the text remains
+reasoning or answer text. Delimiters that span several tokens, such as
+Gemma 4's `<|channel>thought` or multi-token contract think-tag delimiters, are
+matched as text, as are DeepSeek's delimiters, which the official parser
+recognizes. Structured-output grammars follow the same rule: they end reasoning
+only at the delimiter token. A structured answer may contain the delimiter
+token, which it returns as text. If a model ever writes its real closing
+delimiter in ordinary pieces, the rest of its output remains reasoning. Under a
+structured-output grammar, reasoning then cannot end, so the request runs to
+its token limit without an answer.
 
 Qwen treats `<tool_call>` as an implicit end to reasoning. Function-tag calls
 complete at `</function>` and accept omitted outer tool tags in answer content.
@@ -605,8 +610,15 @@ call written in prose, inline or on its own lines, still parses as a call and
 ends reasoning. A tag still undecided when generation ends is parsed as an
 incomplete call. GLM's `<tool_call>` likewise starts a call only when followed
 by a function name and an `<arg_key>` or `</tool_call>` tag.
-Gemma 4's `<|tool_call>` opener and MiniMax's namespace-prefixed opener always
-start a call; they do not take part in this check. DeepSeek
+Gemma 4's `<|tool_call>` opener, MiniMax's namespace-prefixed opener, and
+tagged JSON (`TAGGED_JSON`) contract-defined openers always start a call; they
+do not take part in this check. Tagged JSON expects a JSON object body
+`{"name": "...", "arguments": ...}` between its declared open and close
+delimiters (with `arguments` as a JSON object, a JSON-encoded object string,
+`null`, or omitted as `{}`), and occurrences of the closing delimiter inside
+JSON string literals remain part of the body. Strict function tool schemas
+(`strict: true`) are not supported for tagged JSON tool calls, though
+`response_format` JSON schemas remain supported. DeepSeek
 DSML and XTML are parsed by their own parsers rather than this path.
 A missing `</parameter>` is closed by the next parameter or function boundary.
 When a non-strict tagged call omits its closing wrapper tag at natural
@@ -615,9 +627,10 @@ self-delimited with no trailing non-whitespace: GLM requires at least one closed
 `<arg_key>...</arg_key><arg_value>...</arg_value>` pair without `</tool_call>`,
 function-tag parsers require at least one closed `<parameter=...>...</parameter>`
 without `</function>` (also accepted when closed by `</tool_call>`), Gemma 4
-requires a balanced `{...}` argument object without `<tool_call|>`, and MiniMax
+requires a balanced `{...}` argument object without `<tool_call|>`, MiniMax
 XML requires at least one closed parameter element without `</invoke>` (also
-accepted when closed by `</tool_call>`). Bare headers without a closing argument
+accepted when closed by `</tool_call>`), and tagged JSON requires a complete
+tool-call JSON object with no unclosed JSON string. Bare headers without a closing argument
 delimiter, undecided openers, unclosed arguments, strict calls missing their
 wire closer, and calls cut off by output limits or stop sequences are never
 recovered.
