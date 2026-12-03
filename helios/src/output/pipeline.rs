@@ -50,7 +50,6 @@ pub enum OutputPipeline {
     Recipient(super::recipient::RecipientOutput),
     Tml(super::tml::TmlOutput),
     MiniMaxXml(TaggedOutput<super::minimax_xml::MiniMaxXml>),
-    ErnieXml(TaggedOutput<super::ernie_xml::ErnieXml>),
     GemmaCall(TaggedOutput<super::gemma_call::GemmaCall>),
     TaggedJson(TaggedOutput<super::tagged_json::TaggedJson>),
     Text(TaggedOutput<PlainText>),
@@ -82,7 +81,6 @@ macro_rules! dispatch {
             OutputPipeline::Recipient($parser) => $body,
             OutputPipeline::Tml($parser) => $body,
             OutputPipeline::MiniMaxXml($parser) => $body,
-            OutputPipeline::ErnieXml($parser) => $body,
             OutputPipeline::GemmaCall($parser) => $body,
             OutputPipeline::TaggedJson($parser) => $body,
             OutputPipeline::Text($parser) => $body,
@@ -123,9 +121,6 @@ impl OutputPipeline {
             Some((ToolParserKind::MiniMaxXml, _, _)) => Self::MiniMaxXml(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
-            Some((ToolParserKind::ErnieXml, _, _)) => Self::ErnieXml(
-                TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
-            ),
             Some((ToolParserKind::GemmaCall, _, _)) => Self::GemmaCall(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
@@ -153,7 +148,6 @@ impl OutputPipeline {
                 | ToolParserKind::QwenCoder
                 | ToolParserKind::GlmArgumentTags
                 | ToolParserKind::MiniMaxXml
-                | ToolParserKind::ErnieXml
                 | ToolParserKind::GemmaCall
                 | ToolParserKind::TaggedJson,
             )
@@ -171,7 +165,6 @@ impl OutputPipeline {
             | ToolParserKind::GlmArgumentTags
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
-            | ToolParserKind::ErnieXml
             | ToolParserKind::GemmaCall
             | ToolParserKind::TaggedJson => &[],
         }
@@ -203,7 +196,6 @@ impl OutputPipeline {
                 ]
                 .concat(),
                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
-                ToolParserKind::ErnieXml => dialect::<super::ernie_xml::ErnieXml>(),
                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
                 ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
                 ToolParserKind::Dsml => super::dsml::CONTROL_MARKERS.to_vec(),
@@ -268,9 +260,6 @@ impl OutputPipeline {
             }),
             Some((ToolParserKind::MiniMaxXml, _, _)) => {
                 TaggedOutput::<super::minimax_xml::MiniMaxXml>::grammar_envelope(&config.content)
-            }
-            Some((ToolParserKind::ErnieXml, _, _)) => {
-                TaggedOutput::<super::ernie_xml::ErnieXml>::grammar_envelope(&config.content)
             }
             Some((ToolParserKind::GemmaCall, _, _)) => {
                 TaggedOutput::<super::gemma_call::GemmaCall>::grammar_envelope(&config.content)

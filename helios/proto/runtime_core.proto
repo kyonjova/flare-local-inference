@@ -463,7 +463,6 @@ enum ToolParserKind {
   ATEM = 7;
   TML_JSON = 8;
   TAGGED_JSON = 9;
-  ERNIE_XML = 10;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -473,7 +472,6 @@ enum ReasoningParserKind {
   CHANNEL_THOUGHT = 4;
   RECIPIENT_HEADERS = 5;
   CONTENT_HEADERS = 6;
-  ERNIE_THINK = 7;
 }
 enum ImagePreparationKind {
   IMAGE_PREPARATION_UNSPECIFIED = 0;
