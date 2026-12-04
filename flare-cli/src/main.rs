@@ -655,7 +655,10 @@ fn serve(
             peers,
         )
     } {
-        Ok(server) => server,
+        Ok(server) => {
+            server.attach_async_transfers(owner.async_transfer_handles());
+            server
+        }
         Err(error) => {
             if !error.drained {
                 std::mem::forget(transport);
