@@ -111,20 +111,30 @@ execution. Each `PersistentWorker` carries:
   without GPU synchronization and drains active telemetry readers before
   unmapping allocations during teardown.
 
-`NativeResources` retains the device's primary CUDA context, partitions SMs
-through `cuDevSmResourceSplit` into explicit structured worker and compute
-green contexts (preserving co-scheduled SM alignment on the compute partition),
-applies the core's recorded CUDA context limits and cache configuration to the
-primary context and both green contexts, and loads all modules and instantiates
-and uploads every graph executable under its partition's green context and
-non-blocking stream (clamping cooperative launch grids to that partition's SM
-count) before the persistent worker starts. Serving and copy streams open on
-the compute green context obtained through `cuCtxFromGreenCtx`, while the
-worker graph launches once on a dedicated non-blocking stream created inside
-the worker green context after startup tuning finishes
-(`GraphExecutor::finish_startup` or `NativeResources::start_persistent_worker`).
-Launch is idempotent and zeroes the stop flag with release semantics before
-invoking `cuGraphLaunch`.
+`NativeResources` retains the device's primary CUDA context whenever a core
+declares a persistent worker or GPU prefix-cache compression is enabled. It
+partitions SMs through `cuDevSmResourceSplit` (or `cuDevSmResourceSplitByCount`
+on CUDA 13.0 drivers that do not export `cuDevSmResourceSplit`, placing compute
+in `result[0]` and splitting three-way remainders via a temporary green context)
+into disjoint green contexts: 2-way `(worker, compute)` for persistent-worker
+cores without GPU compression, 2-way `(codec, compute)` for non-worker cores
+with GPU compression, or 3-way `(worker, codec, compute)` when both are enabled.
+The compute partition preserves driver-reported co-scheduled SM alignment and
+satisfies the maximum `min_compute_sms` and `max_cluster_size` declared across
+non-worker graphs in the rank bundle (`0` means unspecified for backward
+compatibility with older cores). Helios applies the core's recorded CUDA context limits and cache
+configuration to the primary context and every active green context, loads all
+modules, and instantiates and uploads every graph executable under its
+partition's green context and non-blocking stream—clamping cooperative launch
+grids to that partition's SM count and validating kernel cluster dimensions
+against the partition's SM count and co-scheduled alignment—before any
+persistent worker starts. Serving and copy streams open on the compute green
+context obtained through `cuCtxFromGreenCtx`, GPU KV-codec streams open on the
+codec green context, and the worker graph launches once on a dedicated
+non-blocking stream created inside the worker green context after startup
+tuning finishes (`GraphExecutor::finish_startup` or
+`NativeResources::start_persistent_worker`). Launch is idempotent and zeroes
+the stop flag with release semantics before invoking `cuGraphLaunch`.
 
 During shutdown, `GraphExecutor::close` drains the compute and copy streams
 first, then signals `1u32` (release) to the stop flag and polls `cuStreamQuery`
@@ -135,7 +145,7 @@ CUDA driver error, shutdown returns `ExecutionError::Drain` and marks the
 worker `WorkerState::FailedDrain`. Resource teardown stops any still-running
 worker, synchronizes the primary context, destroys worker and compute streams
 only after context synchronization succeeds, destroys executables, modules, and
-mappings, and destroys both green contexts before releasing virtual-address
+mappings, and destroys all created green contexts before releasing virtual-address
 reservations and the primary context. A failed worker drain follows the
 standard failed-drain invariant: the driver and GPU resources remain retained
 until process exit.
@@ -177,11 +187,13 @@ Each `AsyncTransfer` entry declares:
   completion words.
 - `device_completions` (optional): 8-byte-aligned `Reference` inside a fixed
   `Memory::Device` allocation holding `completion_slots` 64-bit completion
-  words written in stream order by `cuStreamWriteValue64_v2` (when device
-  attribute `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is
-  supported) after Copy Engine DMA completes.
+  words written in stream order on the channel's single Copy Engine stream by
+  `cuStreamWriteValue64_v2` (when device attribute
+  `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is supported) after
+  Copy Engine DMA completes, with monotonic `fetch_max` host completion mirrors
+  so deferred DMA mirrors cannot regress reused completion slots.
 - `max_host_pool_bytes`: optional ceiling on the channel's pinned host pool
-  (`0` allows up to the runtime `--pool-ram-memory` budget).
+  (`0` disables the host pool).
 - `alignment`: power-of-two direct-I/O and offset alignment (`>= 4096`).
 
 Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
@@ -190,13 +202,24 @@ Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
 `CANCEL_EPOCH` (`4`). Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM`
 (`2`) feed a preemptible host queue with bounded background I/O and DMA depth;
 `CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
-from older epochs while preserving `DEMAND`. Helios starts prepared channels
-before launching `Execution.tuning_graphs` so startup tuning kernels can read
-`device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and partition or
-pre-warm pools. Teardown drains serving streams, cancels queued background
-transfers, drains in-flight storage I/O and the Copy Engine stream within a
-bounded timeout, and retains pinned host memory and CUDA handles until process
-exit if drain is not confirmed.
+from older epochs while preserving `DEMAND`. Caller-supplied `signal_value`
+cookies occupy the lower 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
+(`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
+(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure` or `CudaFailure`
+instead of the requested success value. Helios waits for each channel worker to
+bind its CUDA context, create its event pool, and publish
+`ControlHeader.worker_state = Running` before launching
+`Execution.tuning_graphs` so startup tuning kernels read populated
+`device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and observe a
+live channel. Cores that combine `Execution.async_transfers` with graphs
+containing Copy Engine `Memory::Peer` copy nodes are rejected at load time,
+because in-graph demand waits cannot serialize behind `CopyEngineGate` without
+deadlocking the Copy Engine. Teardown drains serving streams, cancels queued
+background transfers, drains in-flight storage I/O (bounded by a kernel timespec
+on `io_uring`) and the Copy Engine stream within a bounded timeout, invalidates
+mapped-host control telemetry before unmapping allocations, and retains pinned
+host memory, storage handles, and CUDA handles until process exit if drain is
+not confirmed.
 
 Helios implements no model-specific routing, eviction, prefetch policy, or
 cache directory layout inside `AsyncTransfer`; captured graphs own all slot
@@ -215,8 +238,11 @@ runtime validates graph operations, buffer geometry, and storage dependencies.
 zero value resolves to eight tokens; a positive value is the token capacity T.
 All ranks use the same resolved value. Completion records have 16 metadata fields
 and T token fields. Generation logprobs have T token positions, and optional
-survival outputs have T−1 positions. Proposal-confidence buffers may have
-one through T−1 positions and must cover each graph’s confidence width. Cores
+survival outputs have T−1 positions. Proposal-confidence buffers
+(`proposal_confidence`) are contiguous `float32` storage with shape
+`[2, request_capacity, draft_capacity]`, indexed by completion frame, submission
+row (sized to `request_capacity = Execution.max_active.next_power_of_two()`),
+and draft depth `1..=T−1`, covering each graph’s confidence width. Cores
 with T=1 omit these zero-depth outputs. Graph verification widths cannot exceed T; model
 and operator limits may be smaller. Continuation-state geometry is independent
 of completion token capacity.
@@ -501,13 +527,21 @@ The index is limited to 128 MiB. The `ModelIndex` includes:
 - Allocations with packed payload spans, or runtime sizing by continuation rows
   and KV pages with fixed virtual bases and maximum virtual extents.
 - Modules, globals, function symbols, parameter sizes, and function attributes.
-- Graph declarations, function dependencies, and graph-body resource spans.
+- Graph declarations, function dependencies, per-graph `min_compute_sms` and
+  `max_cluster_size` SM-budget bounds, and graph-body resource spans.
 - Serving configuration, typed sampling and frontend settings, and tokenizer/chat-template resource spans.
 - Offloaded Engram geometry, encoding, table spans, compact input names, and
   named external event waits.
 
 Native manifests with Engram tables carry a shared host reader and rank-local
 readiness events. Each table has two pinned payload frames and ready flags.
+Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows without a
+scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
+`global_scale == 0`). Tables with `EngramHash.Method.IDENTITY` use one lookup
+head (`heads = 1`), empty `token_map` and hash arrays, `compressed_vocabulary == rows`,
+and GPU request delivery (`request_buffer`): captured code publishes one `int64`
+row ID per token in `[0, stored_rows)` (converting to partition-local indices
+when sharded) or `-1` for inactive slots; out-of-range row IDs fail gathering.
 Each rank queues its readiness wait, compact H2D copies, and event record before
 launching the consumer. Transfer N+1 waits for the compute-stream start event
 following graph N, protecting reusable device scratch. A host frame is reusable

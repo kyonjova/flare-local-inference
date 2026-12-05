@@ -64,16 +64,18 @@ class CoreStorage:
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
-            # Jetson Orin (GA10B) exposes a 128 GiB CUDA VMM address window (below 0x20_0000_0000).
-            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB) so external library allocations lie in
-            # the 36 GiB [0x9_0000_0000, 0x12_0000_0000) band below DEVICE_BASE (72 GiB), above
-            # cuRAND precalc_xorwow_offset_matrix 64-bit words in [0x3_0000_0000, 0x3_0300_0000].
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
+            # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
+            # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
+            # allocations and [40 GiB, 48 GiB) for host VMM reservations.
             self.EXTERNAL_FLOOR = 0x900000000
-            self.DEVICE_BASE = 0x1200000000
+            self.DEVICE_BASE = 0x0c00000000
             self.RESERVATION_BYTES = 48 << 30
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
         self._retention_pool = None
+        self._warmup_pool = None
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -94,16 +96,19 @@ class CoreStorage:
         self.library.flare_core_error.restype = C.c_char_p
         self.library.flare_core_snapshot.restype = C.c_void_p
         self.library.flare_core_initialize_window.argtypes = [
-            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64]
-        if self.library.flare_core_initialize_window(rank, world, device, *window):
+            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64, C.c_uint64]
+        if self.library.flare_core_initialize_window(rank, world, device, *window, self.EXTERNAL_FLOOR):
             raise self.error or RuntimeError("cannot initialize native core allocator")
         layout = self._snapshot()
         self.granularity = layout["granularity"]
         gpudirect = C.c_int()
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
         self.gpudirect = bool(gpudirect.value) and not self.integrated
+        self._host_vmm = bool(layout["host_vmm"])
+        self._host_reserved = bool(layout["host_reserved"])
+        self._host_error = layout["host_error"]
         self.HOST_BASE = layout["host_base"]
-        self.HOST_RESERVATION_BYTES = layout.get("host_extent", self.HOST_RESERVATION_BYTES)
+        self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
         # WDDM retains its low allocation pool; export rejects retained storage below the floor.
@@ -301,6 +306,17 @@ class CoreStorage:
         self._preparation_pools.add(pool.pool.id)
         return pool
 
+    def warmup_pool(self):
+        """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
+        import torch
+
+        pool = getattr(self, "_warmup_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._warmup_pool = pool
+            self._preparation_pools.add(pool.id)
+        return pool
+
     def packed_weights(self):
         """Own aligned immutable weight storage until graph users have drained."""
         from .packed_weights import PackedWeights
@@ -351,14 +367,19 @@ class CoreStorage:
             self._persistent_closed = True
 
     def host_allocate(self, name, shape, dtype):
+        if self._host_error:
+            raise RuntimeError(self._host_error)
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
         extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
-        region_type = WindowsHostRegion if os.name == "nt" else HostRegion
         if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
-        region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
-                             lock=self.integrated)
+        if self._host_vmm:
+            region = HostVmmRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                   reserved=self._host_reserved)
+        else:
+            region = HostRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                lock=self.integrated)
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
@@ -490,25 +511,30 @@ class _Access(C.Structure):
     _fields_ = [("location", _Location), ("flags", C.c_int)]
 
 
-class WindowsHostRegion:
+class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
-    def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
+    def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
+        self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
+        self.nbytes = math.prod(shape) * dtype.itemsize
+        self.closed = True
+        supported = C.c_int()
+        cuda.call("cuDeviceGetAttribute", C.byref(supported), C.c_int(141), C.c_int(device))
+        if not supported.value:
+            raise RuntimeError("mapped core storage requires host-backed CUDA VMM")
         import torch
         from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
-        self.cuda, self.address = cuda, address
-        self.nbytes = math.prod(shape) * dtype.itemsize
-        self.closed = True
         numa = C.c_int()
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
         properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
         granularity = C.c_size_t()
         cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
         self.extent = -(-extent // granularity.value) * granularity.value
-        pointer = C.c_uint64()
-        cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
-                  C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
+        pointer = C.c_uint64(address)
+        if not self.reserved:
+            cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
+                      C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
         mapped = False
         try:
             if pointer.value != address:
@@ -529,7 +555,8 @@ class WindowsHostRegion:
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
-            cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
+            if not self.reserved:
+                cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
             raise
         self.closed = False
 
@@ -537,7 +564,8 @@ class WindowsHostRegion:
         if not self.closed:
             self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
-            self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
+            if not self.reserved:
+                self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
             self.closed = True
 
 

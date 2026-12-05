@@ -28,7 +28,7 @@ Rust standard library target. The native build restores dependencies beneath
 `.local-dev/winui/ARM64/Release` or `.local-dev/winui/x64/Release`.
 
 `-SingleFile` produces one distributable desktop executable at
-`.local-dev/winui/ARM64/SingleFile/Flare.exe` (or `x64/SingleFile/Flare.exe`).
+`.local-dev/winui/ARM64/SingleFile/flare-app.exe` (or `x64/SingleFile/flare-app.exe`).
 The Rust launcher embeds the native application and its runtime dependencies.
 The native application and Rust bridge use the static C runtime consistently,
 including tokenizer dependencies. The bridge's Cargo output uses the short
@@ -57,8 +57,9 @@ selected Windows App SDK components and Visual C++ runtime files beside
 `flare-winui.exe`; distribute that complete Release directory when using this
 form. Both distribution forms are unsigned build outputs, without an MSIX or
 installer. Neither form contains license notices. `packaging/archive.py
---winui-packages` packages the single-file `Flare.exe` with the notices of its
-Rust and NuGet dependencies, as
+--desktop-binary ... --winui-packages ...` packages the single-file
+`flare-app.exe` with the notices of its Rust and NuGet dependencies (and
+optionally `--binary` for `flare.exe`), as
 [third-party notices](../THIRD_PARTY_NOTICES.md#updating-the-notices-and-creating-archives)
 describes; [binary releases](../docs/release.md) publish that archive.
 Windows App SDK's WebView metadata is required
@@ -66,10 +67,10 @@ to generate the WinUI projection, but no WebView loader is linked or copied.
 
 ## Use
 
-Launch `Flare.exe` to use the user's Flare configuration:
+Launch `flare-app.exe` to use the user's Flare configuration:
 
 ```powershell
-./.local-dev/winui/ARM64/SingleFile/Flare.exe
+./.local-dev/winui/ARM64/SingleFile/flare-app.exe
 ```
 
 On first launch, the launcher silently extracts the embedded WinUI runtime to
@@ -82,12 +83,12 @@ corrupt files trigger extraction into a staging directory; the application start
 only after the complete replacement has passed verification. The launcher exits
 after starting the native application. Taskbar relaunch metadata points to the
 launcher executable and preserves an explicitly selected configuration.
-The launcher `Flare.exe` is the entry point, so no adjacent DLL folder
+The launcher `flare-app.exe` is the entry point, so no adjacent DLL folder
 is needed. This runtime cache is separate from model cores, configuration,
 publisher trust, and desktop state. Packaging and extraction do not move or copy
 model data.
 
-The single-file `Flare.exe` is qualified on Windows 11 ARM64 when launched from
+The single-file `flare-app.exe` is qualified on Windows 11 ARM64 when launched from
 a folder containing no sidecar files, with spaces and Unicode in the executable
 and configuration paths: first extraction, cache reuse, missing-resource repair,
 and taskbar relaunch properties. On an RTX Spark N1X, the bundled application is

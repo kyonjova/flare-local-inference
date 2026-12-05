@@ -96,17 +96,18 @@ pub(crate) fn roles(index: &wire::ModelIndex) -> Result<Vec<Role>> {
     if let Some(engram) = &index.engram {
         for table in &engram.tables {
             if table.shards.is_empty() {
-                for scales in [false, true] {
-                    result.push(Role {
-                        kind: 4,
-                        owner: None,
-                        span: if scales {
-                            table.scales.clone()
-                        } else {
-                            table.weights.clone()
-                        }
+                result.push(Role {
+                    kind: 4,
+                    owner: None,
+                    span: table
+                        .weights
+                        .clone()
                         .ok_or_else(|| invalid("embedding table lacks payload plane"))?,
-                    });
+                });
+                if let Some(scales) =
+                    helios_core::core::schema::engram_scales(table.encoding, &table.scales)?
+                {
+                    result.push(Role { kind: 4, owner: None, span: scales.clone() });
                 }
             } else {
                 if table.weights.is_some() || table.scales.is_some() {
@@ -118,16 +119,21 @@ pub(crate) fn roles(index: &wire::ModelIndex) -> Result<Vec<Role>> {
                     if shard.rank as usize >= index.ranks.len() {
                         return Err(invalid("embedding partition owner outside core ranks"));
                     }
-                    for scales in [false, true] {
+                    result.push(Role {
+                        kind: 4,
+                        owner: Some(shard.rank as usize),
+                        span: shard
+                            .weights
+                            .clone()
+                            .ok_or_else(|| invalid("embedding partition lacks payload plane"))?,
+                    });
+                    if let Some(scales) =
+                        helios_core::core::schema::engram_scales(table.encoding, &shard.scales)?
+                    {
                         result.push(Role {
                             kind: 4,
                             owner: Some(shard.rank as usize),
-                            span: if scales {
-                                shard.scales.clone()
-                            } else {
-                                shard.weights.clone()
-                            }
-                            .ok_or_else(|| invalid("embedding partition lacks payload plane"))?,
+                            span: scales.clone(),
                         });
                     }
                 }
@@ -407,8 +413,14 @@ pub(crate) fn validate_ranks(
             if let Some(engram) = &source.index.engram {
                 for table in &engram.tables {
                     if table.shards.is_empty() {
-                        for span in [&table.weights, &table.scales] {
-                            locate(&source.payload, span.as_ref().unwrap_or(&wire::Span::default()))?;
+                        locate(
+                            &source.payload,
+                            table.weights.as_ref().unwrap_or(&wire::Span::default()),
+                        )?;
+                        if let Some(scales) =
+                            helios_core::core::schema::engram_scales(table.encoding, &table.scales)?
+                        {
+                            locate(&source.payload, scales)?;
                         }
                     } else {
                         if table.weights.is_some() || table.scales.is_some() {
@@ -417,8 +429,15 @@ pub(crate) fn validate_ranks(
                             ));
                         }
                         for shard in &table.shards {
-                            for span in [&shard.weights, &shard.scales] {
-                                locate(&source.payload, span.as_ref().unwrap_or(&wire::Span::default()))?;
+                            locate(
+                                &source.payload,
+                                shard.weights.as_ref().unwrap_or(&wire::Span::default()),
+                            )?;
+                            if let Some(scales) = helios_core::core::schema::engram_scales(
+                                table.encoding,
+                                &shard.scales,
+                            )? {
+                                locate(&source.payload, scales)?;
                             }
                         }
                     }
@@ -1326,6 +1345,7 @@ fn estimated_export_fds(
 ) -> (usize, usize, usize) {
     let mut distinct_cached = BTreeSet::new();
     let mut uncached_groups = 0usize;
+    let mut external_extent_cached_leases = 0usize;
     for rank in ranks {
         if let Some(sources) = &rank.weight_payload {
             for group in sources
@@ -1347,6 +1367,17 @@ fn estimated_export_fds(
                 }
             }
         }
+        rank.visit_source_paths(|source| match source {
+            super::RankSourcePath::PayloadPart { .. } => {}
+            super::RankSourcePath::ExternalExtentDirectory { .. }
+            | super::RankSourcePath::ExternalExtentSegment { .. } => {
+                if has_cache {
+                    external_extent_cached_leases += 1;
+                } else {
+                    uncached_groups += 1;
+                }
+            }
+        });
     }
     let mut engram_cached_leases = 0usize;
     let mut engram_planes = 0usize;
@@ -1390,7 +1421,7 @@ fn estimated_export_fds(
     } else {
         0
     };
-    let cached_leases = distinct_cached.len() + engram_cached_leases;
+    let cached_leases = distinct_cached.len() + engram_cached_leases + external_extent_cached_leases;
     // Each deduplicated cache lease holds 2 FDs (data + flock); each uncached payload and
     // rank staging file holds 1 FD, plus parallel Engram assembly I/O and runtime headroom.
     let required = cached_leases * 2
@@ -1501,8 +1532,11 @@ fn core_engram(
     }
 
     enum TablePlan {
-        Shared { weights_idx: usize, scales_idx: usize },
-        Partitioned(Vec<(u32, u64, u64, usize, usize)>),
+        Shared {
+            weights_idx: usize,
+            scales_idx: Option<usize>,
+        },
+        Partitioned(Vec<(u32, u64, u64, usize, Option<usize>)>),
     }
 
     let mut jobs = Vec::new();
@@ -1513,22 +1547,22 @@ fn core_engram(
                 .weights
                 .as_ref()
                 .ok_or_else(|| invalid("engram table lacks weights"))?;
-            let scales_span = table
-                .scales
-                .as_ref()
-                .ok_or_else(|| invalid("engram table lacks scales"))?;
             let weights_idx = jobs.len();
             jobs.push(PlaneJob {
                 span: weights_span,
                 staging_name: format!("engram-{index}-w.payload"),
                 relative: format!("weights/engram-{index}-weights.safetensors"),
             });
-            let scales_idx = jobs.len();
-            jobs.push(PlaneJob {
-                span: scales_span,
-                staging_name: format!("engram-{index}-s.payload"),
-                relative: format!("weights/engram-{index}-scales.safetensors"),
-            });
+            let scales_idx = helios_core::core::schema::engram_scales(table.encoding, &table.scales)?
+                .map(|scales_span| {
+                    let idx = jobs.len();
+                    jobs.push(PlaneJob {
+                        span: scales_span,
+                        staging_name: format!("engram-{index}-s.payload"),
+                        relative: format!("weights/engram-{index}-scales.safetensors"),
+                    });
+                    idx
+                });
             plans.push(TablePlan::Shared {
                 weights_idx,
                 scales_idx,
@@ -1552,10 +1586,6 @@ fn core_engram(
                     .weights
                     .as_ref()
                     .ok_or_else(|| invalid("engram shard lacks weights"))?;
-                let scales_span = shard
-                    .scales
-                    .as_ref()
-                    .ok_or_else(|| invalid("engram shard lacks scales"))?;
                 let weights_idx = jobs.len();
                 jobs.push(PlaneJob {
                     span: weights_span,
@@ -1564,14 +1594,20 @@ fn core_engram(
                         "deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"
                     ),
                 });
-                let scales_idx = jobs.len();
-                jobs.push(PlaneJob {
-                    span: scales_span,
-                    staging_name: format!("engram-{index}-shard-{position}-s.payload"),
-                    relative: format!(
-                        "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
-                    ),
-                });
+                let scales_idx =
+                    helios_core::core::schema::engram_scales(table.encoding, &shard.scales)?.map(
+                        |scales_span| {
+                            let idx = jobs.len();
+                            jobs.push(PlaneJob {
+                                span: scales_span,
+                                staging_name: format!("engram-{index}-shard-{position}-s.payload"),
+                                relative: format!(
+                                    "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
+                                ),
+                            });
+                            idx
+                        },
+                    );
                 shard_plans.push((
                     shard.rank,
                     shard.first_row,
@@ -1645,24 +1681,26 @@ fn core_engram(
                 scales_idx,
             } => {
                 let ((w_id, w_len, _), _) = &resolved[weights_idx];
-                let ((s_id, s_len, _), _) = &resolved[scales_idx];
-                (
-                    Some(use_of(w_id, *w_len)),
-                    Some(use_of(s_id, *s_len)),
-                    Vec::new(),
-                )
+                let scales = scales_idx.map(|idx| {
+                    let ((s_id, s_len, _), _) = &resolved[idx];
+                    use_of(s_id, *s_len)
+                });
+                (Some(use_of(w_id, *w_len)), scales, Vec::new())
             }
             TablePlan::Partitioned(shard_plans) => {
                 let mut shards = Vec::with_capacity(shard_plans.len());
                 for (rank, first_row, rows, weights_idx, scales_idx) in shard_plans {
                     let ((w_id, w_len, _), _) = &resolved[weights_idx];
-                    let ((s_id, s_len, _), _) = &resolved[scales_idx];
+                    let scales = scales_idx.map(|idx| {
+                        let ((s_id, s_len, _), _) = &resolved[idx];
+                        use_of(s_id, *s_len)
+                    });
                     shards.push(pwire::EngramTableShard {
                         rank,
                         first_row,
                         rows,
                         weights: Some(use_of(w_id, *w_len)),
-                        scales: Some(use_of(s_id, *s_len)),
+                        scales,
                     });
                 }
                 (None, None, shards)
@@ -2090,6 +2128,8 @@ fn rank_plan(
             node_count: graph.node_count,
             edge_count: graph.edge_count,
             functions: graph.functions.clone(),
+            min_compute_sms: graph.min_compute_sms,
+            max_cluster_size: graph.max_cluster_size,
         });
     }
 
@@ -2155,39 +2195,47 @@ fn rank_plan(
             attributes: function.attributes.clone(),
         })
         .collect();
+    let resolve_extent_file = |path: &Path,
+                               leases: &mut LeaseMap|
+     -> Result<(
+        helios_core::core::PayloadId,
+        u64,
+        helios_core::core::container::Slice,
+    )> {
+        let nbytes = fs::metadata(path)?.len();
+        if nbytes == 0 {
+            return Err(invalid(format!(
+                "external extent file {} is empty",
+                path.display()
+            )));
+        }
+        let pinned = payload_export::pin_file(path, nbytes)?;
+        let id = pinned.digest()?;
+        if let Some(root) = cache
+            && let Some(object) = lease_payload(root, leases, id)?
+            && object.length() == nbytes
+        {
+            return Ok((id, nbytes, object.slice().clone()));
+        }
+        Ok((id, nbytes, pinned))
+    };
     let mut external_extents = Vec::with_capacity(rank.external_extents.len());
     for ext in &rank.external_extents {
         let safe_ch = safe_group(&ext.channel)?;
-        let dir_nbytes = fs::metadata(&ext.directory)?.len();
-        let dir_id = stream_pieces(
-            &[FileSource {
-                path: ext.directory.clone(),
-                offset: 0,
-                nbytes: dir_nbytes,
-            }],
-            None,
-        )?;
+        let (dir_id, dir_nbytes, dir_source) = resolve_extent_file(&ext.directory, leases)?;
         let dir_relative = format!(
             "deployments/{deployment_id}/rank-{rank_index}/extents-{safe_ch}-dir.safetensors"
         );
         payloads.push(payload_export::PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: dir_relative,
-            source: payload_export::pin_file(&ext.directory, dir_nbytes)?,
+            source: dir_source,
             id: dir_id,
             tensor: None,
         });
         let mut segment_uses = Vec::with_capacity(ext.segments.len());
         for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
-            let seg_nbytes = fs::metadata(seg_path)?.len();
-            let seg_id = stream_pieces(
-                &[FileSource {
-                    path: seg_path.clone(),
-                    offset: 0,
-                    nbytes: seg_nbytes,
-                }],
-                None,
-            )?;
+            let (seg_id, seg_nbytes, seg_source) = resolve_extent_file(seg_path, leases)?;
             let seg_relative = if canonical {
                 format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors")
             } else {
@@ -2198,7 +2246,7 @@ fn rank_plan(
             payloads.push(payload_export::PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: seg_relative,
-                source: payload_export::pin_file(seg_path, seg_nbytes)?,
+                source: seg_source,
                 id: seg_id,
                 tensor: None,
             });
@@ -3066,6 +3114,24 @@ mod payload_export_tests {
         .unwrap()
     }
 
+    fn verify_published(metadata: &Metadata, signer: &protection::Publisher) -> Result<()> {
+        let key = helios_core::runtime_core::Publisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: false,
+        };
+        let verified = helios_core::core::protection::verify_with_bodies(
+            &metadata.envelope,
+            Some(metadata.body_store()),
+            std::slice::from_ref(&key),
+            helios_core::core::protection::Selection::Deployment { deployment: 0, rank: None },
+        )?;
+        let ids = helios_core::core::reader::required_payloads(&verified)?;
+        metadata.payloads(verified.catalog(), ids.iter().map(Vec::as_slice))?.verify()?;
+        Ok(())
+    }
+
     fn manifest_ids(root: &Path) -> (Vec<u8>, Vec<String>) {
         let metadata = Metadata::open(root).unwrap();
         let envelope = helios_core::core::protection::envelope(&metadata.envelope).unwrap();
@@ -3843,7 +3909,7 @@ mod payload_export_tests {
     fn reuse_engram_hardlinks_shared_and_partitioned_embedding_planes() -> Result<()> {
         use crate::export::{CaptureRequest, WeightPayloadGroup, WeightPayloadSources};
         use helios_core::core::cache::Root;
-        for partitioned in [false, true] {
+        for (partitioned, bf16) in [(false, false), (true, false), (false, true), (true, true)] {
             let directory = tempfile::tempdir()?;
             let stages = directory.path().join("stages");
             fs::create_dir_all(&stages)?;
@@ -3861,28 +3927,54 @@ mod payload_export_tests {
                     ..Default::default()
                 });
             }
-            let mut table = wire::EngramTable {
-                layer: 1,
-                rows: world as u64,
-                embedding_width: 160,
-                scale_block: 16,
-                hash: Some(wire::EngramHash {
-                    method: wire::engram_hash::Method::EosXorModulo as i32,
+            let mut table = if bf16 {
+                wire::EngramTable {
+                    layer: 0,
+                    rows: world as u64,
+                    embedding_width: 8,
+                    scale_block: 0,
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::Identity as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "weights".into(),
+                    scale_buffer: String::new(),
+                    hash_buffer: "hashes".into(),
+                    request_buffer: "requests".into(),
+                    ready_event: "ready".into(),
+                    encoding: wire::engram_table::Encoding::Bf16 as i32,
+                    global_scale: 0.0,
                     ..Default::default()
-                }),
-                weight_buffer: "weights".into(),
-                scale_buffer: "scales".into(),
-                hash_buffer: "hashes".into(),
-                request_buffer: "requests".into(),
-                ready_event: "ready".into(),
-                encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
-                global_scale: 1.0,
-                ..Default::default()
+                }
+            } else {
+                wire::EngramTable {
+                    layer: 1,
+                    rows: world as u64,
+                    embedding_width: 160,
+                    scale_block: 16,
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::EosXorModulo as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "weights".into(),
+                    scale_buffer: "scales".into(),
+                    hash_buffer: "hashes".into(),
+                    request_buffer: "requests".into(),
+                    ready_event: "ready".into(),
+                    encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+                    global_scale: 1.0,
+                    ..Default::default()
+                }
+            };
+            let plane_specs: &[(&str, usize)] = if bf16 {
+                &[("weights", 16)]
+            } else {
+                &[("weights", 80), ("scales", 10)]
             };
             let mut cursor = 12288;
             for shard in 0..world {
                 let mut planes = Vec::new();
-                for (plane, length) in [("weights", 80), ("scales", 10)] {
+                for &(plane, length) in plane_specs {
                     let path = stages.join(format!("engram-{shard}-{plane}.bin"));
                     fs::write(&path, vec![shard as u8 + 1; length])?;
                     rank.payload.push(FilePart {
@@ -3906,17 +3998,17 @@ mod payload_export_tests {
                         first_row: u64::from(shard),
                         rows: 1,
                         weights: Some(planes[0].clone()),
-                        scales: Some(planes[1].clone()),
+                        scales: planes.get(1).cloned(),
                     });
                 } else {
                     table.weights = Some(planes[0].clone());
-                    table.scales = Some(planes[1].clone());
+                    table.scales = planes.get(1).cloned();
                 }
             }
             rank.index.engram = Some(wire::Engram {
                 token_map: vec![],
-                pad_token_id: 1,
-                compressed_vocabulary: 100,
+                pad_token_id: if bf16 { 0 } else { 1 },
+                compressed_vocabulary: if bf16 { world } else { 100 },
                 tables: vec![table],
             });
             let mut ranks = vec![rank.clone()];
@@ -3950,7 +4042,7 @@ mod payload_export_tests {
             let mut data = serde_json::to_value(rank.index.engram.as_ref().unwrap())?;
             data["tables"][0]["weight_buffer"] = "rebound_weights".into();
             let set_planes = |value: &mut serde_json::Value| {
-                for (plane, nbytes) in [("weights", 80), ("scales", 10)] {
+                for &(plane, nbytes) in plane_specs {
                     value[plane] = serde_json::json!([{"path":stages.join("absent-checkpoint"),"offset":0,"nbytes":nbytes}]);
                 }
             };
@@ -3968,6 +4060,10 @@ mod payload_export_tests {
                 .unwrap()
                 .engram(&request, &rank, &data)?;
             assert_eq!(reused.tables[0].weight_buffer, "rebound_weights");
+            if bf16 {
+                assert!(reused.tables[0].scales.is_none());
+                assert!(reused.tables[0].shards.iter().all(|s| s.scales.is_none()));
+            }
             rank.index.engram = None;
             for part in rank.payload.drain(3..) {
                 fs::remove_file(part.source.path)?;
@@ -4012,6 +4108,7 @@ mod payload_export_tests {
             )?;
             let first_meta = Metadata::open(first_entry.directory())?;
             let second_meta = Metadata::open(second_entry.directory())?;
+            verify_published(&second_meta, &signer)?;
             for source in super::super::weight_reuse::engram_uses(&reused) {
                 let id = &source.slice.as_ref().unwrap().payload_id;
                 let locate = |metadata: &Metadata| {
@@ -4312,6 +4409,9 @@ mod payload_export_tests {
         let shard0_scales = vec![0x44; 8];
         let shard1_weights = vec![0x55; 256];
         let shard1_scales = vec![0x66; 8];
+        let bf16_shared_weights = vec![0x77; 32];
+        let bf16_shard0_weights = vec![0x88; 16];
+        let bf16_shard1_weights = vec![0x99; 16];
         for (name, bytes) in [
             ("shared-w.bin", &shared_weights),
             ("shared-s.bin", &shared_scales),
@@ -4319,6 +4419,9 @@ mod payload_export_tests {
             ("shard0-s.bin", &shard0_scales),
             ("shard1-w.bin", &shard1_weights),
             ("shard1-s.bin", &shard1_scales),
+            ("bf16-shared-w.bin", &bf16_shared_weights),
+            ("bf16-shard0-w.bin", &bf16_shard0_weights),
+            ("bf16-shard1-w.bin", &bf16_shard1_weights),
         ] {
             fs::write(sources.join(name), bytes).unwrap();
         }
@@ -4415,6 +4518,41 @@ mod payload_export_tests {
                         },
                     ],
                 },
+                wire::EngramTable {
+                    layer: 3,
+                    rows: 2,
+                    embedding_width: 8,
+                    weights: Some(wire::Span { offset: 13000, nbytes: bf16_shared_weights.len() as u64, ..Default::default() }),
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "bf16_shared_weights".into(),
+                    hash_buffer: "bf16_shared_hashes".into(),
+                    ready_event: "bf16_shared_ready".into(),
+                    encoding: wire::engram_table::Encoding::Bf16 as i32,
+                    request_buffer: "bf16_shared_requests".into(),
+                    ..Default::default()
+                },
+                wire::EngramTable {
+                    layer: 4,
+                    rows: 2,
+                    embedding_width: 8,
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "bf16_part_weights".into(),
+                    hash_buffer: "bf16_part_hashes".into(),
+                    ready_event: "bf16_part_ready".into(),
+                    encoding: wire::engram_table::Encoding::Bf16 as i32,
+                    request_buffer: "bf16_part_requests".into(),
+                    shards: vec![
+                        wire::EngramTableShard {
+                            rank: 0, first_row: 0, rows: 1, scales: None,
+                            weights: Some(wire::Span { offset: 13032, nbytes: bf16_shard0_weights.len() as u64, ..Default::default() }),
+                        },
+                        wire::EngramTableShard {
+                            rank: 1, first_row: 1, rows: 1, scales: None,
+                            weights: Some(wire::Span { offset: 13048, nbytes: bf16_shard1_weights.len() as u64, ..Default::default() }),
+                        },
+                    ],
+                    ..Default::default()
+                },
             ],
         });
         for (offset, name, nbytes) in [
@@ -4424,6 +4562,9 @@ mod payload_export_tests {
             (12704, "shard0-s.bin", shard0_scales.len()),
             (12712, "shard1-w.bin", shard1_weights.len()),
             (12968, "shard1-s.bin", shard1_scales.len()),
+            (13000, "bf16-shared-w.bin", bf16_shared_weights.len()),
+            (13032, "bf16-shard0-w.bin", bf16_shard0_weights.len()),
+            (13048, "bf16-shard1-w.bin", bf16_shard1_weights.len()),
         ] {
             rank.payload.push(FilePart {
                 offset,
@@ -4448,32 +4589,34 @@ mod payload_export_tests {
             &mut leases,
         )
         .unwrap();
-        assert_eq!(installed.len(), 6);
+        assert_eq!(installed.len(), 9);
         assert_eq!(fs::read_dir(&assembly).unwrap().count(), 0);
         for payload in &installed {
             assert_eq!(payload.source.digest().unwrap(), payload.id);
         }
+        for bad_idx in [2usize, 3usize] {
+            let mut bad_engram = rank.index.engram.clone().unwrap();
+            if bad_idx == 2 {
+                bad_engram.tables[2].scales = bad_engram.tables[2].weights.clone();
+            } else {
+                bad_engram.tables[3].shards[0].scales =
+                    bad_engram.tables[3].shards[0].weights.clone();
+            }
+            assert!(core_engram(&bad_engram, &rank.payload, &assembly, "gb202-tp2-bad", &mut Vec::new(), None, &mut BTreeMap::new()).is_err());
+        }
         let output = base.join("core");
         let mut second = rank.clone();
         second.index.engram = None;
-        publish_payload(
-            &output,
-            &[rank, second],
-            vec![],
-            None,
-            &publisher(),
-            None,
-            false,
-            "directory",
-        )
-        .unwrap();
+        let signer = publisher();
+        publish_payload(&output, &[rank, second], vec![], None, &signer, None, false, "directory").unwrap();
 
         let metadata = Metadata::open(&output).unwrap();
+        verify_published(&metadata, &signer).unwrap();
         let envelope = helios_core::core::protection::envelope(&metadata.envelope).unwrap();
         let deployment = pwire::DeploymentBody::decode(envelope.deployments[0].body.as_slice())
             .unwrap();
         let engram = deployment.engram.unwrap();
-        assert_eq!(engram.tables.len(), 2);
+        assert_eq!(engram.tables.len(), 4);
         let shared = &engram.tables[0];
         assert!(shared.weights.is_some() && shared.scales.is_some());
         assert!(shared.shards.is_empty());
@@ -4488,6 +4631,13 @@ mod payload_export_tests {
                 .collect::<Vec<_>>(),
             vec![(0, 0, 1), (1, 1, 1)]
         );
+        let bf16_shared = &engram.tables[2];
+        assert!(bf16_shared.weights.is_some() && bf16_shared.scales.is_none());
+        assert!(bf16_shared.shards.is_empty());
+        let bf16_part = &engram.tables[3];
+        assert!(bf16_part.weights.is_none() && bf16_part.scales.is_none());
+        assert_eq!(bf16_part.shards.len(), 2);
+        assert!(bf16_part.shards.iter().all(|s| s.scales.is_none()));
 
         let read_use = |use_: &pwire::PayloadUse| -> Vec<u8> {
             assert_eq!(use_.role, pwire::PayloadRole::Weights as i32);
@@ -4537,6 +4687,18 @@ mod payload_export_tests {
             read_use(partitioned.shards[1].scales.as_ref().unwrap()),
             shard1_scales
         );
+        assert_eq!(
+            read_use(bf16_shared.weights.as_ref().unwrap()),
+            bf16_shared_weights
+        );
+        assert_eq!(
+            read_use(bf16_part.shards[0].weights.as_ref().unwrap()),
+            bf16_shard0_weights
+        );
+        assert_eq!(
+            read_use(bf16_part.shards[1].weights.as_ref().unwrap()),
+            bf16_shard1_weights
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4585,8 +4747,10 @@ mod payload_export_tests {
 
         let cached_shared_scales = b"shared-scale-bytes";
         let cached_dup_scales = b"duplicate-shard-scales!!";
+        let cached_bf16_shard = b"cached-bf16-row!";
         let shared_scales_id = PayloadId::of(cached_shared_scales);
         let dup_scales_id = PayloadId::of(cached_dup_scales);
+        let bf16_shard_id = PayloadId::of(cached_bf16_shard);
         root.insert_payload(
             shared_scales_id,
             cached_shared_scales.len() as u64,
@@ -4597,6 +4761,12 @@ mod payload_export_tests {
             dup_scales_id,
             cached_dup_scales.len() as u64,
             std::io::Cursor::new(cached_dup_scales),
+        )
+        .unwrap();
+        root.insert_payload(
+            bf16_shard_id,
+            cached_bf16_shard.len() as u64,
+            std::io::Cursor::new(cached_bf16_shard),
         )
         .unwrap();
 
@@ -4632,6 +4802,29 @@ mod payload_export_tests {
                 rows: 1,
                 weights: Some(w),
                 scales: Some(s),
+            });
+        }
+        let mut bf16_shards = Vec::new();
+        for rank in 0..4u32 {
+            let w = if rank == 0 {
+                add_fragmented(
+                    "bf16-shard-0-w",
+                    &cached_bf16_shard[..8],
+                    &cached_bf16_shard[8..],
+                )
+            } else {
+                add_fragmented(
+                    &format!("bf16-shard-{rank}-w"),
+                    &vec![0x60 + rank as u8; 8],
+                    &vec![0x70 + rank as u8; 8],
+                )
+            };
+            bf16_shards.push(wire::EngramTableShard {
+                rank,
+                first_row: u64::from(rank),
+                rows: 1,
+                weights: Some(w),
+                scales: None,
             });
         }
 
@@ -4682,6 +4875,19 @@ mod payload_export_tests {
                     global_scale: 1.0,
                     shards,
                 },
+                wire::EngramTable {
+                    layer: 3,
+                    rows: 4,
+                    embedding_width: 8,
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "bf16_part_weights".into(),
+                    hash_buffer: "bf16_part_hashes".into(),
+                    ready_event: "bf16_part_ready".into(),
+                    encoding: wire::engram_table::Encoding::Bf16 as i32,
+                    request_buffer: "bf16_part_requests".into(),
+                    shards: bf16_shards,
+                    ..Default::default()
+                },
             ],
         };
 
@@ -4698,16 +4904,20 @@ mod payload_export_tests {
         )
         .unwrap();
 
-        assert_eq!(installed.len(), 10);
-        assert_eq!(leases.len(), 2);
+        assert_eq!(installed.len(), 14);
+        assert_eq!(leases.len(), 3);
         assert!(leases.contains_key(&shared_scales_id));
         assert!(leases.contains_key(&dup_scales_id));
+        assert!(leases.contains_key(&bf16_shard_id));
         assert!(!assembly.join("engram-0-s.payload").exists());
         assert!(!assembly.join("engram-1-shard-0-s.payload").exists());
         assert!(!assembly.join("engram-1-shard-1-s.payload").exists());
+        assert!(!assembly.join("engram-2-shard-0-w.payload").exists());
         assert!(assembly.join("engram-0-w.payload").exists());
         assert!(assembly.join("engram-1-shard-2-s.payload").exists());
         assert!(assembly.join("engram-1-shard-3-s.payload").exists());
+        assert!(assembly.join("engram-2-shard-1-w.payload").exists());
+        assert!(assembly.join("engram-2-shard-3-w.payload").exists());
         assert!(std::sync::Arc::ptr_eq(
             installed[3].source.file(),
             installed[5].source.file()
@@ -4715,6 +4925,10 @@ mod payload_export_tests {
         assert!(std::sync::Arc::ptr_eq(
             installed[3].source.file(),
             leases[&dup_scales_id].slice().file()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            installed[10].source.file(),
+            leases[&bf16_shard_id].slice().file()
         ));
         for payload in &installed {
             assert_eq!(payload.source.digest().unwrap(), payload.id);
@@ -4741,6 +4955,41 @@ mod payload_export_tests {
                 .payload_id,
             dup_scales_id.as_bytes()
         );
+        assert!(resolved.tables[2].shards.iter().all(|s| s.scales.is_none()));
+        assert_eq!(
+            resolved.tables[2].shards[0]
+                .weights
+                .as_ref()
+                .unwrap()
+                .slice
+                .as_ref()
+                .unwrap()
+                .payload_id,
+            bf16_shard_id.as_bytes()
+        );
+        for rank in 1..4usize {
+            let mut actual = vec![0u8; 16];
+            installed[10 + rank].source.read_at(0, &mut actual).unwrap();
+            let mut expected = vec![0x60 + rank as u8; 8];
+            expected.extend(std::iter::repeat_n(0x70 + rank as u8, 8));
+            assert_eq!(actual, expected);
+        }
+
+        let with_engram = RankOutput {
+            hardware: None,
+            payload_leases: Default::default(),
+            index: wire::ModelIndex { version: 4, ranks: vec![wire::BundleIndex::default(); 4], engram: Some(engram), ..Default::default() },
+            payload: parts,
+            allocations: Vec::new(),
+            module_globals: Vec::new(),
+            external: Vec::new(),
+            external_extents: Vec::new(),
+            staging: None,
+            weight_payload: None,
+        };
+        let (_, _, uncached_planes) = estimated_export_fds(std::slice::from_ref(&with_engram), 0, false);
+        let (_, cached_leases, cached_uncached) = estimated_export_fds(std::slice::from_ref(&with_engram), 0, true);
+        assert_eq!((uncached_planes, cached_leases, cached_uncached), (14, 14, 0));
     }
 
     #[test]
@@ -5152,6 +5401,40 @@ mod payload_export_tests {
         assert!(!output.exists());
         assert_eq!(fs::read(sources.join("duplicate-w.bin")).unwrap(), weights);
         assert_eq!(fs::read(sources.join("duplicate-s.bin")).unwrap(), scales);
+
+        let (gap_w0, gap_w1) = (vec![0x51; 16], vec![0x52; 32]);
+        fs::write(sources.join("gap-w0.bin"), &gap_w0).unwrap();
+        fs::write(sources.join("gap-w1.bin"), &gap_w1).unwrap();
+        let mut gap_rank0 = staged_rank_seeded(&sources, 0x88);
+        gap_rank0.index.engram = Some(wire::Engram {
+            compressed_vocabulary: 4,
+            tables: vec![wire::EngramTable {
+                rows: 4,
+                embedding_width: 8,
+                hash: Some(wire::EngramHash { method: wire::engram_hash::Method::Identity as i32, ..Default::default() }),
+                weight_buffer: "gap_weights".into(),
+                hash_buffer: "gap_hashes".into(),
+                ready_event: "gap_ready".into(),
+                encoding: wire::engram_table::Encoding::Bf16 as i32,
+                request_buffer: "gap_requests".into(),
+                shards: vec![
+                    wire::EngramTableShard { rank: 0, first_row: 0, rows: 1, scales: None, weights: Some(wire::Span { offset: 12288, nbytes: 16, ..Default::default() }) },
+                    wire::EngramTableShard { rank: 1, first_row: 2, rows: 2, scales: None, weights: Some(wire::Span { offset: 12304, nbytes: 32, ..Default::default() }) },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for (offset, name, nbytes) in [(12288, "gap-w0.bin", 16), (12304, "gap-w1.bin", 32)] {
+            gap_rank0.payload.push(FilePart { offset, source: FileSource { path: sources.join(name), offset: 0, nbytes } });
+        }
+        let mut gap_rank1 = gap_rank0.clone();
+        gap_rank1.index.engram = None;
+        let gap_output = base.join("gap-core");
+        let gap_err = publish_payload(&gap_output, &[gap_rank0, gap_rank1], vec![], None, &publisher(), None, false, "directory")
+            .expect_err("gapped BF16 shards must fail before publication");
+        assert!(gap_err.to_string().contains("must cover table rows in rank order"), "{gap_err}");
+        assert!(!gap_output.exists());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -5892,6 +6175,119 @@ mod payload_export_tests {
         let mut actual_tuned = vec![0u8; 32];
         tuned_slice.read_at(0, &mut actual_tuned).unwrap();
         assert_eq!(actual_tuned, tuned_bytes);
+    }
+
+    #[test]
+    fn external_extents_fd_preflight_cache_dedup_and_weight_reuse_open_source() -> Result<()> {
+        use helios_core::core::{PayloadId, cache::Root};
+
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path().join("cache"))?;
+        let stages = directory.path().join("stages");
+        fs::create_dir_all(&stages)?;
+
+        let dir_path = stages.join("experts.dir");
+        let seg0_path = stages.join("experts-0.seg");
+        let seg1_path = stages.join("experts-1.seg");
+        let mut dir_bytes = Vec::with_capacity(48);
+        for seg_idx in 0u32..2 {
+            dir_bytes.extend_from_slice(&seg_idx.to_le_bytes());
+            dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+            dir_bytes.extend_from_slice(&0u64.to_le_bytes());
+            dir_bytes.extend_from_slice(&4096u64.to_le_bytes());
+        }
+        let seg0_bytes = vec![0xA1u8; 4096];
+        let seg1_bytes = vec![0xB2u8; 4096];
+        fs::write(&dir_path, &dir_bytes)?;
+        fs::write(&seg0_path, &seg0_bytes)?;
+        fs::write(&seg1_path, &seg1_bytes)?;
+        let dir_id = PayloadId::of(&dir_bytes);
+        let seg0_id = PayloadId::of(&seg0_bytes);
+        let seg1_id = PayloadId::of(&seg1_bytes);
+
+        let bare = staged_rank(&stages);
+        let mut with_extents = staged_rank(&stages);
+        with_extents.external_extents = vec![super::super::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: dir_path.clone(),
+            segments: vec![seg0_path.clone(), seg1_path.clone()],
+        }];
+
+        // 1. FD preflight accounts for directory + 2 segments (3 cached leases or 3 pinned FDs).
+        let (bare_req_cached, bare_leases_cached, bare_uncached_cached) =
+            estimated_export_fds(std::slice::from_ref(&bare), 0, true);
+        let (ext_req_cached, ext_leases_cached, ext_uncached_cached) =
+            estimated_export_fds(std::slice::from_ref(&with_extents), 0, true);
+        assert_eq!(ext_leases_cached, bare_leases_cached + 3);
+        assert_eq!(ext_uncached_cached, bare_uncached_cached);
+        assert_eq!(ext_req_cached, bare_req_cached + 6);
+
+        let (bare_req_uncached, bare_leases_uncached, bare_uncached_uncached) =
+            estimated_export_fds(std::slice::from_ref(&bare), 0, false);
+        let (ext_req_uncached, ext_leases_uncached, ext_uncached_uncached) =
+            estimated_export_fds(std::slice::from_ref(&with_extents), 0, false);
+        assert_eq!(ext_leases_uncached, bare_leases_uncached);
+        assert_eq!(ext_uncached_uncached, bare_uncached_uncached + 3);
+        assert_eq!(ext_req_uncached, bare_req_uncached + 3);
+
+        // 2. Publish a core whose only Weights payloads are external_extents (allocations use InitialState).
+        publish_payload(
+            Path::new(""),
+            std::slice::from_ref(&with_extents),
+            vec![],
+            None,
+            &publisher(),
+            Some(root.path().to_path_buf()),
+            false,
+            "directory",
+        )?;
+
+        // 3. Re-planning against the populated cache deduplicates external_extents via cache leases.
+        let replan_staging = directory.path().join("replan-stage");
+        fs::create_dir_all(&replan_staging)?;
+        let mut leases = LeaseMap::new();
+        let plan = rank_plan(
+            &with_extents,
+            0,
+            1,
+            &[],
+            &replan_staging,
+            "sm120-tp1",
+            Some(&root),
+            &mut leases,
+        )?;
+        assert!(leases.contains_key(&dir_id));
+        assert!(leases.contains_key(&seg0_id));
+        assert!(leases.contains_key(&seg1_id));
+        for id in [dir_id, seg0_id, seg1_id] {
+            let payload = plan
+                .payloads
+                .iter()
+                .find(|payload| payload.id == id)
+                .expect("external extent payload in rank plan");
+            // Cached payload slice starts past the 4 KiB safetensors header, not at raw offset 0.
+            assert_eq!(payload.source.offset(), helios_core::core::container::ALIGNMENT);
+        }
+
+        // 4. `--reuse-weights` `open_source` recognizes external_extents weight payloads and fails if one is missing.
+        let signer = publisher();
+        let profiles = serde_json::json!([{
+            "namespace": signer.namespace,
+            "name": "fixture",
+            "public_key": signer.public_key(),
+            "development": false
+        }])
+        .to_string();
+        assert!(super::super::weight_reuse::open_source(root.path(), "model", &profiles).is_ok());
+
+        let seg1_blob = root.path().join("blobs").join(format!("{seg1_id}.safetensors"));
+        fs::remove_file(&seg1_blob)?;
+        let err = super::super::weight_reuse::open_source(root.path(), "model", &profiles)
+            .err()
+            .expect("missing cached external_extents blob must fail open_source")
+            .to_string();
+        assert!(err.contains("missing cached payload"), "{err}");
+        Ok(())
     }
 }
 

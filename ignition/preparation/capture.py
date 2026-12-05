@@ -50,22 +50,26 @@ def _warmup_stream(device):
     return stream
 
 
-def _seed_warmup_workspaces(stream, device):
+def _seed_warmup_workspaces(stream, device, pool=None):
     """Seed the calling thread's warmup-stream workspace in a dedicated pool.
 
     Workspaces are cached per thread's cuBLAS handle, so seeding runs on
     each capture call under the ambient BLAS backend, the backend the
     warmups use. A workspace created inside transient storage keeps its
     address in the cache after the transient backing is released, and a
-    later call could reuse it; a dedicated pool keeps the seed's backing
-    mapped for the life of the cache entry, outside transient storage,
-    any caller-owned pool, and the exported graph pool.
+    later call could reuse it. When ``pool`` is omitted, seeding uses a
+    module-level pool outside transient storage, caller-owned pools, and
+    the exported graph pool. When an export storage supplies
+    ``warmup_pool()``, seeding uses that persistent pool instead so the
+    backing stays mapped outside transient storage, ``storage.pool``, and
+    ``storage.graph_pool`` while remaining inside declared core mappings.
     """
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
-        pool = _warmup_pools.get(index)
         if pool is None:
-            pool = _warmup_pools[index] = torch.cuda.MemPool()
+            pool = _warmup_pools.get(index)
+            if pool is None:
+                pool = _warmup_pools[index] = torch.cuda.MemPool()
     with torch.cuda.device(index), torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool):
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
@@ -73,6 +77,40 @@ def _seed_warmup_workspaces(stream, device):
         torch.mm(operand, operand, out=out)
         torch.addmm(bias, operand, operand, out=out)
     stream.synchronize()
+
+
+def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
+    """Seed an overlap stream's cuBLAS workspace outside transient warmup storage.
+
+    An auxiliary stream that runs cuBLAS ops during both eager warmups and
+    graph capture cannot allocate its cached workspace from transient warmup
+    storage, which is unmapped after warmup, nor from an unexported warmup pool
+    during core export. Seeding inside the exported graph pool keeps the cached
+    workspace mapped across warmups, graph capture, and native replay.
+    """
+    arena = getattr(session, "_scratch_arena", None)
+    aux = getattr(arena, "_auxiliary_stream", None)
+    if aux is None:
+        return
+    with torch.cuda.device(device):
+        index = torch.cuda.current_device()
+    graph_pool = getattr(warmup_storage, "graph_pool", None)
+    pool_ctx = nullcontext() if graph_pool is None else torch.cuda.use_mem_pool(graph_pool)
+    with torch.cuda.device(index), torch.cuda.stream(aux), pool_ctx:
+        operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+        bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
+        out = torch.empty_like(operand)
+        torch.mm(operand, operand, out=out)
+        torch.addmm(bias, operand, operand, out=out)
+        batched = operand.view(1, 512, 512)
+        torch.bmm(batched, batched, out=out.view(1, 512, 512))
+    aux.synchronize()
+
+
+def _track_capture_min_compute_sms():
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    return track_capture_min_compute_sms()
 
 
 def _capture_order(names, compiled, coordinator):
@@ -116,7 +154,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
-    _seed_warmup_workspaces(warm, device)
+    warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
+    if warmup_pool is not None:
+        _seed_warmup_workspaces(warm, device, warmup_pool)
+    else:
+        # Keep the 2-argument call for non-export callers and existing test stubs.
+        _seed_warmup_workspaces(warm, device)
+    _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
     with ExitStack() as capture_scope:
         if compile_decoder:
             cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
@@ -221,8 +265,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with torch.cuda.stream(warm):
                             before_run(name)
                         stream.wait_stream(warm)
-                    with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                        function()
+                    with _track_capture_min_compute_sms() as sm_tracker:
+                        with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                            function()
+                    min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                     if exporting:
                         graph = record_export_graph(graph, warmup_storage, owners=(function,))
                         if seal_low:
@@ -231,6 +277,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         if progress is not None:
                             progress(f"instantiating {name}: {memory_detail()}")
                         instantiate_graph(graph)
+                    if min_compute_sms > 0:
+                        graph._flare_min_compute_sms = min_compute_sms
                 except Exception as error:
                     error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                     raise

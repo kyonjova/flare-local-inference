@@ -79,8 +79,11 @@ prefixes. Termination censors the remaining suffix. Width-one rounds measure
 cost without supplying acceptance observations.
 
 A confidence-producing program declares `confidence_width`, equal to its actual
-D. Its FP32 sidecar has shape `[2, request_slots, draft_capacity]`, covering every
-produced prefix. Only completed rounds update host forecasts. Rank zero's
+D. Its FP32 sidecar (`proposal_confidence`) has shape
+`[2, request_capacity, draft_capacity]`, indexed by completion frame, submission
+row (sized to `request_capacity = Execution.max_active.next_power_of_two()`),
+and draft depth `1..=completion_token_capacity - 1`, covering every produced
+prefix. Only completed rounds update host forecasts. Rank zero's
 confidence drives host decisions; peer estimates must be valid probabilities
 but need not agree bitwise. Exact request identities, consumption, emitted
 prefixes, and committed state agree across ranks.
@@ -460,29 +463,42 @@ Every selected complete speculative program enters the cost catalog with its
 actual B/D/W/P. A smaller captured producer is a distinct physical program;
 metadata must not relabel it as a deeper producer.
 
-The first positive device observation sets the estimate. For non-prefill
-graphs, further valid samples while fresh use the median of the last nine
-replay observations, averaging the middle pair when fewer than nine samples give
-an even count. For pure prefill graphs (`PREFILL`, `TERMINAL_PREFILL`, and
-`SCORED_PREFILL`), samples are stratified across six fill-ratio and KV-context
-depth buckets (`u <= 0.5` vs `u > 0.5` crossed with `< 4096`, `4096..32768`,
-and `>= 32768` starting tokens), each retaining a nine-sample rolling median.
+The first positive device observation sets the estimate. For graphs without
+variable prefill work, further valid samples while fresh use the median of the
+last nine replay observations, averaging the middle pair when fewer than nine
+samples give an even count. For pure prefill graphs (`PREFILL`,
+`TERMINAL_PREFILL`, and `SCORED_PREFILL`) and mixed graphs (`MIXED`), samples
+are stratified across six positive-fill and KV-context depth buckets
+(`u <= 0.5` vs `u > 0.5` crossed with `< 4096`, `4096..32768`, and `>= 32768`
+starting tokens), plus a zero-fill bucket for decode-only `MIXED` executions
+(`work == 0`), each retaining a nine-sample rolling median.
 Predictions fit a three-parameter nonnegative linear model
 `theta_0 + theta_1 * u + theta_2 * u * (start_position / 4096)` by exact
 relative-error-weighted nonnegative least squares over populated stratum
-medians; when only a narrow fill regime (spread `< 0.15`) has been observed,
-queries above `u_max` apply a bounded constant-throughput upward floor
-`t_at_umax * min(u / u_max, 4)` to the base term (before adding `theta_2 * h`)
-so partial fills cannot discount full-chunk cost estimates or lock out a large
-capacity after TTL reset. When a smaller prefill capacity has no deep-context observations
+medians; when only a narrow positive-fill regime (`pos_u_max > 0`,
+`pos_u_max - pos_u_min < 0.15` across positive-fill strata) has been observed,
+queries above `pos_u_max` apply a bounded constant-throughput upward floor
+`pos_t_at_umax * min(u / pos_u_max, 4)` to the base term (before adding
+`theta_2 * h`) so partial fills cannot discount full-chunk cost estimates or
+lock out a large capacity after TTL reset, even after zero-fill `MIXED` samples
+have been recorded. Decode-only `MIXED` queries (`work == 0`) use `theta_0`
+only when a `zero_fill` sample anchors it and `theta_0 > 0`, falling back to
+the lowest-fill observed median (`t_at_umin`) otherwise so positive-fill-only
+fits never extrapolate decode-only latency toward zero. When a `MIXED` entry
+has recorded only `zero_fill` samples (`pos_u_max == 0`), decode-only queries
+use that observed median while positive-fill queries (`work > 0`) remain
+unmeasured (`0`) until a positive-fill step executes, preventing decode-only
+samples from under-pricing full-chunk prefills or inflating prefill service
+rates. When a
+smaller prefill capacity has no deep-context observations
 (`start_position >= 4096`), it borrows the per-token KV-context slope
 `theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
-same graph kind so deep prompts do not drift down onto stale shallow smaller
-capacities. An entry becomes stale after 30 seconds
-without a valid observation. Its measured cost remains available for selection
-and service-rate normalization. The first valid observation of a stale entry
-replaces its estimate directly (clearing all prefill strata); elapsed time alone
-never makes a measured graph unknown. When multiple packed speculative shapes
+same graph kind (and same `(batch, width)` for `MIXED`) so deep prompts do not
+drift down onto stale shallow smaller capacities. An entry becomes stale after
+30 seconds without a valid observation. Its measured cost remains available for
+selection and service-rate normalization. The first valid observation of a stale
+entry replaces its estimate directly (clearing all fill and context strata);
+elapsed time alone never makes a measured graph unknown. When multiple packed speculative shapes
 cover a `(batch, width)` lookup for service-rate normalization or continuation
 pricing, Helios takes the minimum positive measured duration across matching
 shapes and returns zero only when every matching shape is unmeasured.

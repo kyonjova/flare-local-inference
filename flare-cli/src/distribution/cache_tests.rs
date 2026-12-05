@@ -716,31 +716,11 @@ fn selected_tp2_rank1_closure_excludes_other_deployments_and_ranks() {
         .find(|rank| rank.rank == 1)
         .unwrap();
     let mut expected_ids = std::collections::BTreeSet::new();
-    for initializer in &rank.initializers {
-        if let Some(slice) = initializer
-            .source
-            .as_ref()
-            .and_then(|use_| use_.slice.as_ref())
-        {
+    rank.visit_payload_uses(|use_| {
+        if let Some(slice) = use_.slice() {
             expected_ids.insert(slice.payload_id.clone());
         }
-    }
-    for resource in &rank.resources {
-        if let Some(stored) = resource.stored.as_ref() {
-            expected_ids.insert(stored.payload_id.clone());
-        }
-    }
-    for module in &rank.modules {
-        for global in &module.globals {
-            if let Some(slice) = global
-                .contents
-                .as_ref()
-                .and_then(|use_| use_.slice.as_ref())
-            {
-                expected_ids.insert(slice.payload_id.clone());
-            }
-        }
-    }
+    });
     for asset in &core_verified.core().assets {
         if let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) {
             expected_ids.insert(slice.payload_id.clone());

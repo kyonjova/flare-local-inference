@@ -88,7 +88,7 @@ pub struct Snapshot {
     pub active: u64,
     /// Requests waiting inside the model scheduler, excluding its ingress channel.
     pub pending: u64,
-    /// Requests whose generation completed successfully.
+    /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
     pub completed: u64,
     /// Requests whose reasoning was closed by their hard token budget.
     pub reasoning_budget_cuts: u64,
@@ -275,7 +275,7 @@ pub(super) struct Metrics {
     host_retirement_pinned: AtomicU64,
     host_restores_by_tier: [AtomicU64; 3],
     host_lookup_outcomes: [AtomicU64; 5],
-    host_store_reasons: [AtomicU64; 6],
+    host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
     host_cost_sums: [AtomicU64; 3],
@@ -287,6 +287,8 @@ pub(super) struct Metrics {
     host_held: [AtomicU64; 2],
     host_expired: [AtomicU64; 2],
     host_rows_thinned: [AtomicU64; 2],
+    host_spill_skipped_unprofitable: [AtomicU64; 2],
+    host_spill_skipped_unprofitable_bytes: [AtomicU64; 2],
     host_packed_records: [AtomicU64; 2],
     host_per_rank_records: [AtomicU64; 2],
     host_abandoned_stores: AtomicU64,
@@ -534,6 +536,7 @@ impl Metrics {
             StoreOutcome::Present => 0,
             StoreOutcome::Retry(reason) => reason as usize + 1,
             StoreOutcome::Oversize => 5,
+            StoreOutcome::Unprofitable => 6,
         };
         self.host_store_reasons[reason].fetch_add(1, Ordering::Relaxed);
     }
@@ -629,6 +632,12 @@ impl Metrics {
                 .store(stats.deeper_link_records[tier], Ordering::Relaxed);
             self.host_deeper_link_pages[tier]
                 .store(stats.deeper_link_pages[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable[tier]
+                .store(stats.spill_skipped_unprofitable[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable_bytes[tier].store(
+                stats.spill_skipped_unprofitable_bytes[tier],
+                Ordering::Relaxed,
+            );
             for reason in 0..flare_selene::RootReason::COUNT {
                 self.host_root_records[tier][reason]
                     .store(stats.root_records[tier][reason], Ordering::Relaxed);
@@ -863,6 +872,20 @@ impl Metrics {
                 );
             }
         }
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_total Spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n");
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_bytes_total Bytes of spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n");
+        for (i, tier) in ["nvme", "pool"].into_iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable[i].load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_bytes_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
+            );
+        }
         for (name, label, names, counters) in [
             ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
             ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
@@ -901,7 +924,13 @@ impl Metrics {
             (
                 "host_cache_store_reasons_total",
                 &[
-                    "present", "inflight", "slabs", "queue", "budget", "oversize",
+                    "present",
+                    "inflight",
+                    "slabs",
+                    "queue",
+                    "budget",
+                    "oversize",
+                    "unprofitable",
                 ][..],
                 &self.host_store_reasons[..],
             ),
@@ -1105,7 +1134,7 @@ impl Metrics {
             ),
             (
                 "requests_completed_total",
-                "Requests whose model generation completed successfully, including explicit token stops.",
+                "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
                 &self.completed,
             ),
             (
@@ -1115,7 +1144,7 @@ impl Metrics {
             ),
             (
                 "requests_cancelled_total",
-                "Queued or active model requests cancelled before completion.",
+                "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
                 &self.cancelled,
             ),
             (
@@ -1532,6 +1561,15 @@ fn render_async_transfer_metrics(
     text: &mut String,
     channels: &[std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>],
 ) {
+    let snapshots: Vec<_> = channels.iter().map(|c| c.snapshot()).collect();
+    render_async_transfer_snapshots(text, &snapshots);
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_async_transfer_snapshots(
+    text: &mut String,
+    snapshots: &[crate::async_transfer::AsyncTransferSnapshot],
+) {
     text.push_str(
         "# HELP flare_async_transfer_device_pool_bytes Mapped device pool capacity in bytes.\n\
          # TYPE flare_async_transfer_device_pool_bytes gauge\n\
@@ -1554,8 +1592,8 @@ fn render_async_transfer_metrics(
          # HELP flare_async_transfer_last_error Most recent non-zero async transfer error code (0 when error-free).\n\
          # TYPE flare_async_transfer_last_error gauge\n",
     );
-    for (rank, channel) in channels.iter().enumerate() {
-        let s = channel.snapshot();
+    for s in snapshots {
+        let rank = s.rank;
         let label = escape_prometheus_label(&s.name);
         let _ = writeln!(
             text,
@@ -1586,6 +1624,47 @@ fn render_async_transfer_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn async_transfer_metrics_label_true_rank_ids_not_flat_vector_indices() {
+        use crate::async_transfer::{AsyncTransferSnapshot, ChannelState};
+
+        let make = |name: &str, rank: usize, submitted: u64| AsyncTransferSnapshot {
+            name: name.into(),
+            rank,
+            state: ChannelState::Running,
+            device_pool_bytes: 1024,
+            host_pool_bytes: 2048,
+            extent_count: 4,
+            submitted_cmds: submitted,
+            completed_cmds: submitted,
+            canceled_cmds: 0,
+            rejected_cmds: 0,
+            bytes_disk_to_host: 0,
+            bytes_host_to_dev: 0,
+            bytes_disk_to_dev: 0,
+            last_error: 0,
+        };
+        let snapshots = vec![
+            make("experts_a", 0, 11),
+            make("experts_b", 0, 22),
+            make("experts_a", 3, 33),
+        ];
+        let mut text = String::new();
+        render_async_transfer_snapshots(&mut text, &snapshots);
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"0\"} 11\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_b\",rank=\"0\"} 22\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"3\"} 33\n"
+        ));
+        assert!(!text.contains("rank=\"1\""));
+        assert!(!text.contains("rank=\"2\""));
+    }
 
     #[test]
     fn checkpoint_metrics_report_capture_roles_rejection_reasons_work_and_reservations() {
@@ -2079,6 +2158,29 @@ mod tests {
             "flare_host_cache_inbound_bytes_per_second 1500000000\n",
         ] {
             assert!(pooled.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn spill_skipped_unprofitable_metrics_and_store_reason_render() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.host_store_outcome(flare_selene::StoreOutcome::Unprofitable);
+        metrics.store(StoreStats {
+            spill_skipped_unprofitable: [3, 5],
+            spill_skipped_unprofitable_bytes: [1024, 4096],
+            ..StoreStats::default()
+        });
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n",
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"nvme\"} 3\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"pool\"} 5\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"nvme\"} 1024\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"pool\"} 4096\n",
+            "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
         }
     }
 }

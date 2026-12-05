@@ -810,11 +810,14 @@ memory budget. The cache remains fixed in size while serving and warms
 from requests each time the server starts.
 
 `--embedding-table-resident-scales` loads the original scale plane into immutable
-host RAM before KV sizing. Disk-backed tables enable this by default unless any
-selected GPU shares host memory, as on DGX Spark. Explicit enable and disable
-flags override the hardware default on each host. RAM table storage and cores
-without embedding tables do not enable it automatically. It applies to every
-table in the core's embedding catalog, including Qwen PLE and DeepSeek Engram. The loader uses the declared
+host RAM before KV sizing. Disk-backed tables carrying scales enable this by
+default unless any selected GPU shares host memory, as on DGX Spark. Explicit
+enable and disable flags override the hardware default on each host; explicitly
+enabling it fails loading when the core has no embedding tables or when no table
+in the catalog carries a scale plane (such as single-plane `BF16` tables). RAM
+table storage, cores without embedding tables, and single-plane tables do not
+enable it automatically. It applies to every table with a scale plane in the
+core's embedding catalog, including Qwen PLE and DeepSeek Engram. The loader uses the declared
 weight and scale row sizes; it does not select behavior by model identity.
 Weight rows remain on disk, and a row-cache miss reads
 only the weight plane. The resident scale allocation is additional to
@@ -913,7 +916,12 @@ These are startup sizing budgets, not OS-enforced quotas. Pools stay fixed
 during serving; Flare does not resize them as other processes allocate memory.
 Startup reports the requested policies, loaded footprint, per-rank cache
 budgets, allocated KV tokens, and whether memory, the selected KV ceiling, or
-prepared virtual extents limited the pool. TP ranks agree on a capacity each
+prepared virtual extents limited the pool. On Linux integrated GPUs, the `Plan
+cache` summary also appends `MemFree / MemAvailable / Cached` from
+`/proc/meminfo`, emits a stderr warning when KV sizing is limited by memory and
+`MemAvailable - MemFree` exceeds 10 GiB, and attaches those counts (with a
+`drop_caches` hint when the reclaimable gap exceeds 4 GiB) to
+`CUDA_ERROR_OUT_OF_MEMORY` failures during CUDA context creation. TP ranks agree on a capacity each
 can back. Runtime memory flags reuse the same prepared core and do not
 alter preparation or captured graphs. They are absent
 from `ignition export` and the diagnostic `ignition debug-serve` commands.
@@ -1364,7 +1372,7 @@ file or an invalid runtime setting is an error. Help does not read the file.
 
 Native `flare run` applies `[server] host`, `port`, `api_key`, `advertise`, `thinking_token_budget`,
 and `scheduler_checkpoint_extra_work_fraction`,
-`[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
+`[memory] reserve`, `pool_vram`, and `pool_ram`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
 use `[paths] core_cache`. Flags override these defaults, including explicit
 zero limits and values equal to the built-in defaults. An empty `--api-key-file`
@@ -1408,6 +1416,8 @@ max_concurrency = 4
 
 [memory]
 reserve = "0"                     # GPU memory left for processes started later.
+# pool_vram = ""                  # Per-GPU ceiling for Capacity::DEVICE_POOL allocations (0, 12G, -8G, 0.25).
+# pool_ram = ""                   # Per-rank ceiling for pinned AsyncTransfer host pools (0, 32G, -16G, 0.5).
 
 [prefix_cache]
 memory = ""                      # Warm checkpoints and CPU inputs; empty or 0: no warm tier. Intake is additional.
@@ -1455,8 +1465,11 @@ The request controls the seed.
 `memory.reserve` exists for one case: a process that starts after Flare and
 needs GPU memory. Processes already running when Flare starts need no
 setting, because supply is free memory rather than card size. Preparation records
-it as the core's serving reserve. Native serving uses an explicit host configuration
-value in preference to that recorded reserve.
+it as the core's serving reserve. Native serving (`flare run` and `flare orbit
+run`) uses an explicit host configuration value in preference to that recorded
+reserve; on `orbit run`, the inherited value applies at launch when neither the
+command line nor a saved persistent group sets `--memory-limit`, and is never
+persisted into the group definition.
 
 The GPU prefix cache is derived. It holds model states at instruction,
 prompt, and answer boundaries so that later requests repeating a prefix skip
@@ -1486,7 +1499,7 @@ Configuration assigns each decision to one owner:
 | KV pages and GPU prefix-cache rows | Derived from available memory, graph cost, and concurrency |
 | KV history ceiling | Runtime `--kv-cache-limit` |
 | Serving memory budget | Runtime `--memory-limit`, then configured `[memory] reserve`, then the core reserve |
-| Preparation headroom | 1 GiB for compiled warmup and capture, plus 128 KiB per effective prefill token above 4096, including mixed prompt/decode rows |
+| Preparation headroom | 1 GiB for compiled warmup and capture (128 MiB when all selected GPUs are `<= 16 GiB` Linux integrated SoCs), plus 128 KiB per effective prefill token above 4096, including mixed prompt/decode rows |
 | Serving driver margin | 64 MiB after graph upload |
 | Prefill chunk | Recipe default, overridden by `--prefill-chunk-size` |
 | Speculation | Recipe default, overridden by `--no-mtp` and the advanced speculation flags |

@@ -75,6 +75,10 @@ jobs:
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
+      - name: Test Windows desktop bridge
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
       - name: Exercise native Windows executable
         if: runner.os == 'Windows'
         shell: pwsh

@@ -167,29 +167,58 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release version update failed.' }
       - name: Build the desktop client
         run: ./scripts/build_winui.ps1 -Platform ${{ matrix.platform }} -SingleFile
-      - name: Package the desktop client and license notices
+      - name: Build the CLI
         run: |
           . ./scripts/dev_windows.ps1
+          $env:CARGO_TARGET_DIR = Join-Path $localDev 'winui-target'
+          cargo --config "target.${{ matrix.target }}.rustflags=['-C','target-feature=+crt-static']" `
+            build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw "CLI build failed with exit code $LASTEXITCODE." }
+      - name: Package the CLI, desktop client, and license notices
+        run: |
+          . ./scripts/dev_windows.ps1
+          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\release\flare.exe'
           rustup component add rust-docs
           if ($LASTEXITCODE -ne 0) { throw 'Rust documentation component installation failed.' }
-          python packaging/archive.py --binary .local-dev/winui/${{ matrix.platform }}/SingleFile/Flare.exe --target ${{ matrix.target }} --winui-packages .local-dev/native-packages --output $env:ARCHIVE
+          python packaging/archive.py --binary $cli --desktop-binary .local-dev/winui/${{ matrix.platform }}/SingleFile/flare-app.exe --target ${{ matrix.target }} --winui-packages .local-dev/native-packages --output $env:ARCHIVE
           if ($LASTEXITCODE -ne 0) { throw 'Archive packaging failed.' }
-      - name: Start the packaged desktop client
+      - name: Verify the packaged CLI and desktop client
         run: |
+          . ./scripts/dev_windows.ps1
           $extract = Join-Path $env:RUNNER_TEMP 'flare-archive'
           Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $extract
-          foreach ($file in @('Flare.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\PyTorch.txt',
+          foreach ($file in @('flare.exe', 'flare-app.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\PyTorch.txt',
                   'third_party\rust\README.md', 'third_party\rust-standard-library\version.txt', 'third_party\nuget\README.md')) {
               $path = Join-Path $extract "flare\$file"
               if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
                   throw "$env:ARCHIVE lacks flare\$file."
               }
           }
-          # Launch from a directory that holds only the executable.
+          # Verify the CLI from a directory that holds only flare.exe.
+          $cliLaunch = Join-Path $env:RUNNER_TEMP 'flare-cli-launch'
+          New-Item -ItemType Directory -Path $cliLaunch | Out-Null
+          Copy-Item -LiteralPath (Join-Path $extract 'flare\flare.exe') -Destination $cliLaunch
+          $cli = Join-Path $cliLaunch 'flare.exe'
+          $dependents = & dumpbin /nologo /dependents $cli
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed to inspect flare.exe.' }
+          $vcRuntime = $dependents | Where-Object { $_ -match '(?i)^\s*(vcruntime|msvcp|concrt|vcomp)[^ ]*\.dll\s*$' }
+          if ($vcRuntime) { throw "flare.exe must link the static C runtime; found dynamic VC++ runtime imports: $($vcRuntime -join ', ')" }
+          $reported = (& $cli --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "flare.exe --version failed with exit code $LASTEXITCODE." }
+          if ($reported -ne "flare $env:VERSION") { throw "flare.exe --version printed `"$reported`"; expected `"flare $env:VERSION`"." }
+          foreach ($command in @('run', 'download', 'models')) {
+              & $cli $command --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "flare.exe $command --help failed with exit code $LASTEXITCODE." }
+          }
+          & $cli agent
+          if ($LASTEXITCODE -eq 0) { throw 'flare.exe accepted unsupported multi-host serving.' }
+          # Reset the native exit code so GitHub Actions' PowerShell step epilogue does not fail on the expected rejection.
+          $global:LASTEXITCODE = 0
+          # Launch the desktop client from a directory that holds only flare-app.exe.
           $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
           New-Item -ItemType Directory -Path $launch | Out-Null
-          Copy-Item -LiteralPath (Join-Path $extract 'flare\Flare.exe') -Destination $launch
-          $launcher = Start-Process -FilePath (Join-Path $launch 'Flare.exe') -WorkingDirectory $launch -PassThru
+          Copy-Item -LiteralPath (Join-Path $extract 'flare\flare-app.exe') -Destination $launch
+          $launcher = Start-Process -FilePath (Join-Path $launch 'flare-app.exe') -WorkingDirectory $launch -PassThru
           # Windows PowerShell reports no exit code unless the handle is opened before the process exits.
           $null = $launcher.Handle
           if (-not $launcher.WaitForExit(120000)) {

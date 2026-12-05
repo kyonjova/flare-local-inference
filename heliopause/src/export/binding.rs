@@ -886,6 +886,9 @@ fn append_planes(
 ) -> super::Result<()> {
     for name in ["weights", "scales"] {
         if let Some(parts) = value.get_mut(name) {
+            if parts.is_null() {
+                continue;
+            }
             let sources: Vec<super::FileSource> = serde_json::from_value(parts.clone())?;
             *cursor = align(*cursor)?;
             let start = *cursor;
@@ -1143,15 +1146,23 @@ mod stage_tests {
     }
 }
 
-#[pyfunction(signature = (roots, *, excluded_directories = None))]
+#[pyfunction(signature = (roots, *, excluded_directories = None, excluded_files = None))]
 fn export_source_identity(
     py: Python<'_>,
     roots: Vec<std::path::PathBuf>,
     excluded_directories: Option<Vec<std::path::PathBuf>>,
+    excluded_files: Option<Vec<std::path::PathBuf>>,
 ) -> PyResult<String> {
-    py.detach(|| match excluded_directories {
-        Some(excluded) => super::source_identity::source_identity_excluding(&roots, &excluded),
-        None => super::source_identity::source_identity(&roots),
+    py.detach(|| {
+        let mut excluded = excluded_directories.unwrap_or_default();
+        if let Some(files) = excluded_files {
+            excluded.extend(files);
+        }
+        if excluded.is_empty() {
+            super::source_identity::source_identity(&roots)
+        } else {
+            super::source_identity::source_identity_excluding(&roots, &excluded)
+        }
     })
     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
@@ -1354,7 +1365,7 @@ pub(crate) fn serving_metadata(
         .or_insert("mtp".into());
     let contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
     if let Some(model_contract) = contract.model_contract.as_ref() {
-        helios_core::runtime_core::validate_core_parameters(model_contract)?;
+        helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
     }
     index.contract = Some(contract);
     Ok(assets.clone())

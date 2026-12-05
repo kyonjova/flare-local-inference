@@ -56,6 +56,39 @@ impl PromptMetadataMut<'_> {
     }
 }
 
+/// Device-side grammar masking state for an admitted request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AdmissionGrammar {
+    /// Device grammar masking is disabled (`GrammarEnabled = 0`, all-ones mask).
+    #[default]
+    Disabled,
+    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an all-ones mask
+    /// so non-speculative requests can toggle masks in place without `Restore`.
+    UnmaskedEnabled,
+    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit mask.
+    Masked(Vec<i32>),
+}
+
+impl AdmissionGrammar {
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub fn mask(&self) -> Option<&[i32]> {
+        match self {
+            Self::Masked(mask) => Some(mask.as_slice()),
+            Self::Disabled | Self::UnmaskedEnabled => None,
+        }
+    }
+
+    pub fn mask_mut(&mut self) -> Option<&mut Vec<i32>> {
+        match self {
+            Self::Masked(mask) => Some(mask),
+            Self::Disabled | Self::UnmaskedEnabled => None,
+        }
+    }
+}
+
 pub struct Admission {
     pub handle: RequestHandle,
     pub sampling: SamplingParameters,
@@ -63,7 +96,7 @@ pub struct Admission {
     pub max_new_tokens: u32,
     pub prompt: Vec<u32>,
     pub data: crate::model::PromptData,
-    pub grammar_mask: Option<Vec<i32>>,
+    pub grammar: AdmissionGrammar,
     pub ignore_eos: bool,
     pub prompt_logprobs: bool,
 }
@@ -94,8 +127,8 @@ impl Admission {
                 .iter()
                 .any(|token| *token as usize >= config.contract.input_vocabulary)
             || self
-                .grammar_mask
-                .as_ref()
+                .grammar
+                .mask()
                 .is_some_and(|mask| mask.len() != config.contract.vocabulary.div_ceil(32))
         {
             return Err(
@@ -112,10 +145,15 @@ impl Admission {
 
     #[cfg(feature = "server")]
     pub(crate) fn grammar_updated(&mut self, mask: &[i32]) {
-        self.grammar_mask
-            .as_mut()
+        self.grammar
+            .mask_mut()
             .expect("grammar admission has a mask")
             .copy_from_slice(mask);
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_grammar(&mut self, grammar: AdmissionGrammar) {
+        self.grammar = grammar;
     }
 
     #[cfg(feature = "server")]
@@ -133,18 +171,26 @@ impl Admission {
             prompt.tokens.len(),
             ignore_eos,
             grammar_constrained,
+            grammar_constrained,
         )
     }
 
     #[cfg(feature = "server")]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_continuation(
         config: &ModelConfig,
         handle: RequestHandle,
         prompt: &crate::server::Prompt,
         initial_prompt_tokens: usize,
         ignore_eos: bool,
-        grammar_constrained: bool,
+        grammar_mask_active: bool,
+        grammar_enabled: bool,
     ) -> Result<Self> {
+        let grammar = match prompt.grammar.as_ref() {
+            Some(grammar) if grammar_mask_active => AdmissionGrammar::Masked(grammar.mask().to_vec()),
+            Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
+            _ => AdmissionGrammar::Disabled,
+        };
         let admission = Self {
             handle,
             sampling: prompt.sampling.clone(),
@@ -152,9 +198,7 @@ impl Admission {
             max_new_tokens: prompt.max_new_tokens,
             prompt: prompt.tokens.clone(),
             data: prompt.data.clone(),
-            grammar_mask: grammar_constrained
-                .then(|| prompt.grammar.as_ref().map(|grammar| grammar.mask().to_vec()))
-                .flatten(),
+            grammar,
             ignore_eos,
             prompt_logprobs: prompt.prompt_logprobs,
         };

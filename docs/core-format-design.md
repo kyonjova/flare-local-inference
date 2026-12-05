@@ -89,9 +89,10 @@ Tuning-dependent layouts occupy separate payloads. TP-specific files exist only
 for byte-distinct layouts required by selected deployments.
 
 Offloaded DeepSeek Engram and Qwen PLE tables are stored separately from ordinary
-weight groups. Each full table uses `weights/engram-<index>-weights.safetensors`
+weight groups. Each full two-plane table uses `weights/engram-<index>-weights.safetensors`
 and `weights/engram-<index>-scales.safetensors`, with checkpoint row ordering
-independent of TP size. Every host receives the full table; local ranks share
+independent of TP size; single-plane encodings such as `BF16` omit the `-scales`
+file. Every host receives the full table; local ranks share
 its reader and row cache. Disk backing requires only bounded staging and row
 cache memory. DeepSeek's projection and reduction are TP-sharded, while
 its graph requests use canonical full-table row IDs on every rank. A core
@@ -99,7 +100,7 @@ whose tables record partition-local rows executes with that recorded layout.
 A table recorded with rank-owned row partitions (`EngramTable.shards`) stores
 each partition's planes as
 `deployments/<deployment>/engram-<index>-shard-<position>-weights.safetensors`
-and the matching `-scales` file.
+and, for two-plane encodings, the matching `-scales` file.
 
 Hardware names in deployment IDs and cache-entry names use device identifiers
 such as `gb202` and `gb10`, producing names such as `gb202-tp1` and `gb10-tp2`.
@@ -218,7 +219,7 @@ not substitutes for identifiers.
 | `Initializer` | Allocation name, destination offset, source `PayloadUse`. |
 | `ExecutableResource` | Preassigned resource ID, kind, stored compressed `PayloadSlice`, signed decoded length, 4 MiB chunk metadata, and compressed chunk commitments. |
 | `Module` / `Function` | Cubin resource reference; module reference, symbol, parameter layout and launch attributes. |
-| `Graph` | Graph name, instantiation flags, compressed graph resource reference, node and edge counts, and function dependencies. Graph bytes encode nodes, edges, parameters, and dependencies. The rank's `flare.runtime.Execution` record carries each graph's operation kind, capacities, and input bindings. |
+| `Graph` | Graph name, instantiation flags, compressed graph resource reference, node and edge counts, function dependencies, and optional per-graph SM bounds (`min_compute_sms`, `max_cluster_size`, with `0` meaning unspecified). Graph bytes encode nodes, edges, parameters, and dependencies. The rank's `flare.runtime.Execution` record carries each graph's operation kind, capacities, and input bindings. |
 | `PreparedWeightView` | Semantic tensor name, stable group, dtype, shape, strides, allocation/view binding, source tensor identities and logical ranges, concatenation order, padding/fills, typed packing parameters and locality tile, and quantization statistic domain. |
 | `ExternalExtentTable` | Channel name matching an `Execution.async_transfers` entry, one `Weights`-role `PayloadUse` directory, and ordered `Weights`-role `PayloadUse` segment slices entering the rank's authenticated payload set. Each directory entry is 24 little-endian bytes (`segment_index: u32`, `reserved: u32` which must be zero, `offset: u64`, `length: u64`), validated at export and load for channel direct-I/O alignment and segment bounds. |
 

@@ -219,6 +219,11 @@ class AsyncTransferChannel:
             raise ValueError("async transfer alignment must be a power of two >= 4096")
         if bool(self.extent_directory) != bool(self.extent_segments):
             raise ValueError("async transfer extent_directory and extent_segments must be set together")
+        if self.extent_directory and self.alignment > 4096:
+            raise ValueError(
+                f"async transfer alignment {self.alignment} exceeds core container alignment 4096 "
+                "for external extents"
+            )
 
 
 class PreparedExecution(PreparedGraphBundle):

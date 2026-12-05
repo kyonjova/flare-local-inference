@@ -241,9 +241,14 @@ forwards. Ranks without a worker lend missing forwards to other
 ranks on that host; every serving rank binds and captures its full catalog.
 Concurrency uses a 32 GiB host-RAM estimate per worker, plus device storage on
 integrated GPUs. When that estimate admits no worker, one worker per host may
-start under the 2 GiB minimum host allowance plus integrated device storage.
-These allowances estimate compiler demand; actual peaks depend on the forward.
-Linux cgroup-v2 memory limits also constrain the available RAM used for admission.
+start under the 2 GiB minimum host allowance plus integrated device storage. On
+Linux integrated SoCs with `<= 16 GiB` DRAM, forward worker admission uses a
+128 MiB OS floor, 2 GiB total per concurrent worker (including device storage),
+and a 256 MiB single-worker floor (relying on swap or page reclamation when free
+DRAM is below a worker's ~1 GiB footprint); kernel tuning uses a 128 MiB OS
+floor, 128 MiB growth reserve, and 1 GiB per worker. These allowances estimate
+compiler demand; actual peaks depend on the forward. Linux cgroup-v2 memory
+limits also constrain the available RAM used for admission.
 
 On integrated GPUs, kernel tuning is divided into memory-bounded jobs. The
 terminal dashboard shows the active job number and total job count, with a
@@ -383,8 +388,9 @@ Ignition commands accept `--config PATH`; the default configuration is
 `~/.config/flare/config.toml`. Storage locations are configured with
 `[paths] hub_cache`, `kernel_cache`, and `core_cache`; `[memory] reserve`
 leaves GPU memory available for other processes during preparation and serving.
-Ignition additionally budgets 1 GiB for warm-up and capture, plus 128 KiB per
-effective prefill token above 4096, including mixed prompt/decode rows.
+Ignition additionally budgets 1 GiB for warm-up and capture (128 MiB when all
+selected GPUs are `<= 16 GiB` Linux integrated SoCs), plus 128 KiB per effective
+prefill token above 4096, including mixed prompt/decode rows.
 Preparation KV backing covers a prefill chunk plus boundary pages per captured request row, unless an
 explicit preparation page count is supplied programmatically. Continuation
 backing covers the null row, live request and verification rows, and snapshot
@@ -481,8 +487,9 @@ check. GPU weights, KV, registered host buffers, resident embedding tables,
 compiler workers, and the OS compete for that memory. Set `[memory] reserve`
 for host activity as well as driver headroom; `reserve = "4G"` leaves four GiB
 outside the model's cache budget. RAM embedding tables load before cache
-sizing. Disk embedding tables use bounded staging and can retain their scale
-planes in RAM with `--embedding-table-resident-scales`. The loader accounts for
+sizing. Disk embedding tables use bounded staging and, for tables carrying a
+scale plane, can retain their scale planes in RAM with
+`--embedding-table-resident-scales`. The loader accounts for
 resident scales and the optional row cache before sizing KV, for both PLE and
 Engram cores. Disk tables default to a 1 GiB host-RAM row cache per Spark;
 `--embedding-table-cache-size` overrides it, and `0` disables it.

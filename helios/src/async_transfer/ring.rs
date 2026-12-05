@@ -28,6 +28,20 @@ pub const NO_COMPLETION_SLOT: u32 = u32::MAX;
 /// Sentinel [`TransferCommand::host_offset`] selecting an internal pinned bounce slot
 /// for fused [`Opcode::DiskToDev`] transfers when no caller-managed host slot is supplied.
 pub const BOUNCE_HOST_OFFSET: u64 = u64::MAX;
+/// High bit set on a 64-bit completion word when an accepted transfer fails with a storage
+/// or CUDA error instead of publishing the caller-requested success `signal_value`.
+///
+/// Valid caller-requested `signal_value` cookies occupy the lower 63 bits
+/// (`(signal_value & COMPLETION_ERROR_BIT) == 0`). On [`ErrorCode::IoFailure`] or
+/// [`ErrorCode::CudaFailure`], the worker publishes [`completion_error_sentinel`] so consumers
+/// never mistake a failed transfer for valid payload bytes.
+pub const COMPLETION_ERROR_BIT: u64 = 1u64 << 63;
+
+/// Encode a nonzero [`ErrorCode`] into the 64-bit completion-slot fault sentinel.
+#[inline]
+pub const fn completion_error_sentinel(code: ErrorCode) -> u64 {
+    COMPLETION_ERROR_BIT | (code as u32 as u64)
+}
 
 /// Control header feature bit indicating VRAM completion slots are configured.
 pub const FLAG_DEVICE_COMPLETIONS: u32 = 1 << 0;
@@ -136,6 +150,7 @@ pub enum ErrorCode {
     IoFailure = 9,
     CudaFailure = 10,
     RingOverrun = 11,
+    InvalidSignalValue = 12,
 }
 
 /// One validated, read-only byte extent backed by an opened core file.
@@ -375,6 +390,9 @@ pub fn validate_command(
     } else {
         return Err(ErrorCode::CompletionSlotOutOfRange);
     };
+    if completion_slot.is_some() && (cmd.signal_value & COMPLETION_ERROR_BIT) != 0 {
+        return Err(ErrorCode::InvalidSignalValue);
+    }
 
     match opcode {
         Opcode::CancelEpoch => Ok(ValidatedCommand::CancelEpoch {
@@ -599,6 +617,24 @@ mod tests {
         assert_eq!(
             validate_command(&fused, &extents, 0, 16384, 8, 4096, 4096),
             Err(ErrorCode::HostRangeOutOfBounds)
+        );
+        // Reserved error-sentinel bit in signal_value is rejected when a completion slot is used.
+        let mut bad_sig = fused;
+        bad_sig.signal_value = COMPLETION_ERROR_BIT | 1;
+        assert_eq!(
+            validate_command(&bad_sig, &extents, 0, 16384, 8, 4096, 8192),
+            Err(ErrorCode::InvalidSignalValue)
+        );
+        // Ignored when NO_COMPLETION_SLOT is selected.
+        bad_sig.completion_slot = NO_COMPLETION_SLOT;
+        assert!(validate_command(&bad_sig, &extents, 0, 16384, 8, 4096, 8192).is_ok());
+        assert_eq!(
+            completion_error_sentinel(ErrorCode::IoFailure),
+            COMPLETION_ERROR_BIT | (ErrorCode::IoFailure as u64)
+        );
+        assert_eq!(
+            completion_error_sentinel(ErrorCode::CudaFailure),
+            COMPLETION_ERROR_BIT | (ErrorCode::CudaFailure as u64)
         );
     }
 

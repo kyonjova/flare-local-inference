@@ -155,6 +155,14 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         }
     }
 
+    fn device_pools(&mut self, local: &[u64]) -> flare_helios::Result<Vec<u64>> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_device_pools(peers, local),
+            Membership::Peer(stream) => rendezvous::propose_device_pools(stream, local),
+        }
+    }
+
     fn pool(
         &mut self,
         offer: flare_helios::offload::shard::PoolOffer,
@@ -308,6 +316,24 @@ mod pool_tests {
             assert_eq!(started.recv().unwrap(), peer_approved);
             assert_eq!(zero.join().unwrap(), peer_approved);
         }
+    }
+
+    #[test]
+    fn device_pools_agreement_exchanges_cluster_minimum() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let zero = listener.accept().unwrap().0;
+        let zero_handle = std::thread::spawn(move || {
+            Membership::Zero(vec![RankStream::Tcp(zero)])
+                .device_pools(&[80 << 30, 16 << 30])
+                .unwrap()
+        });
+        let peer_agreed = Membership::Peer(RankStream::Tcp(peer))
+            .device_pools(&[64 << 30, 24 << 30])
+            .unwrap();
+        let expected = vec![64 << 30, 16 << 30];
+        assert_eq!(peer_agreed, expected);
+        assert_eq!(zero_handle.join().unwrap(), expected);
     }
 }
 

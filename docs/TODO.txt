@@ -14,6 +14,14 @@
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
 
+[ ] Qualify core-declared FP32 `core_parameters` on GPU: export and serve a
+    core that declares `core_parameters` through `flare run` (including
+    mixed-parameter batches and speculative decoding), verify loading and
+    serving a pre-existing declaration-free core on the same runtime, and
+    verify `--direct` GPU execution with a recipe that declares
+    `core_parameters`. Close when those GPU runs pass and the qualification
+    notes in docs/api.md and docs/direct-execution.md are updated.
+
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
@@ -315,7 +323,7 @@
     integration test. A CRLF checkout changes the hash used by the upgrade check.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
-    inference, Flare.exe on a machine without the development environment,
+    inference, flare-app.exe on a machine without the development environment,
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
 
@@ -377,3 +385,9 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+
+[ ] Measure the unresolved kernel-argument diagnostic on a four-GPU DeepSeek
+    V4.1 export (issue #266) and an eight-GPU W4A8 MoE export, recording
+    per-rank aligned occurrence and distinct-address counts. Close when both
+    exports have run on four-GPU and eight-GPU hardware and the per-rank
+    counts and printed per-kernel examples have been reviewed.

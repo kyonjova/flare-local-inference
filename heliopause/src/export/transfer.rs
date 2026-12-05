@@ -553,10 +553,10 @@ pub(crate) fn send_rank(
     let mut hashed_bytes = 0;
     let mut files = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    for part in &output.payload {
-        let path = &part.source.path;
+    output.try_visit_source_paths(|source_path| -> Result<()> {
+        let path = source_path.path();
         if files.contains_key(path) {
-            continue;
+            return Ok(());
         }
         let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
         let file = Arc::new(super::io::open_read(path)?);
@@ -586,7 +586,8 @@ pub(crate) fn send_rank(
             },
         );
         identities.insert(path.clone(), before);
-    }
+        Ok(())
+    })?;
     scan_phase.finish(format!(
         "{} files, {hashed_bytes} bytes hashed",
         files.len()
@@ -901,12 +902,10 @@ fn receive_rank(
             "declared payload objects are missing from the rank export inventory",
         ));
     }
-    let referenced: BTreeSet<_> = manifest
-        .output
-        .payload
-        .iter()
-        .map(|p| p.source.path.clone())
-        .collect();
+    let mut referenced = BTreeSet::new();
+    manifest.output.visit_source_paths(|source_path| {
+        referenced.insert(source_path.path().clone());
+    });
     // Cache-backed declared payload objects are inventory entries that no logical
     // payload part references, so both sets together must describe the manifest.
     let objects: BTreeSet<_> = manifest
@@ -978,17 +977,30 @@ fn receive_rank(
         }
         targets.insert(name.clone(), target);
     }
-    for part in &manifest.output.payload {
-        if part
-            .source
-            .offset
-            .checked_add(part.source.nbytes)
-            .filter(|&end| end <= manifest.files[&part.source.path].size)
-            .is_none()
-        {
-            return Err(invalid("rank export source range exceeds its file"));
+    manifest.output.try_visit_source_paths(|source_path| -> Result<()> {
+        match source_path {
+            super::RankSourcePath::PayloadPart {
+                path,
+                offset,
+                nbytes,
+            } => {
+                if offset
+                    .checked_add(nbytes)
+                    .filter(|&end| end <= manifest.files[path].size)
+                    .is_none()
+                {
+                    return Err(invalid("rank export source range exceeds its file"));
+                }
+            }
+            super::RankSourcePath::ExternalExtentDirectory { path, .. }
+            | super::RankSourcePath::ExternalExtentSegment { path, .. } => {
+                if manifest.files[path].size == 0 {
+                    return Err(invalid("rank export external extent source file is empty"));
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     cache_phase.finish(format!(
         "{cached_files} cached files, {cached_bytes} bytes available"
     ));
@@ -1090,9 +1102,9 @@ fn receive_rank(
         }
         completion(channel, &names, &manifest.files, false)
     })?;
-    for part in &mut manifest.output.payload {
-        part.source.path = targets[&part.source.path].clone();
-    }
+    manifest.output.visit_source_paths_mut(|path| {
+        *path = targets[path].clone();
+    });
     manifest.output.staging = None;
     let leases = crate::export::PayloadLeases(
         installed.into_inner().map_err(|_| invalid("payload lease lock poisoned"))?,
@@ -2260,5 +2272,51 @@ mod tests {
             .to_string();
         assert!(err.contains("--no-weights"), "{err}");
         let _ = &mut peer_rank;
+    }
+
+    #[test]
+    fn rank_transfer_roundtrips_external_extents_and_rewrites_paths() {
+        let directory = Directory::new();
+        let sender_dir = directory.0.join("sender");
+        fs::create_dir_all(&sender_dir).unwrap();
+        let payload_path = sender_dir.join("payload.bin");
+        let ext_dir_path = sender_dir.join("experts.dir");
+        let ext_seg0_path = sender_dir.join("experts-0.seg");
+        let ext_seg1_path = sender_dir.join("experts-1.seg");
+        let payload_bytes = b"rank-local-payload".to_vec();
+        let ext_dir_bytes = vec![0x11u8; 48];
+        let ext_seg0_bytes = vec![0x22u8; 4096];
+        let ext_seg1_bytes = vec![0x33u8; 8192];
+        fs::write(&payload_path, &payload_bytes).unwrap();
+        fs::write(&ext_dir_path, &ext_dir_bytes).unwrap();
+        fs::write(&ext_seg0_path, &ext_seg0_bytes).unwrap();
+        fs::write(&ext_seg1_path, &ext_seg1_bytes).unwrap();
+
+        let mut source = output(payload_path.clone(), payload_bytes.len() as u64);
+        source.external_extents = vec![super::super::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: ext_dir_path.clone(),
+            segments: vec![ext_seg0_path.clone(), ext_seg1_path.clone()],
+        }];
+
+        let received = roundtrip(&directory, "rank0.sources", &source, false).unwrap();
+        assert_eq!(received.output.external_extents.len(), 1);
+        let transferred = &received.output.external_extents[0];
+        assert_eq!(transferred.channel, "experts");
+        assert_ne!(transferred.directory, ext_dir_path);
+        assert_eq!(transferred.segments.len(), 2);
+        assert_ne!(transferred.segments[0], ext_seg0_path);
+        assert_ne!(transferred.segments[1], ext_seg1_path);
+
+        // Removing sender-local files proves coordinator reads only rewritten local copies.
+        fs::remove_dir_all(&sender_dir).unwrap();
+        assert_eq!(fs::read(&transferred.directory).unwrap(), ext_dir_bytes);
+        assert_eq!(fs::read(&transferred.segments[0]).unwrap(), ext_seg0_bytes);
+        assert_eq!(fs::read(&transferred.segments[1]).unwrap(), ext_seg1_bytes);
+
+        let reloaded = super::super::core::read_sources(&directory.0.join("rank0.sources")).unwrap();
+        assert_eq!(reloaded.external_extents.len(), 1);
+        assert_eq!(reloaded.external_extents[0].directory, transferred.directory);
+        assert_eq!(reloaded.external_extents[0].segments, transferred.segments);
     }
 }

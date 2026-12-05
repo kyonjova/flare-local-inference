@@ -29,5 +29,5 @@ window and taskbar; no external icon file is required at runtime.
 `flare-winui/flare-winui.rc` also embeds `flare-app-128.png` as the
 `IDB_FLARE_TITLE` resource, which supplies the title bar image.
 `flare-winui/resource.h` defines both identifiers. The single-file launcher
-`Flare.exe` embeds `flare-app.ico` as icon resource 1 through
+`flare-app.exe` embeds `flare-app.ico` as icon resource 1 through
 `flare-winui/launcher/build.rs`.

@@ -21,7 +21,7 @@ use crate::{
     execution::{CompletionRecord, ExecutionManifest, GraphKind},
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
-pub use admission::Admission;
+pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -333,6 +333,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
                 .max()
                 .unwrap_or(1),
         ),
+        core_parameters: config.contract.core_parameters.clone(),
     }
 }
 

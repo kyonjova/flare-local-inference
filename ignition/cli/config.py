@@ -24,7 +24,7 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
-    "memory": {"reserve": str},
+    "memory": {"reserve": str, "pool_vram": str, "pool_ram": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str},
@@ -39,6 +39,8 @@ _BUILT_IN = {
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "memory.reserve": "0",
+    "memory.pool_vram": "",
+    "memory.pool_ram": "",
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
@@ -59,6 +61,35 @@ def parse_size(text: str, what: str = "memory size") -> int:
     if match is None:
         raise UsageError(f'{what} {text!r} must be a number with an optional K, M, G, or T suffix, such as "16G"')
     return int(float(match[1]) * (1 << 10 * " KMGT".index((match[2] or " ").upper())))
+
+
+def _validate_pool_memory_limit(text: str, what: str) -> None:
+    """Validate a `[memory] pool_vram` or `pool_ram` limit matching `PoolMemoryLimit`."""
+    value = text.strip()
+    if not value or value == "0":
+        return
+    message = (
+        f"{what} {text!r} must be a nonnegative size (0, 12G), a reserve (-8G), "
+        "or a fraction in [0, 1] (0.25)"
+    )
+    reserve = value.startswith("-")
+    number = value[1:] if reserve else value
+    if any(ch.isascii() and ch.isalpha() for ch in number):
+        try:
+            nbytes = parse_size(number, what)
+        except (UsageError, OverflowError) as error:
+            raise UsageError(message) from error
+        if nbytes >= (1 << 64):
+            raise UsageError(message)
+        return
+    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+        raise UsageError(message)
+    try:
+        fraction = float(number)
+    except ValueError as error:
+        raise UsageError(message) from error
+    if not (math.isfinite(fraction) and 0.0 <= fraction <= 1.0):
+        raise UsageError(message)
 
 
 @dataclass(frozen=True)
@@ -98,6 +129,10 @@ class Configuration:
                 raise UsageError(f"{resolved}: unknown section [{section}]")
         configuration = cls(resolved, values, True)
         parse_size(configuration.get("memory.reserve").value)
+        for key in ("memory.pool_vram", "memory.pool_ram"):
+            value = configuration.get(key).value
+            if value.strip():
+                _validate_pool_memory_limit(value, key.replace(".", " "))
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))

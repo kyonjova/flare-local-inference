@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 13)]
+           "ASYNC_TRANSFER_EDGE ", 16)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -418,6 +418,40 @@ def main():
                  "             !.bQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled])",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled,\n"
+                 "                !.inDemDma = 0, !.inBgDma = 0])",
+                 "FaultedDmaRetainsOwnership"),
+                ("AsyncTransfer",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ \\E flushed \\in 1..before.unflushedIo :\n"
+                 "          after = WithRelease([before EXCEPT !.unflushedIo = @ - flushed])",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ after = WithRelease([before EXCEPT !.unflushedIo = @ + 1])",
+                 "UnflushedIoBounded"),
+                ("AsyncTransfer",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @ - wasHwSignaled])",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @])",
+                 "HwSignaledFaultedSafe"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -445,7 +479,57 @@ def main():
                  "stale generation completion accepted"),
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
+                ("grammar toggle with pending work",
+                 "        if request.pending != 0\n"
+                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
+                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
+                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "set_grammar_constrained accepted a request with pending GPU work"),
+                ("pause_for_park without pending work",
+                 "        if request.pending == 0\n"
+                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
+                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
+                 "pause_for_park accepted a request with no pending work"),
+                ("finish_for_park with pending work",
+                 "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
+                 "        if request.phase == RequestPhase::Inbound {",
+                 "finish_for_park accepted a request with pending GPU work"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
+                ("paused_for_park scheduling bypass",
+                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
+                 "        if request.window_snapshot_ready",
+                 "paused_for_park request was scheduled into a new plan"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
+                [
+                    ("preemption clobbers pending_grammar_park",
+                     "                    && !live.paused_for_park()\n"
+                     "                    && let Some(park) = request.pending_grammar_park.take()",
+                     "                    && false\n"
+                     "                    && let Some(park) = request.pending_grammar_park.take()",
+                     "publish must apply pending_grammar_park before park_if_preempted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens",
+                [
+                    ("try_enter_offload_batch ignores peer gate",
+                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
+                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if Self::offload_must_wait(&state) {",
+                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
+                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if false {",
+                     "try_enter_offload_batch must return None while peer-copy graphs block entry"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs", RANK_TEST, [
                 ("partial readiness", "frame.ready().iter().all(|ready| *ready)",
                  "frame.ready().iter().any(|ready| *ready)", "commit must wait for every peer readiness"),
@@ -722,6 +806,26 @@ def main():
                  "matches!(self.state, ChannelState::Idle | ChannelState::Stopped)",
                  "matches!(self.state, ChannelState::Idle | ChannelState::Stopped | ChannelState::FailedDrain)",
                  "failed drain must retain pinned memory"),
+                ("failed io signaled success cookie",
+                 "                    signal_value: completion_error_sentinel(ErrorCode::IoFailure),",
+                 "                    signal_value: op.signal_value,",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("failed dma signaled success cookie",
+                 "                completion_error_sentinel(ErrorCode::CudaFailure)\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
+                 "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("faulted dma freed bounce slot early",
+                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;",
+                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }",
+                 "faulted DMA must retain inflight and bounce ownership"),
+                ("unflushed io completed ok before flush",
+                 "        if ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "        if false && ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "unflushed IO must not complete with ok=true before kernel submission"),
+                ("hardware-signaled faulted dma clobbered completion slot",
+                 "        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let completion_slot = op.completion_slot;",
+                 "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)

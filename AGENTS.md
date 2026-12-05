@@ -316,6 +316,7 @@ cargo test --locked --release --manifest-path selene/Cargo.toml --features test-
 cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
 cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --target-dir flare-cli/target
 cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
+cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
 cargo test --locked --release --manifest-path flare-cli/Cargo.toml
 ```
 

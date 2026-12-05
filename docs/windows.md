@@ -14,9 +14,10 @@ Ignition can also prepare the single-GPU `qwen3.8-27b` recipe on Windows with
 
 The Windows runtime uses the NVIDIA driver directly through `nvcuda.dll`.
 Python, the CUDA toolkit, WSL, and Wine are not runtime dependencies.
-Install the NVIDIA driver. CLI builds also require the Microsoft Visual C++
-Redistributable for the host architecture. The desktop distribution includes
-its runtime dependencies.
+Install the NVIDIA driver. Default local CLI builds also require the Microsoft
+Visual C++ Redistributable for the host architecture; release `flare.exe`
+binaries link the static C runtime, and the desktop distribution includes its
+runtime dependencies.
 
 On Windows and Unix terminals, startup displays the static banner once.
 Loading progress continues below the static banner.
@@ -138,8 +139,8 @@ configured by `scripts/dev_windows.ps1` builds
 Publisher acceptance, request sampling, graph-capacity selection, and HTTP APIs
 follow the [CLI specification](cli-design.md). The default trust store is
 `Flare\trust.toml` under the Windows Local App Data known folder. `--trust-store`
-selects another path. Ctrl-C and Ctrl-Break drain native work before releasing
-CUDA resources.
+selects another path. Ctrl-C and Ctrl-Break end loading immediately and drain
+native work before releasing CUDA resources once serving has started.
 
 Disk embedding tables use Windows I/O rings with registered files and buffers.
 All core shards share each worker's ring and staging allocation; file indices
@@ -267,7 +268,7 @@ Build from the repository root after setting up the native development tools:
 
 ```powershell
 .\scripts\build_winui.ps1 -Platform ARM64 -SingleFile
-.\.local-dev\winui\ARM64\SingleFile\Flare.exe
+.\.local-dev\winui\ARM64\SingleFile\flare-app.exe
 ```
 
 The default launch reads the same user configuration and core cache as the
@@ -279,7 +280,7 @@ development cache configured by the setup script.
 
 Use `-Platform x64` for an x64 distribution. The helper restores pinned Windows
 App SDK and C++/WinRT packages, links the Rust static library, and bundles the
-Release runtime into one desktop `Flare.exe`. Its launcher silently extracts
+Release runtime into one desktop `flare-app.exe`. Its launcher silently extracts
 the runtime beneath the Windows Local App Data known folder at
 `Flare/Desktop/<ARM64|x64>/<archive-SHA256>` on first launch, then starts the
 native `flare-winui.exe`. Repeat launches reuse the extracted version; versions
@@ -294,8 +295,9 @@ create and validate the embedded ZIP without compiling the launcher. The ZIP
 records file sizes and SHA-256 digests with fixed ordering and timestamps.
 The launcher uses the static C runtime; build outputs are unsigned. An
 installer, signing workflow, and automatic runtime-cache cleanup are not provided.
-[Binary releases](release.md) publish `Flare.exe` with its license notices as
-`flare-windows-amd64.zip` and `flare-windows-arm64.zip`.
+[Binary releases](release.md) publish `flare.exe` and `flare-app.exe` with
+their license notices as `flare-windows-amd64.zip` and
+`flare-windows-arm64.zip`.
 
 Omit `-SingleFile` for the loose development workflow, launching
 `.local-dev\winui\<ARM64|x64>\Release\flare-winui.exe` with its complete

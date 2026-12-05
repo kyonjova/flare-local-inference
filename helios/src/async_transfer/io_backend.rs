@@ -42,6 +42,11 @@ pub trait IoBackend: Send {
     /// Flush any locally staged submission entries to the kernel without blocking.
     fn flush(&mut self) -> io::Result<()>;
 
+    /// Number of staged submission entries not yet accepted by the kernel.
+    fn pending_submissions(&self) -> usize {
+        0
+    }
+
     /// Harvest all currently completed I/O operations without blocking.
     fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> io::Result<()>;
 
@@ -131,6 +136,37 @@ pub mod linux_uring {
             self.queued_sqes += 1;
             Ok(())
         }
+
+        #[cfg(test)]
+        pub(super) fn insert_synthetic_inflight_for_test(&mut self, op_id: OpId, nbytes: u64) {
+            self.expected.insert(op_id, nbytes);
+        }
+    }
+
+    const MAX_EINTR_RETRIES: usize = 16;
+
+    pub(super) fn flush_queued_sqes(
+        queued_sqes: &mut usize,
+        mut submit: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let mut eintr_retries = 0usize;
+        while *queued_sqes > 0 {
+            match submit() {
+                Ok(0) => break,
+                Ok(submitted) => {
+                    *queued_sqes = queued_sqes.saturating_sub(submitted);
+                    eintr_retries = 0;
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                    eintr_retries += 1;
+                    if eintr_retries >= MAX_EINTR_RETRIES {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     impl IoBackend for IoUringBackend {
@@ -152,12 +188,12 @@ pub mod linux_uring {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if self.queued_sqes == 0 {
-                return Ok(());
-            }
-            let submitted = self.ring.submit()?;
-            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
-            Ok(())
+            let ring = &mut self.ring;
+            flush_queued_sqes(&mut self.queued_sqes, || ring.submit())
+        }
+
+        fn pending_submissions(&self) -> usize {
+            self.queued_sqes
         }
 
         fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> io::Result<()> {
@@ -188,12 +224,16 @@ pub mod linux_uring {
                 for op_id in pending_ids {
                     let cancel = opcode::AsyncCancel::new(op_id).build().user_data(0);
                     if self.ring.submission().is_full() {
-                        let _ = self.ring.submit();
+                        if let Ok(submitted) = self.ring.submit() {
+                            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                        }
                     }
                     // SAFETY: AsyncCancel references no caller buffer.
                     let _ = unsafe { self.ring.submission().push(&cancel) };
                 }
-                let _ = self.ring.submit();
+                if let Ok(submitted) = self.ring.submit() {
+                    self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                }
             }
             let deadline = Instant::now() + timeout;
             while !self.expected.is_empty() {
@@ -201,10 +241,37 @@ pub mod linux_uring {
                 if self.expected.is_empty() {
                     break;
                 }
-                if Instant::now() >= deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() {
                     return false;
                 }
-                let _ = self.ring.submit_and_wait(1);
+                let ts = types::Timespec::from(remaining);
+                let args = types::SubmitArgs::new().timespec(&ts);
+                match self.ring.submitter().submit_with_args(1, &args) {
+                    Ok(submitted) => {
+                        self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ETIME) => {
+                        let _ = self.poll_completions(out);
+                        return self.expected.is_empty();
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(_) => {
+                        if let Ok(submitted) = self.ring.submit() {
+                            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                        }
+                        let _ = self.poll_completions(out);
+                        if self.expected.is_empty() {
+                            break;
+                        }
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            return false;
+                        };
+                        std::thread::sleep(Duration::from_millis(1).min(left));
+                    }
+                }
             }
             true
         }
@@ -288,5 +355,119 @@ pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     #[cfg(not(target_os = "linux"))]
     {
         Ok(Box::new(PreadBackend::new(files)))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{IoBackend, IoCompletion, linux_uring::IoUringBackend};
+    use std::{
+        fs::File,
+        os::fd::FromRawFd,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn uring_cancel_and_drain_bounds_wait_with_timespec() {
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let read_end = unsafe { File::from_raw_fd(pipe_fds[0]) };
+        let write_end = unsafe { File::from_raw_fd(pipe_fds[1]) };
+
+        let mut pipe_backend = IoUringBackend::new(vec![read_end]).expect("create pipe io_uring");
+        let mut buf = [0u8; 64];
+        unsafe {
+            pipe_backend
+                .submit_read(7, 0, 0, buf.as_mut_ptr(), 64)
+                .expect("submit pipe read");
+        }
+        assert_eq!(pipe_backend.pending_submissions(), 1);
+        pipe_backend.flush().expect("flush pipe read");
+        assert_eq!(pipe_backend.pending_submissions(), 0);
+        let mut out: Vec<IoCompletion> = Vec::new();
+        let start = Instant::now();
+        // Cancelable pipe read must drain promptly and return true.
+        assert!(pipe_backend.cancel_and_drain(Duration::from_secs(1), &mut out));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(pipe_backend.in_flight(), 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].op_id, 7);
+        assert!(!out[0].ok);
+        drop(write_end);
+
+        // Verify timeout expiry via submit_with_args + Timespec when an expected op never
+        // completes (AsyncCancel emits -ENOENT with user_data 0, then wait hits ETIME).
+        let mut uncompletable_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(uncompletable_fds.as_mut_ptr()) }, 0);
+        let r2 = unsafe { File::from_raw_fd(uncompletable_fds[0]) };
+        let w2 = unsafe { File::from_raw_fd(uncompletable_fds[1]) };
+        let mut stuck = IoUringBackend::new(vec![r2]).expect("create second io_uring");
+        stuck.insert_synthetic_inflight_for_test(99, 64);
+        out.clear();
+        let timeout = Duration::from_millis(50);
+        let t0 = Instant::now();
+        let drained = stuck.cancel_and_drain(timeout, &mut out);
+        let elapsed = t0.elapsed();
+        assert!(!drained, "uncompleted op must return false on drain timeout");
+        assert!(
+            elapsed >= Duration::from_millis(35) && elapsed < Duration::from_secs(1),
+            "cancel_and_drain elapsed {:?} outside bounded timeout window",
+            elapsed
+        );
+        assert_eq!(stuck.in_flight(), 1);
+        drop(w2);
+    }
+
+    #[test]
+    fn flush_queued_sqes_retries_eintr_handles_partial_submit_and_preserves_unsubmitted_count() {
+        use super::linux_uring::flush_queued_sqes;
+        use std::collections::VecDeque;
+
+        // EINTR retries and partial submissions drain all queued SQEs cleanly.
+        let mut queued = 3usize;
+        let mut responses = VecDeque::from([
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(2),
+        ]);
+        flush_queued_sqes(&mut queued, || responses.pop_front().unwrap()).expect("flush succeeds");
+        assert_eq!(queued, 0);
+        assert!(responses.is_empty());
+
+        // Returning Ok(0) stops the inner loop without spinning while retaining queued > 0
+        // so the worker retries flushing on the next iteration.
+        let mut queued = 2usize;
+        let mut calls = 0usize;
+        flush_queued_sqes(&mut queued, || {
+            calls += 1;
+            Ok(0)
+        })
+        .expect("Ok(0) returns cleanly");
+        assert_eq!(calls, 1);
+        assert_eq!(queued, 2);
+
+        // Non-EINTR errors propagate immediately while keeping unsubmitted SQEs accounted for.
+        let mut queued = 2usize;
+        let mut responses = VecDeque::from([
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        ]);
+        let err = flush_queued_sqes(&mut queued, || responses.pop_front().unwrap())
+            .expect_err("EBUSY propagates");
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(queued, 1);
+
+        // Consecutive EINTR retries are bounded so the worker loop still polls shutdown state.
+        let mut queued = 2usize;
+        let mut eintr_calls = 0usize;
+        let err = flush_queued_sqes(&mut queued, || {
+            eintr_calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        })
+        .expect_err("bounded EINTR retry returns EINTR");
+        assert_eq!(err.raw_os_error(), Some(libc::EINTR));
+        assert_eq!(eintr_calls, 16);
+        assert_eq!(queued, 2);
     }
 }

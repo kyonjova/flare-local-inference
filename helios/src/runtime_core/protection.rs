@@ -1712,27 +1712,27 @@ impl PayloadSource {
     fn supporting_payload_ids(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
         let mut ids = std::collections::BTreeSet::new();
         for rank in self.authorized.verified().ranks() {
-            for initializer in &rank.initializers {
-                let Some(use_) = initializer.source.as_ref() else {
-                    continue;
-                };
-                if use_.role == payload_wire::PayloadRole::InitialState as i32
-                    && let Some(slice) = use_.slice.as_ref()
+            rank.visit_payload_uses(|use_| match use_ {
+                crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_)
+                    if use_.role == payload_wire::PayloadRole::InitialState as i32 =>
                 {
-                    ids.insert(slice.payload_id.clone());
-                }
-            }
-            for module in &rank.modules {
-                for global in &module.globals {
-                    if let Some(slice) = global
-                        .contents
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                    {
+                    if let Some(slice) = use_.slice.as_ref() {
                         ids.insert(slice.payload_id.clone());
                     }
                 }
-            }
+                crate::core::schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_)) => {
+                    if let Some(slice) = use_.slice.as_ref() {
+                        ids.insert(slice.payload_id.clone());
+                    }
+                }
+                crate::core::schema::RankPayloadUse::Initializer(..)
+                | crate::core::schema::RankPayloadUse::ModuleGlobal(_, None)
+                | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+                | crate::core::schema::RankPayloadUse::ExternalExtentSegment(..)
+                | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}
+            });
         }
         for asset in &self.authorized.verified().core().assets {
             let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) else {
@@ -1750,15 +1750,19 @@ impl PayloadSource {
         let mut ids = self.supporting_payload_ids()?;
         if verify_weights {
             for rank in self.authorized.verified().ranks() {
-                for initializer in &rank.initializers {
-                    if let Some(slice) = initializer
-                        .source
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                    {
-                        ids.insert(slice.payload_id.clone());
+                rank.visit_payload_uses(|use_| match use_ {
+                    crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
+                        if let Some(slice) = use_.slice.as_ref() {
+                            ids.insert(slice.payload_id.clone());
+                        }
                     }
-                }
+                    crate::core::schema::RankPayloadUse::ModuleGlobal(..)
+                    | crate::core::schema::RankPayloadUse::Initializer(_, None)
+                    | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+                    | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}
+                });
             }
             if let Some(engram) = self
                 .authorized
@@ -2737,31 +2741,11 @@ impl PayloadAuthorizedCore {
             .find(|body| body.rank as usize == rank)
             .ok_or_else(|| invalid("rank is not part of the verified deployment"))?;
         let mut ids: std::collections::BTreeSet<Vec<u8>> = Default::default();
-        for initializer in &body.initializers {
-            if let Some(slice) = initializer
-                .source
-                .as_ref()
-                .and_then(|use_| use_.slice.as_ref())
-            {
+        body.visit_payload_uses(|use_| {
+            if let Some(slice) = use_.slice() {
                 ids.insert(slice.payload_id.clone());
             }
-        }
-        for resource in &body.resources {
-            if let Some(slice) = resource.stored.as_ref() {
-                ids.insert(slice.payload_id.clone());
-            }
-        }
-        for module in &body.modules {
-            for global in &module.globals {
-                if let Some(slice) = global
-                    .contents
-                    .as_ref()
-                    .and_then(|use_| use_.slice.as_ref())
-                {
-                    ids.insert(slice.payload_id.clone());
-                }
-            }
-        }
+        });
         for asset in &self.source.authorized.verified().core().assets {
             if let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) {
                 ids.insert(slice.payload_id.clone());
@@ -3017,6 +3001,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -3102,6 +3088,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -4553,6 +4541,351 @@ mod payload_core_tests {
             "deduplicated file count cannot exceed primary + payload entries"
         );
         payload.source.release_page_cache();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn external_extents_verification_and_rank_ranges_cover_directory_and_segments() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::{PayloadId, schema::wire as pw};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-ext-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "ext-test".into(),
+            namespace: "ext-test".into(),
+            public_key,
+            development: false,
+        };
+
+        let weights = vec![0x11u8; 32];
+        let weights_id = PayloadId::of(&weights);
+        let mut dir = Vec::with_capacity(48);
+        for seg_idx in 0u32..2 {
+            dir.extend_from_slice(&seg_idx.to_le_bytes());
+            dir.extend_from_slice(&0u32.to_le_bytes());
+            dir.extend_from_slice(&0u64.to_le_bytes());
+            dir.extend_from_slice(&4096u64.to_le_bytes());
+        }
+        let dir_id = PayloadId::of(&dir);
+        let weight_seg = vec![0x22u8; 4096];
+        let weight_seg_id = PayloadId::of(&weight_seg);
+        let state_seg = vec![0x33u8; 4096];
+        let state_seg_id = PayloadId::of(&state_seg);
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let weights_path = write(&stage, "w.bin", &weights);
+        let dir_path = write(&stage, "dir.bin", &dir);
+        let weight_seg_path = write(&stage, "wseg.bin", &weight_seg);
+        let state_seg_path = write(&stage, "sseg.bin", &state_seg);
+        let cubin_path = write(&stage, "k.bin", b"fake cubin");
+        let graph_path = write(&stage, "g.bin", b"fake graph");
+
+        let dir_rel = "deployments/sm120-tp1/rank-0/extents-experts-dir.safetensors";
+        let weight_seg_rel = "weights/extents-experts-seg-0.safetensors";
+        let state_seg_rel = "weights/extents-experts-seg-1.safetensors";
+        let rank = pw::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(crate::runtime_core::wire::Context::default()),
+            allocations: vec![
+                pw::Allocation {
+                    name: "device-0".into(),
+                    nbytes: 32,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: 0,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                pw::Allocation {
+                    name: "dev-pool".into(),
+                    nbytes: 0,
+                    alignment: 4096,
+                    address: Some(0x2000_0000),
+                    memory: 0,
+                    sizing: Some(crate::runtime_core::wire::Sizing {
+                        capacity: crate::runtime_core::wire::Capacity::DevicePool as i32,
+                        unit_bytes: 4096,
+                        maximum: 4,
+                    }),
+                    relocations: vec![],
+                },
+                pw::Allocation {
+                    name: "xfer-ctrl".into(),
+                    nbytes: 8192,
+                    alignment: 4096,
+                    address: Some(0x3000_0000),
+                    memory: crate::runtime_core::wire::Memory::MappedHost as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![pw::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                source: Some(pw::PayloadUse {
+                    slice: Some(pw::PayloadSlice {
+                        payload_id: weights_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: weights.len() as u64,
+                    }),
+                    role: pw::PayloadRole::Weights as i32,
+                }),
+            }],
+            modules: vec![pw::Module {
+                name: "kernel".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            functions: vec![pw::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            graphs: vec![pw::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 1,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            execution: Some(crate::runtime_core::wire::Execution {
+                abi_version: 2,
+                max_active: 4,
+                async_transfers: vec![crate::runtime_core::wire::AsyncTransfer {
+                    name: "experts".into(),
+                    device_pool: "dev-pool".into(),
+                    control: Some(crate::runtime_core::wire::Reference {
+                        allocation: "xfer-ctrl".into(),
+                        offset: 0,
+                    }),
+                    control_bytes: 256 + 16 * 64 + 8 * 8,
+                    device_completions: None,
+                    completion_slots: 8,
+                    ring_capacity: 16,
+                    max_host_pool_bytes: 0,
+                    alignment: 4096,
+                    extents: vec![],
+                }],
+                ..Default::default()
+            }),
+            external_extents: vec![pw::ExternalExtentTable {
+                channel: "experts".into(),
+                directory: Some(pw::PayloadUse {
+                    slice: Some(pw::PayloadSlice {
+                        payload_id: dir_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: dir.len() as u64,
+                    }),
+                    role: pw::PayloadRole::Weights as i32,
+                }),
+                segments: vec![
+                    pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: weight_seg_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weight_seg.len() as u64,
+                        }),
+                        role: pw::PayloadRole::Weights as i32,
+                    },
+                    pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: state_seg_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: state_seg.len() as u64,
+                        }),
+                        role: pw::PayloadRole::InitialState as i32,
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                model_identity: "ext-test/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "ext-test".into(),
+                    official_source: "https://huggingface.co/ext-test/model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                payloads: vec![],
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "ext-test/model".into(),
+                        identity: "ext-test".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: rank,
+                    payloads: vec![
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: "weights/layer-0.safetensors".into(),
+                            source: crate::core::export::pin_file(&weights_path, weights.len() as u64)
+                                .unwrap(),
+                            id: weights_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: dir_rel.into(),
+                            source: crate::core::export::pin_file(&dir_path, dir.len() as u64)
+                                .unwrap(),
+                            id: dir_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: weight_seg_rel.into(),
+                            source: crate::core::export::pin_file(
+                                &weight_seg_path,
+                                weight_seg.len() as u64,
+                            )
+                            .unwrap(),
+                            id: weight_seg_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::InitialState,
+                            relative: state_seg_rel.into(),
+                            source: crate::core::export::pin_file(
+                                &state_seg_path,
+                                state_seg.len() as u64,
+                            )
+                            .unwrap(),
+                            id: state_seg_id,
+                            tensor: None,
+                        },
+                    ],
+                    resources: vec![
+                        PublishResource {
+                            kind: pw::ExecutableKind::Cubin,
+                            path: cubin_path,
+                            nbytes: 10,
+                        },
+                        PublishResource {
+                            kind: pw::ExecutableKind::Graph,
+                            path: graph_path,
+                            nbytes: 10,
+                        },
+                    ],
+                }],
+            }],
+            core_id: [42u8; 32],
+            public_key,
+            accepted: "ext-test".into(),
+            no_weights: false,
+        };
+        crate::core::export::publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+        let publishers = vec![publisher];
+
+        // 1. Clean authorization succeeds and `rank_ranges(0)` includes directory and all segments.
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        let authorized = verified.authorize(&publishers[0].namespace, true).unwrap();
+        let AuthorizedKind::Payload(payload) = &authorized.kind else {
+            panic!("expected payload backend");
+        };
+        let ranges: std::collections::BTreeSet<String> = payload
+            .rank_ranges(0)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.filename)
+            .collect();
+        assert!(ranges.contains(dir_rel), "{ranges:?}");
+        assert!(ranges.contains(weight_seg_rel), "{ranges:?}");
+        assert!(ranges.contains(state_seg_rel), "{ranges:?}");
+        drop(authorized);
+
+        let flip_last_byte = |relative: &str| {
+            let path = core_dir.join(relative);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last = bytes.last_mut().unwrap();
+            *last ^= 0xFF;
+            std::fs::write(&path, bytes).unwrap();
+        };
+
+        // 2. Tampering with the extent directory must fail even with `verify_weights = false`.
+        flip_last_byte(dir_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, false).is_err(),
+            "tampered external_extents directory must fail supporting verification"
+        );
+        flip_last_byte(dir_rel);
+
+        // 3. Tampering with an InitialState segment must fail even with `verify_weights = false`.
+        flip_last_byte(state_seg_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, false).is_err(),
+            "tampered InitialState external_extents segment must fail supporting verification"
+        );
+        flip_last_byte(state_seg_rel);
+
+        // 4. Tampering with a Weights segment passes `verify_weights = false` and fails `verify_weights = true`.
+        flip_last_byte(weight_seg_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(verified.authorize(&publishers[0].namespace, false).is_ok());
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, true).is_err(),
+            "tampered external_extents weight segment must fail verify_weights=true"
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

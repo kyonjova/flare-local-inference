@@ -11,8 +11,9 @@ use std::{
     collections::VecDeque,
     ptr::null_mut,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -32,7 +33,7 @@ use super::{
     ring::{
         ABI_VERSION, ChannelState, ControlHeader, ErrorCode, ExtentEntry,
         FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, TransferCommand,
-        host_completions_offset, validate_command,
+        completion_error_sentinel, host_completions_offset, validate_command,
     },
     scheduler::{CompletionNotice, OpId, TransferScheduler},
 };
@@ -90,6 +91,7 @@ pub(crate) fn bounce_pool_geometry(max_extent_bytes: u64, alignment: u32) -> (us
 #[derive(Clone, Debug)]
 pub struct ChannelConfig {
     pub name: String,
+    pub rank: usize,
     pub device_pool_base: u64,
     pub device_pool_bytes: u64,
     pub host_pool_bytes: u64,
@@ -106,6 +108,7 @@ pub struct ChannelConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsyncTransferSnapshot {
     pub name: String,
+    pub rank: usize,
     pub state: ChannelState,
     pub device_pool_bytes: u64,
     pub host_pool_bytes: u64,
@@ -202,25 +205,148 @@ impl PinnedHostRegion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlCounters {
+    submitted_cmds: u64,
+    completed_cmds: u64,
+    canceled_cmds: u64,
+    rejected_cmds: u64,
+    bytes_disk_to_host: u64,
+    bytes_host_to_dev: u64,
+    bytes_disk_to_dev: u64,
+    last_error: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ControlAccess {
+    Live,
+    Invalidated(ControlCounters),
+}
+
+unsafe fn read_control_counters(control_address: usize) -> ControlCounters {
+    // SAFETY: Caller holds a shared read or exclusive write lock proving `control_address` is live.
+    let header = unsafe { &*(control_address as *const ControlHeader) };
+    ControlCounters {
+        submitted_cmds: header.submitted_cmds.load(Ordering::Relaxed),
+        completed_cmds: header.completed_cmds.load(Ordering::Relaxed),
+        canceled_cmds: header.canceled_cmds.load(Ordering::Relaxed),
+        rejected_cmds: header.rejected_cmds.load(Ordering::Relaxed),
+        bytes_disk_to_host: header.bytes_disk_to_host.load(Ordering::Relaxed),
+        bytes_host_to_dev: header.bytes_host_to_dev.load(Ordering::Relaxed),
+        bytes_disk_to_dev: header.bytes_disk_to_dev.load(Ordering::Relaxed),
+        last_error: header.last_error.load(Ordering::Relaxed),
+    }
+}
+
+/// Lifetime guard around the mapped-host `ControlHeader` so teardown drains active telemetry
+/// readers and captures final counters before `MappedHost` allocations unmap.
+struct ControlRegionGuard {
+    address: usize,
+    access: RwLock<ControlAccess>,
+}
+
+impl ControlRegionGuard {
+    fn new(address: usize) -> Self {
+        Self {
+            address,
+            access: RwLock::new(ControlAccess::Live),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        let guard = self
+            .access
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        matches!(*guard, ControlAccess::Live)
+    }
+
+    fn read_counters(&self) -> ControlCounters {
+        let guard = self
+            .access
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match *guard {
+            ControlAccess::Live => unsafe { read_control_counters(self.address) },
+            ControlAccess::Invalidated(cached) => cached,
+        }
+    }
+
+    fn store_worker_state(&self, state: ChannelState) {
+        let guard = self
+            .access
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if matches!(*guard, ControlAccess::Live) {
+            // SAFETY: Holding the shared read guard prevents teardown from unmapping `address`.
+            unsafe {
+                let header = &*(self.address as *const ControlHeader);
+                header.worker_state.store(state as u32, Ordering::Release);
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut guard = self
+            .access
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if matches!(*guard, ControlAccess::Live) {
+            // SAFETY: Called before `MappedHost` unmap while holding the exclusive write guard.
+            let cached = unsafe { read_control_counters(self.address) };
+            *guard = ControlAccess::Invalidated(cached);
+        }
+    }
+}
+
+/// Monotonically advance one mapped-host 64-bit completion word so a deferred DMA host mirror
+/// cannot regress a reused slot backwards and a fault sentinel (`COMPLETION_ERROR_BIT`) stays sticky.
+#[inline]
+fn update_host_completion(slot: &AtomicU64, value: u64) {
+    slot.fetch_max(value, Ordering::AcqRel);
+}
+
 enum EventCompletionAction {
     None,
     HostOnly(u32, u64),
     HostAndDevice(u32, u64),
 }
 
+impl EventCompletionAction {
+    fn host_mirror_on_drain(self, hardware_signaled: bool) -> Option<(u32, u64)> {
+        match self {
+            Self::HostOnly(slot, val) if hardware_signaled => Some((slot, val)),
+            _ => None,
+        }
+    }
+}
+
 struct PendingEventDma {
     op_id: OpId,
     event: Handle,
+    failed: bool,
+    hardware_signaled: bool,
     completion_action: EventCompletionAction,
+}
+
+struct UntrackedFaultedDma {
+    op_id: OpId,
+    pending_notice: Option<CompletionNotice>,
+    hardware_signaled: bool,
+    host_mirror_on_drain: Option<(u32, u64)>,
+}
+
+enum WorkerExit {
+    StartupFailed(Box<dyn IoBackend>),
+    Drained(bool),
 }
 
 struct WorkerStateInner {
     state: ChannelState,
     stop_requested: Arc<AtomicBool>,
-    join_handle: Option<JoinHandle<bool>>,
+    join_handle: Option<JoinHandle<WorkerExit>>,
     io_backend: Option<Box<dyn IoBackend>>,
     copy_stream: Handle,
-    signal_stream: Handle,
     host_pool: PinnedHostRegion,
     bounce_pool: PinnedHostRegion,
     bounce_slot_bytes: u64,
@@ -238,6 +364,7 @@ pub struct AsyncTransferRuntime {
     driver: Arc<Driver>,
     context: Handle,
     atomic_state: Arc<AtomicU32>,
+    control: ControlRegionGuard,
     inner: Mutex<WorkerStateInner>,
 }
 
@@ -289,7 +416,6 @@ impl AsyncTransferRuntime {
         };
 
         let mut copy_stream = null_mut();
-        let mut signal_stream = null_mut();
         let stream_result = unsafe {
             let mut prev = null_mut();
             let had_prev = (driver.context_get)(&mut prev) == 0;
@@ -300,22 +426,10 @@ impl AsyncTransferRuntime {
                         "cuStreamCreate(async_transfer)",
                         (driver.stream_create)(&mut copy_stream, CU_STREAM_NON_BLOCKING),
                     )
-                })
-                .and_then(|()| {
-                    driver.check(
-                        "cuStreamCreate(async_transfer_signal)",
-                        (driver.stream_create)(&mut signal_stream, CU_STREAM_NON_BLOCKING),
-                    )
                 });
-            if res.is_err() {
-                if !signal_stream.is_null() {
-                    let _ = (driver.stream_destroy)(signal_stream);
-                    signal_stream = null_mut();
-                }
-                if !copy_stream.is_null() {
-                    let _ = (driver.stream_destroy)(copy_stream);
-                    copy_stream = null_mut();
-                }
+            if res.is_err() && !copy_stream.is_null() {
+                let _ = (driver.stream_destroy)(copy_stream);
+                copy_stream = null_mut();
             }
             if had_prev && prev != context {
                 let _ = (driver.context_set)(prev);
@@ -358,18 +472,19 @@ impl AsyncTransferRuntime {
                 .store(ChannelState::Idle as u32, Ordering::Release);
         }
 
+        let control = ControlRegionGuard::new(config.control_address);
         Ok(Arc::new(Self {
             config,
             driver,
             context,
             atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+            control,
             inner: Mutex::new(WorkerStateInner {
                 state: ChannelState::Idle,
                 stop_requested: Arc::new(AtomicBool::new(false)),
                 join_handle: None,
                 io_backend: Some(io_backend),
                 copy_stream,
-                signal_stream,
                 host_pool,
                 bounce_pool,
                 bounce_slot_bytes,
@@ -396,8 +511,17 @@ impl AsyncTransferRuntime {
         self.config.device_pool_bytes
     }
 
+    /// Drain active control-header readers, capture final telemetry counters, and prevent
+    /// future dereferences of `control_address` before mapped-host allocations unmap.
+    pub fn invalidate_control(&self) {
+        self.control.invalidate();
+    }
+
     /// Start the background host polling & transfer thread (`Idle -> Running`).
-    /// Idempotent when already `Running`.
+    ///
+    /// Blocks until the worker thread has bound its CUDA context, created its completion events,
+    /// and published `ChannelState::Running` into `ControlHeader::worker_state`, propagating any
+    /// worker initialization error without transitioning out of `Idle`. Idempotent when `Running`.
     pub fn start(&self) -> Result<()> {
         let mut inner = self
             .inner
@@ -425,6 +549,12 @@ impl AsyncTransferRuntime {
                 ));
             }
         }
+        if !self.control.is_live() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "async transfer control region has been invalidated",
+            ));
+        }
 
         let io_backend = inner.io_backend.take().ok_or_else(|| {
             Error::execution(
@@ -433,13 +563,13 @@ impl AsyncTransferRuntime {
             )
         })?;
         inner.stop_requested.store(false, Ordering::Release);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
 
         let args = WorkerThreadArgs {
             config: self.config.clone(),
             driver: self.driver.clone(),
             context: self.context as usize,
             copy_stream: inner.copy_stream as usize,
-            signal_stream: inner.signal_stream as usize,
             host_pool_ptr: inner.host_pool.ptr as usize,
             bounce_pool_ptr: inner.bounce_pool.ptr as usize,
             bounce_slot_bytes: inner.bounce_slot_bytes,
@@ -448,6 +578,7 @@ impl AsyncTransferRuntime {
             stop_requested: inner.stop_requested.clone(),
             atomic_state: self.atomic_state.clone(),
             io_backend,
+            ready_tx,
         };
 
         let thread_name = format!("flare-xfer-{}", self.config.name);
@@ -461,11 +592,31 @@ impl AsyncTransferRuntime {
                 )
             })?;
 
-        inner.state = ChannelState::Running;
-        self.atomic_state
-            .store(ChannelState::Running as u32, Ordering::Release);
-        inner.join_handle = Some(handle);
-        Ok(())
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                inner.state = ChannelState::Running;
+                self.atomic_state
+                    .store(ChannelState::Running as u32, Ordering::Release);
+                inner.join_handle = Some(handle);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                if let Ok(WorkerExit::StartupFailed(backend)) = handle.join() {
+                    inner.io_backend = Some(backend);
+                }
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "async transfer worker {:?} exited before becoming ready",
+                        self.config.name
+                    ),
+                ))
+            }
+        }
     }
 
     /// Signal the worker to stop, drain all in-flight storage I/O and Copy Engine work within a
@@ -483,12 +634,7 @@ impl AsyncTransferRuntime {
                 inner.state = ChannelState::Stopped;
                 self.atomic_state
                     .store(ChannelState::Stopped as u32, Ordering::Release);
-                unsafe {
-                    let header = &*(self.config.control_address as *const ControlHeader);
-                    header
-                        .worker_state
-                        .store(ChannelState::Stopped as u32, Ordering::Release);
-                }
+                self.control.store_worker_state(ChannelState::Stopped);
                 self.release_owned_resources_locked(&mut inner);
                 return Ok(());
             }
@@ -512,7 +658,8 @@ impl AsyncTransferRuntime {
 
         let drained = match inner.join_handle.take() {
             Some(handle) => match handle.join() {
-                Ok(ok) => ok,
+                Ok(WorkerExit::Drained(ok)) => ok,
+                Ok(WorkerExit::StartupFailed(_)) => true,
                 Err(_) => false,
             },
             None => true,
@@ -522,24 +669,14 @@ impl AsyncTransferRuntime {
             inner.state = ChannelState::Stopped;
             self.atomic_state
                 .store(ChannelState::Stopped as u32, Ordering::Release);
-            unsafe {
-                let header = &*(self.config.control_address as *const ControlHeader);
-                header
-                    .worker_state
-                    .store(ChannelState::Stopped as u32, Ordering::Release);
-            }
+            self.control.store_worker_state(ChannelState::Stopped);
             self.release_owned_resources_locked(&mut inner);
             Ok(())
         } else {
             inner.state = ChannelState::FailedDrain;
             self.atomic_state
                 .store(ChannelState::FailedDrain as u32, Ordering::Release);
-            unsafe {
-                let header = &*(self.config.control_address as *const ControlHeader);
-                header
-                    .worker_state
-                    .store(ChannelState::FailedDrain as u32, Ordering::Release);
-            }
+            self.control.store_worker_state(ChannelState::FailedDrain);
             // Retain driver and pinned memory until process termination so in-flight hardware
             // operations never access unmapped addresses.
             std::mem::forget(self.driver.clone());
@@ -568,10 +705,6 @@ impl AsyncTransferRuntime {
                     let _ = (self.driver.stream_destroy)(inner.copy_stream);
                     inner.copy_stream = null_mut();
                 }
-                if !inner.signal_stream.is_null() {
-                    let _ = (self.driver.stream_destroy)(inner.signal_stream);
-                    inner.signal_stream = null_mut();
-                }
             }
             if had_prev && prev != self.context {
                 let _ = (self.driver.context_set)(prev);
@@ -581,24 +714,25 @@ impl AsyncTransferRuntime {
         }
     }
 
-    /// Lock-free telemetry read from the mapped-host control header.
+    /// Telemetry read from the mapped-host control header, returning the captured final
+    /// counters after [`Self::invalidate_control`] prevents post-unmap dereferences.
     pub fn snapshot(&self) -> AsyncTransferSnapshot {
-        // SAFETY: Validated mapped-host control header stays alive until `NativeResources` teardown.
-        let header = unsafe { &*(self.config.control_address as *const ControlHeader) };
+        let counters = self.control.read_counters();
         AsyncTransferSnapshot {
             name: self.config.name.clone(),
+            rank: self.config.rank,
             state: self.state(),
             device_pool_bytes: self.config.device_pool_bytes,
             host_pool_bytes: self.config.host_pool_bytes,
             extent_count: self.config.extents.len() as u32,
-            submitted_cmds: header.submitted_cmds.load(Ordering::Relaxed),
-            completed_cmds: header.completed_cmds.load(Ordering::Relaxed),
-            canceled_cmds: header.canceled_cmds.load(Ordering::Relaxed),
-            rejected_cmds: header.rejected_cmds.load(Ordering::Relaxed),
-            bytes_disk_to_host: header.bytes_disk_to_host.load(Ordering::Relaxed),
-            bytes_host_to_dev: header.bytes_host_to_dev.load(Ordering::Relaxed),
-            bytes_disk_to_dev: header.bytes_disk_to_dev.load(Ordering::Relaxed),
-            last_error: header.last_error.load(Ordering::Relaxed),
+            submitted_cmds: counters.submitted_cmds,
+            completed_cmds: counters.completed_cmds,
+            canceled_cmds: counters.canceled_cmds,
+            rejected_cmds: counters.rejected_cmds,
+            bytes_disk_to_host: counters.bytes_disk_to_host,
+            bytes_host_to_dev: counters.bytes_host_to_dev,
+            bytes_disk_to_dev: counters.bytes_disk_to_dev,
+            last_error: counters.last_error,
         }
     }
 }
@@ -614,7 +748,6 @@ struct WorkerThreadArgs {
     driver: Arc<Driver>,
     context: usize,
     copy_stream: usize,
-    signal_stream: usize,
     host_pool_ptr: usize,
     bounce_pool_ptr: usize,
     bounce_slot_bytes: u64,
@@ -623,23 +756,62 @@ struct WorkerThreadArgs {
     stop_requested: Arc<AtomicBool>,
     atomic_state: Arc<AtomicU32>,
     io_backend: Box<dyn IoBackend>,
+    ready_tx: mpsc::SyncSender<Result<()>>,
 }
 
-fn worker_main(mut args: WorkerThreadArgs) -> bool {
+fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let context = args.context as Handle;
     let copy_stream = args.copy_stream as Handle;
-    let signal_stream = args.signal_stream as Handle;
     let driver = &args.driver;
     // SAFETY: The worker binds the channel's CUDA context once for its entire lifetime.
-    if unsafe { (driver.context_set)(context) } != 0 {
-        return false;
+    if let Err(err) = driver.check(
+        "cuCtxSetCurrent(async_transfer_worker)",
+        unsafe { (driver.context_set)(context) },
+    ) {
+        let _ = args.ready_tx.send(Err(err));
+        return WorkerExit::StartupFailed(args.io_backend);
+    }
+
+    let Some(host_comp_offset) = host_completions_offset(args.config.ring_capacity) else {
+        let _ = args.ready_tx.send(Err(Error::execution(
+            ExecutionError::Manifest,
+            "async transfer host completion table offset overflow",
+        )));
+        return WorkerExit::StartupFailed(args.io_backend);
+    };
+
+    // Pre-create a bounded pool of CUDA events (CU_EVENT_DISABLE_TIMING = 0x2) before signaling
+    // readiness so DMA dispatch cannot silently stall with an empty event pool.
+    let mut free_events: Vec<Handle> = Vec::with_capacity(DEFAULT_MAX_TOTAL_DMA);
+    for _ in 0..DEFAULT_MAX_TOTAL_DMA {
+        let mut ev = null_mut();
+        let status = unsafe { (driver.event_create)(&mut ev, 0x2) };
+        if let Err(err) = driver.check("cuEventCreate(async_transfer)", status) {
+            for created in free_events.drain(..) {
+                unsafe {
+                    let _ = (driver.event_destroy)(created);
+                }
+            }
+            let _ = args.ready_tx.send(Err(err));
+            return WorkerExit::StartupFailed(args.io_backend);
+        }
+        free_events.push(ev);
     }
 
     let header = unsafe { &*(args.config.control_address as *const ControlHeader) };
     let ring_base = (args.config.control_address + HEADER_BYTES) as *const TransferCommand;
     let ring_mask = (args.config.ring_capacity as u64) - 1;
-    let host_comp_offset = host_completions_offset(args.config.ring_capacity).unwrap() as usize;
-    let host_comp_base = (args.config.control_address + host_comp_offset) as *const AtomicU64;
+    let host_comp_base = (args.config.control_address + host_comp_offset as usize) as *const AtomicU64;
+    let host_comp_gpu_base = if args.config.device_completions_base == 0 && args.use_write_value64 {
+        let mut gpu_ptr = 0u64;
+        if unsafe { (driver.host_device)(&mut gpu_ptr, host_comp_base as Handle, 0) } == 0 {
+            gpu_ptr
+        } else {
+            0
+        }
+    } else {
+        0
+    };
 
     let mut scheduler = TransferScheduler::new(
         DEFAULT_MAX_TOTAL_IO,
@@ -652,43 +824,62 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
     header
         .worker_state
         .store(ChannelState::Running as u32, Ordering::Release);
+    args.atomic_state
+        .store(ChannelState::Running as u32, Ordering::Release);
+    let _ = args.ready_tx.send(Ok(()));
 
-    // Pre-create a bounded pool of CUDA events (CU_EVENT_DISABLE_TIMING = 0x2) to track
-    // Copy Engine completion for bounce-slot reclamation and non-WriteValue64 fallback.
-    let mut free_events: Vec<Handle> = Vec::with_capacity(DEFAULT_MAX_TOTAL_DMA);
-    for _ in 0..DEFAULT_MAX_TOTAL_DMA {
-        let mut ev = null_mut();
-        if unsafe { (driver.event_create)(&mut ev, 0x2) } == 0 {
-            free_events.push(ev);
-        }
-    }
     let mut pending_dma_events: VecDeque<PendingEventDma> =
         VecDeque::with_capacity(DEFAULT_MAX_TOTAL_DMA);
+    let mut untracked_faulted_dmas: Vec<UntrackedFaultedDma> = Vec::new();
+    let mut leaked_events: Vec<Handle> = Vec::new();
     let mut io_completions: Vec<IoCompletion> = Vec::with_capacity(32);
 
     let mut head = header.cmd_head.load(Ordering::Relaxed);
     let mut idle_spins: u32 = 0;
 
-    let signal_completion_slot = |slot: u32, value: u64| {
-        // SAFETY: `slot < completion_slots` was validated before enqueue; `host_comp_base` is
-        // pinned mapped-host memory owned for the entire `NativeResources` lifetime.
+    let update_host_comp = |slot: u32, value: u64| {
+        // SAFETY: `slot < completion_slots` was validated before enqueue; `host_comp_base` stays
+        // mapped until `stop()` joins this thread and teardown runs `invalidate_control()`.
         unsafe {
-            (&*host_comp_base.add(slot as usize)).store(value, Ordering::Release);
-            if args.config.device_completions_base != 0 {
-                let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
-                if args.use_write_value64 {
-                    let write_fn = driver.stream_write_value64.unwrap();
-                    let _ = write_fn(
-                        signal_stream,
-                        dev_addr,
-                        value,
-                        CU_STREAM_WRITE_VALUE_DEFAULT,
-                    );
-                } else {
-                    let host_ptr = host_comp_base.add(slot as usize) as *const std::ffi::c_void;
-                    let _ = (driver.upload_async)(dev_addr, host_ptr, 8, signal_stream);
-                }
+            update_host_completion(&*host_comp_base.add(slot as usize), value);
+        }
+    };
+
+    let signal_completion_slot = |slot: u32, value: u64| {
+        // All device completion writes serialize on `copy_stream` so DMA writes and host-initiated
+        // completions (`DiskToHost`, `CancelEpoch`, errors) never race across streams.
+        if args.config.device_completions_base != 0 {
+            update_host_comp(slot, value);
+            let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
+            let status = if args.use_write_value64 {
+                let write_fn = driver.stream_write_value64.unwrap();
+                unsafe { write_fn(copy_stream, dev_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) }
+            } else {
+                let host_ptr = unsafe { host_comp_base.add(slot as usize) } as *const std::ffi::c_void;
+                unsafe { (driver.upload_async)(dev_addr, host_ptr, 8, copy_stream) }
+            };
+            if status != 0 {
+                header
+                    .last_error
+                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
             }
+        } else if host_comp_gpu_base != 0 {
+            // When `device_completions_base == 0` with `cuStreamWriteValue64_v2`, route all
+            // writes to `host_comp` through `copy_stream` so DMA writes and host-side completions
+            // execute in strict FIFO order without CPU/Copy-Engine races.
+            let write_fn = driver.stream_write_value64.unwrap();
+            let target_addr = host_comp_gpu_base + u64::from(slot) * 8;
+            let status =
+                unsafe { write_fn(copy_stream, target_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) };
+            if status != 0 {
+                header
+                    .last_error
+                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+            }
+        } else {
+            update_host_comp(slot, value);
         }
     };
 
@@ -715,7 +906,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
         }
         if write_slot {
             if let Some(slot) = notice.completion_slot {
-                signal_completion_slot(slot, notice.signal_value);
+                let value = if notice.error == ErrorCode::Ok {
+                    notice.signal_value
+                } else {
+                    completion_error_sentinel(notice.error)
+                };
+                signal_completion_slot(slot, value);
             }
         }
     };
@@ -817,29 +1013,87 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
                 break;
             }
             let done = pending_dma_events.pop_front().unwrap();
-            free_events.push(done.event);
             did_work = true;
-            let ok = status == 0;
-            match done.completion_action {
-                EventCompletionAction::None => {}
-                EventCompletionAction::HostOnly(slot, val) => {
-                    // Device word was already written in-order via cuStreamWriteValue64_v2;
-                    // mirror the host completion word idempotently so host consumers observe it too.
-                    unsafe {
-                        (&*host_comp_base.add(slot as usize)).store(val, Ordering::Release);
+            if status == 0 {
+                free_events.push(done.event);
+                if !done.failed {
+                    match done.completion_action {
+                        EventCompletionAction::None => {}
+                        EventCompletionAction::HostOnly(slot, val) => {
+                            // Device word was already written in-order via cuStreamWriteValue64_v2;
+                            // advance the host mirror monotonically so slot reuse cannot regress it.
+                            update_host_comp(slot, val);
+                        }
+                        EventCompletionAction::HostAndDevice(slot, val) => {
+                            signal_completion_slot(slot, val);
+                        }
+                    }
+                    if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
+                        publish_notice(notice, false);
+                    }
+                } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
+                    // `cuStreamWriteValue64_v2` failed after `cuMemcpyHtoDAsync_v2` succeeded;
+                    // now that `ev` confirmed DMA completion, release the bounce slot and publish
+                    // the explicit error sentinel.
+                    publish_notice(notice, true);
+                }
+            } else {
+                // Sticky CUDA error on `cuEventQuery`: retain event and bounce slot inside
+                // `scheduler.inflight_dma` until `copy_stream` confirms drain (or `FailedDrain`).
+                leaked_events.push(done.event);
+                if let Some(notice) = scheduler.mark_dma_faulted(done.op_id, done.hardware_signaled)
+                {
+                    publish_notice(notice, !done.hardware_signaled);
+                }
+                untracked_faulted_dmas.push(UntrackedFaultedDma {
+                    op_id: done.op_id,
+                    pending_notice: None,
+                    hardware_signaled: done.hardware_signaled,
+                    host_mirror_on_drain: done
+                        .completion_action
+                        .host_mirror_on_drain(done.hardware_signaled),
+                });
+            }
+        }
+        if !untracked_faulted_dmas.is_empty() {
+            let stream_status = unsafe { (driver.stream_query)(copy_stream) };
+            if stream_status == 0 {
+                did_work = true;
+                for mut item in untracked_faulted_dmas.drain(..) {
+                    let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+                    if item.hardware_signaled {
+                        // Hardware already executed `cuStreamWriteValue64_v2` with the success
+                        // cookie on `copy_stream` before drain; advance the host mirror if
+                        // applicable and record `last_error` without overwriting the slot.
+                        if let Some((slot, val)) = item.host_mirror_on_drain {
+                            update_host_comp(slot, val);
+                        }
+                        if let Some(notice) = item.pending_notice.take() {
+                            publish_notice(notice, false);
+                        }
+                    } else if let Some(notice) = item.pending_notice.take() {
+                        publish_notice(notice, true);
                     }
                 }
-                EventCompletionAction::HostAndDevice(slot, val) => {
-                    signal_completion_slot(slot, val);
+            } else if stream_status != CUDA_ERROR_NOT_READY {
+                // Stream entered a sticky CUDA error: signal any unsent fault notices for
+                // non-hardware-signaled ops while keeping `untracked_faulted_dmas` pinned in
+                // `scheduler.inflight_dma` so bounce slots and host memory are never reclaimed.
+                header
+                    .last_error
+                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                for item in &mut untracked_faulted_dmas {
+                    if let Some(notice) = item.pending_notice.take() {
+                        did_work = true;
+                        publish_notice(notice, !item.hardware_signaled);
+                    }
                 }
-            }
-            if let Some(notice) = scheduler.complete_dma(done.op_id, ok) {
-                publish_notice(notice, false);
             }
         }
 
         // 5. Submit highest-priority eligible Copy Engine DMAs (DEMAND jumps ahead of background).
-        while !free_events.is_empty() {
+        // Pause new DMA submissions while any untracked partial-DMA failure awaits `copy_stream` drain.
+        while untracked_faulted_dmas.is_empty() && !free_events.is_empty() {
             let Some(dma) = scheduler.pop_next_dma() else {
                 break;
             };
@@ -863,64 +1117,87 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
             let copy_status = unsafe {
                 (driver.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
             };
+            if copy_status != 0 {
+                // `cuMemcpyHtoDAsync_v2` rejected submission; no Copy Engine DMA reads `src_ptr`,
+                // so recycling `ev` and the bounce slot immediately is safe.
+                free_events.push(ev);
+                if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
+                    publish_notice(notice, true);
+                }
+                continue;
+            }
+
             let mut completion_action = EventCompletionAction::None;
             let mut signal_status = 0;
-            if copy_status == 0 {
-                if let Some(slot) = dma.completion_slot {
-                    if args.use_write_value64 {
-                        let writes_device_word = args.config.device_completions_base != 0;
-                        let target_addr = if writes_device_word {
-                            args.config.device_completions_base + u64::from(slot) * 8
-                        } else {
-                            // Mapped host completion word address equals host pointer under UVA.
-                            let mut gpu_ptr = 0u64;
-                            let host_ptr = unsafe { host_comp_base.add(slot as usize) } as Handle;
-                            if unsafe { (driver.host_device)(&mut gpu_ptr, host_ptr, 0) } == 0 {
-                                gpu_ptr
-                            } else {
-                                0
-                            }
+            let mut hardware_signaled = false;
+            if let Some(slot) = dma.completion_slot {
+                if args.use_write_value64 {
+                    let writes_device_word = args.config.device_completions_base != 0;
+                    let target_addr = if writes_device_word {
+                        args.config.device_completions_base + u64::from(slot) * 8
+                    } else {
+                        host_comp_gpu_base
+                            .checked_add(u64::from(slot) * 8)
+                            .filter(|_| host_comp_gpu_base != 0)
+                            .unwrap_or(0)
+                    };
+                    if target_addr != 0 {
+                        let write_fn = driver.stream_write_value64.unwrap();
+                        signal_status = unsafe {
+                            write_fn(
+                                copy_stream,
+                                target_addr,
+                                dma.signal_value,
+                                CU_STREAM_WRITE_VALUE_DEFAULT,
+                            )
                         };
-                        if target_addr != 0 {
-                            let write_fn = driver.stream_write_value64.unwrap();
-                            signal_status = unsafe {
-                                write_fn(
-                                    copy_stream,
-                                    target_addr,
-                                    dma.signal_value,
-                                    CU_STREAM_WRITE_VALUE_DEFAULT,
-                                )
-                            };
-                            if signal_status == 0 && writes_device_word {
+                        if signal_status == 0 {
+                            hardware_signaled = true;
+                            if writes_device_word {
                                 completion_action =
                                     EventCompletionAction::HostOnly(slot, dma.signal_value);
                             }
-                        } else {
-                            completion_action =
-                                EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                         }
                     } else {
                         completion_action =
                             EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                     }
+                } else {
+                    completion_action =
+                        EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                 }
             }
-            let rec_status = if copy_status == 0 && signal_status == 0 {
-                unsafe { (driver.event_record)(ev, copy_stream) }
-            } else {
-                -1
-            };
-            if copy_status == 0 && signal_status == 0 && rec_status == 0 {
+
+            // Always record `ev` on `copy_stream` after a successful `cuMemcpyHtoDAsync_v2` even
+            // when `signal_status != 0` so bounce-slot reclamation waits for hardware DMA finish.
+            let rec_status = unsafe { (driver.event_record)(ev, copy_stream) };
+            if rec_status == 0 {
                 pending_dma_events.push_back(PendingEventDma {
                     op_id: dma.op_id,
                     event: ev,
-                    completion_action,
+                    failed: signal_status != 0,
+                    hardware_signaled,
+                    completion_action: if signal_status == 0 {
+                        completion_action
+                    } else {
+                        EventCompletionAction::None
+                    },
                 });
             } else {
+                // `cuEventRecord` failed while Copy Engine DMA is still in flight on `copy_stream`.
+                // Retain `dma` and its bounce slot in `scheduler.inflight_dma` until `copy_stream`
+                // confirms drain (or permanently into `FailedDrain`).
                 free_events.push(ev);
-                if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
-                    publish_notice(notice, true);
-                }
+                let host_mirror_on_drain =
+                    completion_action.host_mirror_on_drain(hardware_signaled);
+                let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
+                untracked_faulted_dmas.push(UntrackedFaultedDma {
+                    op_id: dma.op_id,
+                    pending_notice,
+                    hardware_signaled,
+                    host_mirror_on_drain,
+                });
+                break;
             }
         }
 
@@ -951,12 +1228,28 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
             };
             if res.is_ok() {
                 submitted_io = true;
+                let flushed_now = scheduler
+                    .unflushed_io_count()
+                    .saturating_sub(args.io_backend.pending_submissions());
+                if flushed_now > 0 {
+                    scheduler.mark_io_flushed(flushed_now);
+                }
             } else if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
                 publish_notice(notice, true);
             }
         }
-        if submitted_io {
-            if args.io_backend.flush().is_err() {
+        // Flush unconditionally whenever new reads were staged or earlier SQEs remain queued
+        // after an EINTR/partial submit so DEMAND loads can never strand in the SQ ring.
+        if submitted_io || args.io_backend.pending_submissions() > 0 {
+            let flush_result = args.io_backend.flush();
+            let flushed_now = scheduler
+                .unflushed_io_count()
+                .saturating_sub(args.io_backend.pending_submissions());
+            if flushed_now > 0 {
+                scheduler.mark_io_flushed(flushed_now);
+                did_work = true;
+            }
+            if flush_result.is_err() {
                 header
                     .last_error
                     .store(ErrorCode::IoFailure as u32, Ordering::Release);
@@ -998,6 +1291,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
     let io_drained = args
         .io_backend
         .cancel_and_drain(DRAIN_TIMEOUT, &mut io_completions);
+    let flushed_now = scheduler
+        .unflushed_io_count()
+        .saturating_sub(args.io_backend.pending_submissions());
+    if flushed_now > 0 {
+        scheduler.mark_io_flushed(flushed_now);
+    }
     let _ = args.io_backend.poll_completions(&mut io_completions);
     for c in io_completions.drain(..) {
         let _ = scheduler.complete_io(c.op_id, c.ok);
@@ -1007,33 +1306,38 @@ fn worker_main(mut args: WorkerThreadArgs) -> bool {
     let mut stream_drained = false;
     loop {
         let copy_status = unsafe { (driver.stream_query)(copy_stream) };
-        let sig_status = unsafe { (driver.stream_query)(signal_stream) };
-        if copy_status == 0 && sig_status == 0 {
+        if copy_status == 0 {
             stream_drained = true;
             break;
         }
-        let copy_ok = copy_status == 0 || copy_status == CUDA_ERROR_NOT_READY;
-        let sig_ok = sig_status == 0 || sig_status == CUDA_ERROR_NOT_READY;
-        if !copy_ok || !sig_ok || Instant::now() >= deadline {
+        if copy_status != CUDA_ERROR_NOT_READY || Instant::now() >= deadline {
             break;
         }
         thread::sleep(Duration::from_millis(1));
     }
     if stream_drained {
         while let Some(done) = pending_dma_events.pop_front() {
-            let _ = scheduler.complete_dma(done.op_id, true);
+            let _ = scheduler.complete_dma(done.op_id, !done.failed);
             free_events.push(done.event);
         }
-        for ev in free_events.drain(..) {
+        for item in untracked_faulted_dmas.drain(..) {
+            let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+        }
+        for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
             unsafe {
                 let _ = (driver.event_destroy)(ev);
             }
         }
     }
+    if !io_drained {
+        // Retain the storage backend handle until process exit so dropping `IoUring` cannot block
+        // thread join on uninterruptible kernel I/O after `DRAIN_TIMEOUT` already expired.
+        std::mem::forget(args.io_backend);
+    }
 
     let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
     sync_telemetry(&scheduler);
-    ok
+    WorkerExit::Drained(ok)
 }
 
 #[cfg(test)]
@@ -1227,6 +1531,7 @@ mod cuda_tests {
         {
             let cfg = ChannelConfig {
                 name: "cuda-3tier".into(),
+                rank: 0,
                 device_pool_base: dev_pool,
                 device_pool_bytes: dev_pool_bytes as u64,
                 host_pool_bytes: 2 << 20,
@@ -1257,6 +1562,11 @@ mod cuda_tests {
             assert_ne!(header.flags & FLAG_STREAM_WRITE_VALUE64, 0);
 
             rt.start().unwrap();
+            // Startup readiness barrier guarantees worker_state == Running immediately on return.
+            assert_eq!(
+                header.worker_state.load(Ordering::Acquire),
+                ChannelState::Running as u32
+            );
 
             // DISK_TO_HOST extent 1 -> host_offset 0.
             push_cmd(
@@ -1378,10 +1688,30 @@ mod cuda_tests {
             wait_host_comp(ctrl_ptr as usize, 3, 5005);
             wait_dev_comp(3, 5005);
 
+            // Reuse completion slot 1 immediately across HostToDev (2002) -> DiskToHost (2010)
+            // so single-stream ordering and monotonic host_comp fetch_max are exercised live.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToHost as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 2 * extent_bytes as u64,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 2010,
+                    _reserved: 0,
+                },
+            );
+            wait_host_comp(ctrl_ptr as usize, 1, 2010);
+            wait_dev_comp(1, 2010);
+
             let snap = rt.snapshot();
             assert_eq!(snap.rejected_cmds, 1);
             assert_eq!(snap.last_error, ErrorCode::ExtentOutOfRange as u32);
-            assert_eq!(snap.bytes_disk_to_host, extent_bytes as u64);
+            assert_eq!(snap.bytes_disk_to_host, 2 * extent_bytes as u64);
             assert_eq!(snap.bytes_host_to_dev, extent_bytes as u64);
             assert_eq!(snap.bytes_disk_to_dev, extent_bytes as u64);
 
@@ -1390,15 +1720,25 @@ mod cuda_tests {
             assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
         }
 
-        // 2. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET).
-        {
+        // 2. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET),
+        // verify explicit IoFailure completion sentinel instead of success cookie, and verify
+        // `invalidate_control()` prevents UAF when `snapshot()` is called after munmap.
+        let retained_rt = {
             unsafe {
                 driver
                     .check("cuMemsetD8_v2(comp)", (driver.zero)(dev_comp, 0, completion_slots as usize * 8))
                     .unwrap();
             }
+            let mut extents_with_eof = extents.clone();
+            // Extent 4 points past end-of-file so io_uring / pread reports short read (IoFailure).
+            extents_with_eof.push(ExtentEntry {
+                file_index: 0,
+                offset: 8 * extent_bytes as u64,
+                nbytes: extent_bytes as u64,
+            });
             let cfg = ChannelConfig {
                 name: "cuda-ram0-bounce".into(),
+                rank: 0,
                 device_pool_base: dev_pool,
                 device_pool_bytes: dev_pool_bytes as u64,
                 host_pool_bytes: 0,
@@ -1408,7 +1748,7 @@ mod cuda_tests {
                 completion_slots,
                 ring_capacity,
                 alignment: 4096,
-                extents: extents.clone(),
+                extents: extents_with_eof,
             };
             let rt = unsafe {
                 AsyncTransferRuntime::new(
@@ -1422,6 +1762,11 @@ mod cuda_tests {
             };
             assert_eq!(rt.host_pool_bytes(), 0);
             rt.start().unwrap();
+            let header = unsafe { &*(ctrl_ptr as *const ControlHeader) };
+            assert_eq!(
+                header.worker_state.load(Ordering::Acquire),
+                ChannelState::Running as u32
+            );
 
             push_cmd(
                 ctrl_ptr as usize,
@@ -1455,11 +1800,34 @@ mod cuda_tests {
                     .unwrap();
             }
             assert_eq!(readback, patterns[3]);
+
+            // Trigger a real IoFailure on extent 4: both host and device completion slots must
+            // observe `completion_error_sentinel(IoFailure)`, never the requested cookie `7777`.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 4,
+                    completion_slot: 5,
+                    host_offset: BOUNCE_HOST_OFFSET,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 7777,
+                    _reserved: 0,
+                },
+            );
+            let io_err_sentinel = completion_error_sentinel(ErrorCode::IoFailure);
+            wait_host_comp(ctrl_ptr as usize, 5, io_err_sentinel);
+            wait_dev_comp(5, io_err_sentinel);
+
             rt.stop().unwrap();
             assert_eq!(rt.state(), ChannelState::Stopped);
-            let header = unsafe { &*(ctrl_ptr as *const ControlHeader) };
             assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
-        }
+            rt.invalidate_control();
+            rt
+        };
 
         unsafe {
             let _ = (driver.host_unregister)(ctrl_ptr);
@@ -1468,6 +1836,13 @@ mod cuda_tests {
             let _ = (driver.free)(dev_pool);
             let _ = (driver.context_destroy)(context);
         }
+        // Calling `snapshot()` after `munmap` must return captured final counters without UAF.
+        let post_unmap = retained_rt.snapshot();
+        assert_eq!(post_unmap.state, ChannelState::Stopped);
+        assert_eq!(post_unmap.bytes_disk_to_dev, extent_bytes as u64);
+        assert_eq!(post_unmap.completed_cmds, 2);
+        assert_eq!(post_unmap.last_error, ErrorCode::IoFailure as u32);
+        drop(retained_rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1498,5 +1873,84 @@ mod unit_tests {
         assert_eq!(bounce_pool_geometry(0, 4096), (0, 0));
         assert_eq!(bounce_pool_geometry(4096, 0), (0, 0));
         assert_eq!(bounce_pool_geometry(4096, 6000), (0, 0));
+    }
+
+    #[test]
+    fn update_host_completion_is_monotonic_and_preserves_error_sentinels() {
+        let slot = AtomicU64::new(0);
+        update_host_completion(&slot, 20);
+        assert_eq!(slot.load(Ordering::Acquire), 20);
+        // Deferred older DMA host mirror must not regress slot backwards on reuse.
+        update_host_completion(&slot, 10);
+        assert_eq!(slot.load(Ordering::Acquire), 20);
+        // Error sentinel (bit 63 set) dominates all valid caller cookies and stays sticky.
+        let sentinel = completion_error_sentinel(ErrorCode::CudaFailure);
+        update_host_completion(&slot, sentinel);
+        assert_eq!(slot.load(Ordering::Acquire), sentinel);
+        update_host_completion(&slot, 999_999);
+        assert_eq!(slot.load(Ordering::Acquire), sentinel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_region_guard_preserves_counters_and_avoids_uaf_after_munmap() {
+        let len = 4096usize;
+        let ptr = unsafe {
+            libc::mmap(
+                null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        unsafe {
+            let header = &*(ptr as *const ControlHeader);
+            header.submitted_cmds.store(12, Ordering::Relaxed);
+            header.completed_cmds.store(11, Ordering::Relaxed);
+            header.canceled_cmds.store(1, Ordering::Relaxed);
+            header.rejected_cmds.store(2, Ordering::Relaxed);
+            header.bytes_disk_to_host.store(4096, Ordering::Relaxed);
+            header.bytes_host_to_dev.store(8192, Ordering::Relaxed);
+            header.bytes_disk_to_dev.store(16384, Ordering::Relaxed);
+            header
+                .last_error
+                .store(ErrorCode::IoFailure as u32, Ordering::Relaxed);
+        }
+        let guard = ControlRegionGuard::new(ptr as usize);
+        assert!(guard.is_live());
+        let live_counters = guard.read_counters();
+        assert_eq!(live_counters.submitted_cmds, 12);
+        assert_eq!(live_counters.bytes_disk_to_dev, 16384);
+        assert_eq!(live_counters.last_error, ErrorCode::IoFailure as u32);
+
+        guard.invalidate();
+        assert!(!guard.is_live());
+        assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+
+        // Post-munmap reads and worker_state stores must not touch unmapped memory.
+        assert_eq!(guard.read_counters(), live_counters);
+        guard.store_worker_state(ChannelState::Stopped);
+        guard.invalidate();
+        assert_eq!(guard.read_counters(), live_counters);
+    }
+
+    #[test]
+    fn host_mirror_on_drain_preserves_hardware_signaled_host_only_completions() {
+        assert_eq!(
+            EventCompletionAction::HostOnly(4, 999).host_mirror_on_drain(true),
+            Some((4, 999))
+        );
+        assert_eq!(
+            EventCompletionAction::HostOnly(4, 999).host_mirror_on_drain(false),
+            None
+        );
+        assert_eq!(
+            EventCompletionAction::HostAndDevice(4, 999).host_mirror_on_drain(true),
+            None
+        );
+        assert_eq!(EventCompletionAction::None.host_mirror_on_drain(true), None);
     }
 }

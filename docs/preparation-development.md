@@ -88,7 +88,10 @@ before the session's capture guard forbids further kernel resolution.
   When `capture_forwards` receives `warmup_storage`, the preparation's
   `CoreStorage` (`ignition/preparation/core_storage.py`), eager warmups allocate
   from its transient pools and release them before capture, so
-  their workspaces do not coexist with retained graph intermediates. Ranks
+  their workspaces do not coexist with retained graph intermediates, while
+  cuBLAS warmup workspaces are seeded into `CoreStorage.warmup_pool()` so they
+  stay outside transient and graph pools while remaining inside declared core
+  mappings. Ranks
   synchronize before each warmup and each capture. Retain compiled kernel owners
   until native replay has drained. Compiled forwards retain Inductor memory-pool
   planning, storage reuse, and default peak-memory operation reordering; callers
@@ -253,7 +256,9 @@ workspace through an explicit pending record. The fork waits for input
 production. The join receives the pending operands and the main-stream result
 that must precede it, then waits for the auxiliary stream. Custom operators
 declare these dependencies so Inductor keeps storage live through the join.
-`ScratchArena.register_parallel` sizes simultaneous preparation workspaces.
+`ScratchArena.register_parallel` sizes simultaneous preparation workspaces and
+enforces cooperative SM reservation floors (`reserve_sms`) against plans
+registered with `register_cooperative_plan`.
 Serving overlap uses invocation-local tensors.
 
 Capture serialized graph variants with the same CUDA graph pool through

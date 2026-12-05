@@ -3,12 +3,12 @@
 The GitHub Actions workflow `.github/workflows/release.yml` publishes a GitHub
 Release when a version tag is pushed. A release holds one archive per platform:
 
-| Asset | Runner | Executable |
+| Asset | Runner | Executables |
 |---|---|---|
 | `flare-linux-amd64.tgz` | `ubuntu-24.04` | `flare/flare`, the CLI |
 | `flare-linux-arm64.tgz` | `ubuntu-24.04-arm` | `flare/flare`, the CLI with the RoCE transport |
-| `flare-windows-amd64.zip` | `windows-2025` | `flare/Flare.exe`, the [desktop client](../flare-winui/README.md) |
-| `flare-windows-arm64.zip` | `windows-11-arm` | `flare/Flare.exe`, the desktop client |
+| `flare-windows-amd64.zip` | `windows-2025` | `flare/flare.exe`, the CLI; `flare/flare-app.exe`, the [desktop client](../flare-winui/README.md) |
+| `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe`, the CLI; `flare/flare-app.exe`, the desktop client |
 
 Archive names carry no version, so
 `releases/latest/download/flare-linux-arm64.tgz` always names the most recent
@@ -16,10 +16,10 @@ release. Each archive also contains `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`, as
 [third-party notices](../THIRD_PARTY_NOTICES.md) describes.
 
-A release contains no Windows CLI, Debian package, Selene manager, or
-container image. Build those from source: [Windows serving](windows.md),
-[Debian packages](debian.md), [the Selene manager](../selene-manager/README.md),
-and [container](container.md). Ignition, Python, and model cores are separate
+A release contains no Debian package, Selene manager, or container image. Build
+those from source: [Debian packages](debian.md),
+[the Selene manager](../selene-manager/README.md), and
+[container](container.md). Ignition, Python, and model cores are separate
 preparation inputs and are never part of a release.
 
 ## Host requirements
@@ -33,8 +33,10 @@ libraries, and no build links the CUDA toolkit.
   when serving multi-host RoCE cores. Single-host serving requires no RDMA
   packages; multi-host RoCE serving requires `libibverbs1` and
   `ibverbs-providers`.
-- The Windows desktop requires Windows 11. It bundles its Windows App SDK and
-  Visual C++ runtime files. `Flare.exe` is unsigned.
+- The Windows release executables link the static C runtime (`+crt-static`) and
+  are unsigned. `flare-app.exe` requires Windows 11 and bundles its Windows App
+  SDK and Visual C++ runtime files; `flare.exe` requires no separate Visual C++
+  Redistributable installation.
 
 Release executables embed no publisher verification profiles; publisher
 acceptance follows [signing](signing.md) as it does for a source build.
@@ -78,12 +80,19 @@ before anything is published; no target can be skipped.
   `flare --version` must print `flare VERSION`, and `flare run --help`,
   `flare agent --help`, and `flare orbit --help` must succeed.
 - **Windows.** The runner installs tools with
-  `scripts/setup_windows.ps1 -RustToolchain 1.94.1 -BuildToolsOnly`, builds
-  with `scripts/build_winui.ps1 -Platform PLATFORM -SingleFile`, and packages
-  with `packaging/archive.py --winui-packages`. `Flare.exe` is then started
-  from a directory that contains no other file. The launcher must exit with
-  code zero, and `flare-winui.exe` must open a window from the extracted
-  runtime and still be running 15 seconds later.
+  `scripts/setup_windows.ps1 -RustToolchain 1.94.1 -BuildToolsOnly`, builds the
+  desktop client with `scripts/build_winui.ps1 -Platform PLATFORM -SingleFile`,
+  builds `flare.exe` from `flare-cli/Cargo.toml` with `+crt-static` in the same
+  target directory, and packages both executables with
+  `packaging/archive.py --binary ... --desktop-binary ... --winui-packages ...`.
+  The job checks `flare.exe` from a directory that holds no other file:
+  `dumpbin /dependents` must show no dynamic Visual C++ runtime imports,
+  `flare.exe --version` must print `flare VERSION`, `flare.exe run --help`,
+  `flare.exe download --help`, and `flare.exe models --help` must succeed, and
+  `flare.exe agent` must exit non-zero. `flare-app.exe` is then started from a
+  directory that contains no other file. The launcher must exit with code zero,
+  and `flare-winui.exe` must open a window from the extracted runtime and still
+  be running 15 seconds later.
 - **Publication.** `gh release create --draft --generate-notes` attaches the
   four archives, then `gh release edit --draft=false` publishes the release.
   If publication fails after the draft exists, delete the draft before
@@ -100,12 +109,12 @@ Serving qualification is stated per platform in [Windows serving](windows.md),
 extend it. The workflow runs no crate test suites; `Native serving` runs them
 on x86_64 Linux and x86_64 Windows only.
 
-Qualified on x86_64 Linux outside GitHub Actions: packaging the CLI with
-`packaging/archive.py` and the workflow's clean-container check, including its
-rejection of a version that differs from the expected one. The desktop archive
-layout is qualified with a placeholder in place of `Flare.exe` and the pinned
-NuGet packages downloaded from nuget.org.
+Qualified on x86_64 Linux outside GitHub Actions: packaging CLI-only archives
+and combined Windows CLI and desktop archives with `packaging/archive.py`
+(using placeholder executables and fixture NuGet notice files for both
+`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`), and the workflow's
+clean-container Linux check, including rejection of a mismatched version.
 
-Not qualified: any run of the workflow on GitHub-hosted runners, the arm64
-Linux build and check, the Windows build and startup check on either
-architecture, and publication.
+Not qualified: the Windows combined CLI and desktop build and verification
+steps on GitHub-hosted `windows-2025` and `windows-11-arm` runners, including
+static-CRT `flare.exe` linking and `dumpbin` inspection.

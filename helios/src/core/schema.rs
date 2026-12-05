@@ -19,6 +19,133 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/flare.core.rs"));
 }
 
+/// One payload reference inside a [`wire::RankBody`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RankPayloadUse<'a> {
+    Initializer(&'a wire::Initializer, Option<&'a wire::PayloadUse>),
+    ModuleGlobal(&'a wire::ModuleGlobal, Option<&'a wire::PayloadUse>),
+    ExternalExtentDirectory(&'a wire::ExternalExtentTable, Option<&'a wire::PayloadUse>),
+    ExternalExtentSegment(&'a wire::ExternalExtentTable, &'a wire::PayloadUse),
+    ExecutableResource(&'a wire::ExecutableResource, Option<&'a wire::PayloadSlice>),
+}
+
+impl<'a> RankPayloadUse<'a> {
+    /// Returns the typed `PayloadUse` for non-executable rank payload references.
+    pub fn payload_use(self) -> Option<&'a wire::PayloadUse> {
+        match self {
+            Self::Initializer(_, use_)
+            | Self::ModuleGlobal(_, use_)
+            | Self::ExternalExtentDirectory(_, use_) => use_,
+            Self::ExternalExtentSegment(_, use_) => Some(use_),
+            Self::ExecutableResource(..) => None,
+        }
+    }
+
+    /// Returns the underlying `PayloadSlice` for any rank payload reference.
+    pub fn slice(self) -> Option<&'a wire::PayloadSlice> {
+        match self {
+            Self::Initializer(_, use_)
+            | Self::ModuleGlobal(_, use_)
+            | Self::ExternalExtentDirectory(_, use_) => {
+                use_.and_then(|value| value.slice.as_ref())
+            }
+            Self::ExternalExtentSegment(_, use_) => use_.slice.as_ref(),
+            Self::ExecutableResource(_, slice) => slice,
+        }
+    }
+}
+
+impl wire::RankBody {
+    /// Visits every payload-bearing field of a rank body in deterministic order.
+    pub fn visit_payload_uses(&self, mut visit: impl FnMut(RankPayloadUse<'_>)) {
+        let _ = self.try_visit_payload_uses::<std::convert::Infallible>(|use_| {
+            visit(use_);
+            Ok(())
+        });
+    }
+
+    /// Fallibly visits every payload-bearing field of a rank body in deterministic order.
+    ///
+    /// Destructuring every field of `RankBody` and its payload-bearing records without `..`
+    /// ensures new fields in `core.proto` fail compilation until classified here.
+    pub fn try_visit_payload_uses<E>(
+        &self,
+        mut visit: impl FnMut(RankPayloadUse<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Self {
+            rank: _,
+            deployment_id: _,
+            context: _,
+            reservations: _,
+            allocations: _,
+            initializers,
+            payloads: _,
+            resources,
+            modules,
+            functions: _,
+            graphs: _,
+            events: _,
+            peers: _,
+            execution: _,
+            roce: _,
+            prepared_weights: _,
+            compressed_prepared_weights: _,
+            external_extents,
+        } = self;
+
+        for initializer in initializers {
+            let wire::Initializer {
+                allocation: _,
+                destination_offset: _,
+                source,
+            } = initializer;
+            visit(RankPayloadUse::Initializer(initializer, source.as_ref()))?;
+        }
+        for module in modules {
+            let wire::Module {
+                name: _,
+                cubin: _,
+                globals,
+            } = module;
+            for global in globals {
+                let wire::ModuleGlobal {
+                    symbol: _,
+                    nbytes: _,
+                    contents,
+                    relocations: _,
+                } = global;
+                visit(RankPayloadUse::ModuleGlobal(global, contents.as_ref()))?;
+            }
+        }
+        for table in external_extents {
+            let wire::ExternalExtentTable {
+                channel: _,
+                segments,
+                directory,
+            } = table;
+            visit(RankPayloadUse::ExternalExtentDirectory(
+                table,
+                directory.as_ref(),
+            ))?;
+            for segment in segments {
+                visit(RankPayloadUse::ExternalExtentSegment(table, segment))?;
+            }
+        }
+        for resource in resources {
+            let wire::ExecutableResource {
+                resource_id: _,
+                kind: _,
+                stored,
+                decoded_nbytes: _,
+                chunk_nbytes: _,
+                chunk_sha256: _,
+            } = resource;
+            visit(RankPayloadUse::ExecutableResource(resource, stored.as_ref()))?;
+        }
+        Ok(())
+    }
+}
+
 /// Envelope and body format version this build understands.
 pub const FORMAT_VERSION: u32 = 2;
 /// Bound on one serialized signed body, matching the metadata tensor limit.
@@ -313,6 +440,33 @@ pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -
     Ok(ranks)
 }
 
+/// Whether an `EngramTable` encoding carries a separate scale plane.
+/// Rejects `Unspecified` and unknown encodings.
+pub fn engram_encoding_has_scales(encoding: i32) -> Result<bool> {
+    match wire::engram_table::Encoding::try_from(encoding) {
+        Ok(
+            wire::engram_table::Encoding::Fp8E4m3E8m0
+            | wire::engram_table::Encoding::Nvfp4E4m3Global,
+        ) => Ok(true),
+        Ok(wire::engram_table::Encoding::Bf16) => Ok(false),
+        _ => Err(invalid("engram table has no encoding")),
+    }
+}
+
+/// Validate presence or absence of an optional scale plane against `encoding`.
+pub fn engram_scales<'a, T>(encoding: i32, scales: &'a Option<T>) -> Result<Option<&'a T>> {
+    if engram_encoding_has_scales(encoding)? {
+        scales
+            .as_ref()
+            .ok_or_else(|| invalid("engram table has no scales plane"))
+            .map(Some)
+    } else if scales.is_some() {
+        Err(invalid("single-plane engram table cannot carry scales plane"))
+    } else {
+        Ok(None)
+    }
+}
+
 fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Result<()> {
     if engram.tables.is_empty() {
         return Err(invalid("engram catalog has no tables"));
@@ -337,16 +491,19 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
     }
     let roles = [wire::PayloadRole::Weights, wire::PayloadRole::TunedWeights];
     for table in &engram.tables {
-        if wire::engram_table::Encoding::try_from(table.encoding).map_or(true, |value| {
-            value == wire::engram_table::Encoding::Unspecified
-        }) {
-            return Err(invalid("engram table has no encoding"));
-        }
+        let has_scales = engram_encoding_has_scales(table.encoding)?;
         if table.rows == 0 || table.embedding_width == 0 {
             return Err(invalid("engram table has no rows or width"));
         }
         bounded_name(&table.weight_buffer, 64, "engram weight buffer")?;
-        bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+        if has_scales {
+            bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+        } else if !table.scale_buffer.is_empty()
+            || table.scale_block != 0
+            || table.global_scale.to_bits() != 0
+        {
+            return Err(invalid("single-plane engram table cannot carry scale metadata"));
+        }
         if !table.prefetch_buffer.is_empty() {
             if table.request_buffer.is_empty() {
                 return Err(invalid(
@@ -365,11 +522,13 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
             return Err(invalid("engram hash has no method"));
         }
         if token_map_empty {
-            if method != wire::engram_hash::Method::EosXorModulo
-                || table.request_buffer.is_empty()
+            if !matches!(
+                method,
+                wire::engram_hash::Method::EosXorModulo | wire::engram_hash::Method::Identity
+            ) || table.request_buffer.is_empty()
             {
                 return Err(invalid(
-                    "engram without a token map requires EOS XOR hash and request delivery",
+                    "engram without a token map requires request delivery with EOS XOR or identity indexing",
                 ));
             }
         } else if method != wire::engram_hash::Method::XorModulo {
@@ -377,43 +536,96 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 "engram with a token map requires XOR-modulo hashing",
             ));
         }
-        if !hash.orders.is_empty()
+        if method == wire::engram_hash::Method::Identity {
+            if !hash.orders.is_empty()
+                || !hash.multipliers.is_empty()
+                || !hash.primes.is_empty()
+                || !hash.offsets.is_empty()
+                || engram.compressed_vocabulary as u64 != table.rows
+            {
+                return Err(invalid(
+                    "identity engram index cannot carry hash arrays or mismatched vocabulary",
+                ));
+            }
+        } else if !hash.orders.is_empty()
             && (hash.orders.len() != hash.primes.len() || hash.orders.len() != hash.offsets.len())
         {
             return Err(invalid("engram hash head arrays disagree"));
         }
+        let bf16_row_bytes = if table.encoding == wire::engram_table::Encoding::Bf16 as i32 {
+            Some(
+                u64::from(table.embedding_width)
+                    .checked_mul(2)
+                    .ok_or_else(|| invalid("BF16 engram row width overflow"))?,
+            )
+        } else {
+            None
+        };
         if table.shards.is_empty() {
-            for (plane, label) in [(&table.weights, "weights"), (&table.scales, "scales")] {
-                let plane = plane
-                    .as_ref()
-                    .ok_or_else(|| invalid(format!("engram table has no {label} plane")))?;
-                catalog.check_use(plane, &roles)?;
+            let weights = table
+                .weights
+                .as_ref()
+                .ok_or_else(|| invalid("engram table has no weights plane"))?;
+            catalog.check_use(weights, &roles)?;
+            if let Some(row_bytes) = bf16_row_bytes {
+                let expected = table
+                    .rows
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| invalid("BF16 engram plane size overflow"))?;
+                if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected) {
+                    return Err(invalid("BF16 engram plane size mismatch"));
+                }
+            }
+            if let Some(scales) = engram_scales(table.encoding, &table.scales)? {
+                catalog.check_use(scales, &roles)?;
             }
         } else {
             if table.weights.is_some() || table.scales.is_some() {
                 return Err(invalid("partitioned table carries shared planes too"));
             }
+            if table.request_buffer.is_empty() {
+                return Err(invalid(
+                    "partitioned engram table requires GPU request delivery",
+                ));
+            }
+            if table.shards.len() != ranks as usize {
+                return Err(invalid(
+                    "engram partitions must match the deployment rank count",
+                ));
+            }
             let mut end = 0u64;
-            for shard in &table.shards {
-                if shard.rank >= ranks {
-                    return Err(invalid("engram partition names an absent rank"));
+            for (rank, shard) in table.shards.iter().enumerate() {
+                if shard.rank as usize != rank || shard.first_row != end || shard.rows == 0 {
+                    return Err(invalid(
+                        "engram partitions must cover table rows in rank order",
+                    ));
                 }
-                if shard.rows == 0 || shard.first_row < end {
-                    return Err(invalid("engram partitions overlap or are empty"));
-                }
-                end = shard
-                    .first_row
+                end = end
                     .checked_add(shard.rows)
                     .ok_or_else(|| invalid("engram partition overflow"))?;
                 if end > table.rows {
                     return Err(invalid("engram partition exceeds table rows"));
                 }
-                for (plane, label) in [(&shard.weights, "weights"), (&shard.scales, "scales")] {
-                    let plane = plane
-                        .as_ref()
-                        .ok_or_else(|| invalid(format!("engram partition has no {label} plane")))?;
-                    catalog.check_use(plane, &roles)?;
+                let weights = shard
+                    .weights
+                    .as_ref()
+                    .ok_or_else(|| invalid("engram partition has no weights plane"))?;
+                catalog.check_use(weights, &roles)?;
+                if let Some(row_bytes) = bf16_row_bytes {
+                    let expected = shard
+                        .rows
+                        .checked_mul(row_bytes)
+                        .ok_or_else(|| invalid("BF16 engram partition size overflow"))?;
+                    if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected) {
+                        return Err(invalid("BF16 engram partition size mismatch"));
+                    }
                 }
+                if let Some(scales) = engram_scales(table.encoding, &shard.scales)? {
+                    catalog.check_use(scales, &roles)?;
+                }
+            }
+            if end != table.rows {
+                return Err(invalid("engram partitions must cover all table rows"));
             }
         }
     }
@@ -660,7 +872,8 @@ fn validate_external_extents(body: &wire::RankBody, catalog: &Catalog) -> Result
             .directory
             .as_ref()
             .ok_or_else(|| invalid("external extent table lacks a directory payload"))?;
-        let dir_bytes = catalog.check_use(directory, &roles)?;
+        catalog.check_use(directory, &roles)?;
+        let dir_bytes = directory.slice.as_ref().map_or(0, |slice| slice.nbytes);
         if dir_bytes % (crate::async_transfer::EXTENT_ENTRY_BYTES as u64) != 0 {
             return Err(invalid(
                 "external extent directory length is not a multiple of entry size",
@@ -1209,6 +1422,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             ..Default::default()
         };
@@ -1721,6 +1936,129 @@ mod tests {
     }
 
     #[test]
+    fn bf16_identity_single_plane_engram_validation() {
+        let mut catalog = Catalog::new();
+        let rows = 4u64;
+        let width = 8960u32;
+        let nbytes = rows * u64::from(width) * 2;
+        let half = (rows / 2) * u64::from(width) * 2;
+        catalog.insert(&descriptor(1, nbytes)).unwrap();
+        catalog.insert(&descriptor(2, 64)).unwrap();
+        catalog.insert(&descriptor(3, half)).unwrap();
+        catalog.insert(&descriptor(4, half)).unwrap();
+        let use_ = |id: u8, bytes: u64| wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: vec![id; 32],
+                offset: 0,
+                nbytes: bytes,
+            }),
+            role: wire::PayloadRole::Weights as i32,
+        };
+        let table = wire::EngramTable {
+            layer: 0,
+            rows,
+            embedding_width: width,
+            scale_block: 0,
+            weights: Some(use_(1, nbytes)),
+            scales: None,
+            hash: Some(wire::EngramHash {
+                method: wire::engram_hash::Method::Identity as i32,
+                ..Default::default()
+            }),
+            weight_buffer: "ple_weights".into(),
+            scale_buffer: String::new(),
+            hash_buffer: "ple_hashes".into(),
+            request_buffer: "ple_requests".into(),
+            ready_event: "ple_ready".into(),
+            encoding: wire::engram_table::Encoding::Bf16 as i32,
+            global_scale: 0.0,
+            ..Default::default()
+        };
+        let engram = wire::Engram {
+            token_map: vec![],
+            pad_token_id: 0,
+            compressed_vocabulary: rows as u32,
+            tables: vec![table],
+        };
+        assert!(validate_engram(&engram, 1, &catalog).is_ok());
+
+        let assert_err = |candidate: &wire::Engram, ranks: u32, needle: &str| {
+            let err = validate_engram(candidate, ranks, &catalog).unwrap_err().to_string();
+            assert!(err.contains(needle), "expected {needle:?}, got {err:?}");
+        };
+
+        let mut bad_size = engram.clone();
+        bad_size.tables[0].weights = Some(use_(1, 17920));
+        assert_err(&bad_size, 1, "plane size mismatch");
+
+        let mut bad_vocab = engram.clone();
+        bad_vocab.compressed_vocabulary = 2;
+        assert_err(&bad_vocab, 1, "mismatched vocabulary");
+
+        let mut with_scales = engram.clone();
+        with_scales.tables[0].scales = Some(use_(2, 64));
+        assert_err(&with_scales, 1, "cannot carry scales plane");
+
+        let mut with_scale_buf = engram.clone();
+        with_scale_buf.tables[0].scale_buffer = "ple_scales".into();
+        assert_err(&with_scale_buf, 1, "cannot carry scale metadata");
+
+        let mut with_hash_arrays = engram.clone();
+        with_hash_arrays.tables[0].hash.as_mut().unwrap().orders = vec![1];
+        assert_err(&with_hash_arrays, 1, "cannot carry hash arrays");
+
+        let mut no_request = engram.clone();
+        no_request.tables[0].request_buffer.clear();
+        assert_err(&no_request, 1, "requires request delivery");
+
+        let mut neg_zero = engram.clone();
+        neg_zero.tables[0].global_scale = -0.0;
+        assert_err(&neg_zero, 1, "cannot carry scale metadata");
+
+        let mut partitioned = engram;
+        partitioned.tables[0].weights = None;
+        partitioned.tables[0].shards = vec![
+            wire::EngramTableShard {
+                rank: 0,
+                first_row: 0,
+                rows: 2,
+                weights: Some(use_(3, half)),
+                scales: None,
+            },
+            wire::EngramTableShard {
+                rank: 1,
+                first_row: 2,
+                rows: 2,
+                weights: Some(use_(4, half)),
+                scales: None,
+            },
+        ];
+        assert!(validate_engram(&partitioned, 2, &catalog).is_ok());
+
+        let mut gapped = partitioned.clone();
+        gapped.tables[0].shards[0].rows = 1;
+        gapped.tables[0].shards[0].weights = Some(use_(3, u64::from(width) * 2));
+        assert_err(&gapped, 2, "must cover table rows in rank order");
+
+        let mut short_tail = partitioned.clone();
+        short_tail.tables[0].shards[1].rows = 1;
+        short_tail.tables[0].shards[1].weights = Some(use_(4, u64::from(width) * 2));
+        assert_err(&short_tail, 2, "must cover all table rows");
+
+        let mut wrong_order = partitioned.clone();
+        wrong_order.tables[0].shards.swap(0, 1);
+        assert_err(&wrong_order, 2, "must cover table rows in rank order");
+
+        let mut bad_shard_bytes = partitioned.clone();
+        bad_shard_bytes.tables[0].shards[0].weights = Some(use_(3, u64::from(width) * 2));
+        assert_err(&bad_shard_bytes, 2, "partition size mismatch");
+
+        let mut shard_with_scales = partitioned.clone();
+        shard_with_scales.tables[0].shards[0].scales = Some(use_(2, 64));
+        assert_err(&shard_with_scales, 2, "cannot carry scales plane");
+    }
+
+    #[test]
     fn peer_memory_requires_owner_inclusive_unique_readers_and_unique_addresses() {
         let peer = |owner, address, readers| runtime::PeerMemory {
             owner,
@@ -1770,5 +2108,172 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("relocation is outside its module global"), "{error}");
+    }
+
+    #[test]
+    fn visit_payload_uses_covers_all_rank_payload_categories() {
+        let (mut rank, _) = module_rank();
+        let init_id = vec![0x11; 32];
+        let dir_id = vec![0x22; 32];
+        let seg0_id = vec![0x33; 32];
+        let seg1_id = vec![0x44; 32];
+        rank.initializers.push(wire::Initializer {
+            allocation: "weights".into(),
+            destination_offset: 0,
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: init_id.clone(),
+                    offset: 0,
+                    nbytes: 16,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+        });
+        rank.external_extents.push(wire::ExternalExtentTable {
+            channel: "experts".into(),
+            directory: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: dir_id.clone(),
+                    offset: 0,
+                    nbytes: 24,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            segments: vec![
+                wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: seg0_id.clone(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                },
+                wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: seg1_id.clone(),
+                        offset: 0,
+                        nbytes: 8192,
+                    }),
+                    role: wire::PayloadRole::InitialState as i32,
+                },
+            ],
+        });
+
+        let mut visited = Vec::new();
+        rank.visit_payload_uses(|use_| {
+            let tag = match use_ {
+                RankPayloadUse::Initializer(..) => "init",
+                RankPayloadUse::ModuleGlobal(..) => "global",
+                RankPayloadUse::ExternalExtentDirectory(..) => "ext_dir",
+                RankPayloadUse::ExternalExtentSegment(..) => "ext_seg",
+                RankPayloadUse::ExecutableResource(..) => "exec",
+            };
+            visited.push((tag, use_.slice().unwrap().payload_id.clone()));
+        });
+        let existing_init = rank.initializers[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .slice
+            .as_ref()
+            .unwrap()
+            .payload_id
+            .clone();
+        let existing_globals: Vec<_> = rank
+            .modules
+            .iter()
+            .flat_map(|module| module.globals.iter())
+            .map(|global| {
+                (
+                    "global",
+                    global
+                        .contents
+                        .as_ref()
+                        .unwrap()
+                        .slice
+                        .as_ref()
+                        .unwrap()
+                        .payload_id
+                        .clone(),
+                )
+            })
+            .collect();
+        let mut expected = vec![("init", existing_init), ("init", init_id)];
+        expected.extend(existing_globals);
+        expected.extend([
+            ("ext_dir", dir_id),
+            ("ext_seg", seg0_id),
+            ("ext_seg", seg1_id),
+            (
+                "exec",
+                rank.resources[0].stored.as_ref().unwrap().payload_id.clone(),
+            ),
+            (
+                "exec",
+                rank.resources[1].stored.as_ref().unwrap().payload_id.clone(),
+            ),
+        ]);
+        assert_eq!(visited, expected);
+    }
+
+    #[test]
+    fn validate_external_extents_checks_directory_slice_length() {
+        let (mut rank, mut catalog) = module_rank();
+        // Whole payload is 30 bytes (not a multiple of 24), while the directory slice is 24 bytes.
+        let combined_id = vec![0x55; 32];
+        let seg_id = vec![0x66; 32];
+        catalog
+            .insert_all(&[
+                wire::PayloadDescriptor {
+                    id: combined_id.clone(),
+                    nbytes: 30,
+                },
+                wire::PayloadDescriptor {
+                    id: seg_id.clone(),
+                    nbytes: 4096,
+                },
+            ])
+            .unwrap();
+        rank.external_extents.push(wire::ExternalExtentTable {
+            channel: "experts".into(),
+            directory: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: combined_id.clone(),
+                    offset: 4,
+                    nbytes: 24,
+                }),
+                role: wire::PayloadRole::InitialState as i32,
+            }),
+            segments: vec![wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: seg_id,
+                    offset: 0,
+                    nbytes: 4096,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }],
+        });
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+
+        // Whole payload is 48 bytes (multiple of 24), while the directory slice is 12 bytes (invalid).
+        let bad_id = vec![0x77; 32];
+        catalog
+            .insert(&wire::PayloadDescriptor {
+                id: bad_id.clone(),
+                nbytes: 48,
+            })
+            .unwrap();
+        rank.external_extents[0].directory = Some(wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: bad_id,
+                offset: 0,
+                nbytes: 12,
+            }),
+            role: wire::PayloadRole::InitialState as i32,
+        });
+        let err = validate_rank(&rank, 1, &mut catalog, &mut BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple of entry size"), "{err}");
     }
 }

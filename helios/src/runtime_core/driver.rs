@@ -11,6 +11,13 @@ use crate::{CudaError, ExecutionError, Result};
 
 pub type Handle = *mut c_void;
 
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
+pub const CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 99;
+pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED: c_int = 116;
+pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
+pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
+
 #[repr(C)]
 pub struct KernelParams {
     pub function: Handle,
@@ -87,6 +94,9 @@ pub const CU_DEV_RESOURCE_TYPE_SM: c_int = 1;
 /// `CU_DEV_SM_RESOURCE_GROUP_BACKFILL`: include remaining SMs beyond co-scheduled multiples
 /// in a structured SM resource group rather than dropping them to an unstructured remainder.
 pub const CU_DEV_SM_RESOURCE_GROUP_BACKFILL: c_uint = 1;
+/// `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`: request partitions supporting maximal
+/// CTA clusters from `cuDevSmResourceSplitByCount`.
+pub const CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE: c_uint = 2;
 /// `CU_GREEN_CTX_DEFAULT_STREAM`: required creation flag for CUDA green contexts.
 pub const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 1;
 /// `CU_STREAM_NON_BLOCKING`: required flag for streams created on a green context.
@@ -99,6 +109,8 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_DEVICEMAP`: map registered host memory into the device address space.
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+/// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
+pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
 /// `CUDA_ERROR_NOT_READY`: asynchronous stream or event operation has not completed.
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
 /// `CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE`: primary context flags were already fixed by an active user.
@@ -166,14 +178,28 @@ impl DevResource {
 pub struct GreenCtxDriver {
     pub device_get_dev_resource:
         unsafe extern "C" fn(c_int, *mut DevResource, c_int) -> c_int,
-    pub dev_sm_resource_split: unsafe extern "C" fn(
-        *mut DevResource,
-        c_uint,
-        *const DevResource,
-        *mut DevResource,
-        c_uint,
-        *mut DevSmResourceGroupParams,
-    ) -> c_int,
+    /// Structured SM split introduced in CUDA 13.1 (`cuDevSmResourceSplit`).
+    pub dev_sm_resource_split: Option<
+        unsafe extern "C" fn(
+            *mut DevResource,
+            c_uint,
+            *const DevResource,
+            *mut DevResource,
+            c_uint,
+            *mut DevSmResourceGroupParams,
+        ) -> c_int,
+    >,
+    /// Count-based SM split available since CUDA 12.4 / R580 (`cuDevSmResourceSplitByCount`).
+    pub dev_sm_resource_split_by_count: Option<
+        unsafe extern "C" fn(
+            *mut DevResource,
+            *mut c_uint,
+            *const DevResource,
+            *mut DevResource,
+            c_uint,
+            c_uint,
+        ) -> c_int,
+    >,
     pub dev_resource_generate_desc:
         unsafe extern "C" fn(*mut Handle, *mut DevResource, c_uint) -> c_int,
     pub green_ctx_create: unsafe extern "C" fn(*mut Handle, Handle, c_int, c_uint) -> c_int,
@@ -194,9 +220,21 @@ impl GreenCtxDriver {
         }
         // SAFETY: Signatures match cuda.h; `Driver` retains `library` for the full lifetime.
         unsafe {
+            let dev_sm_resource_split = library
+                .get(b"cuDevSmResourceSplit\0")
+                .ok()
+                .map(|symbol| *symbol);
+            let dev_sm_resource_split_by_count = library
+                .get(b"cuDevSmResourceSplitByCount\0")
+                .ok()
+                .map(|symbol| *symbol);
+            if dev_sm_resource_split.is_none() && dev_sm_resource_split_by_count.is_none() {
+                return None;
+            }
             Some(Self {
                 device_get_dev_resource: opt_symbol!("cuDeviceGetDevResource"),
-                dev_sm_resource_split: opt_symbol!("cuDevSmResourceSplit"),
+                dev_sm_resource_split,
+                dev_sm_resource_split_by_count,
                 dev_resource_generate_desc: opt_symbol!("cuDevResourceGenerateDesc"),
                 green_ctx_create: opt_symbol!("cuGreenCtxCreate"),
                 green_ctx_destroy: opt_symbol!("cuGreenCtxDestroy"),

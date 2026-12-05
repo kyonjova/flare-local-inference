@@ -230,6 +230,7 @@ impl Fixture {
         let (first_token, first_token_ready) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let outcome = RequestOutcome::new(self.metrics.clone(), false);
         (
             Incoming {
                 _capacity: None,
@@ -241,6 +242,7 @@ impl Fixture {
                 first_token: std::cell::Cell::new(Some(first_token)),
                 cancelled: cancelled.clone(),
                 failure: failure.clone(),
+                outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation: Some(false),
                 host_lookup: true,
@@ -260,9 +262,10 @@ impl Fixture {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
-                first_token: first_token_ready,
+                first_token: Some(first_token_ready),
                 cancelled,
                 failure,
+                outcome,
                 enqueue_ns: None,
             },
         )
@@ -1720,16 +1723,25 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
         (RequestPhase::Restore, 13)
     );
     assert!(matches!(
-        generation.first_token.try_recv(),
+        generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
     advance(&mut worker, GraphKind::Restore, 4, None);
     assert!(matches!(
-        generation.first_token.try_recv(),
+        generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
     advance(&mut worker, GraphKind::Resume, 5, Some(2));
-    assert!(generation.first_token.try_recv().unwrap().is_ok());
+    assert_eq!(
+        generation
+            .first_token
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .unwrap(),
+        13
+    );
     assert!(matches!(
         generation.events.try_recv().unwrap(),
         GenerationEvent::ObservedToken { token: 2, .. }
@@ -2090,6 +2102,8 @@ struct FakeStore {
         usize,
     )>,
     pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
+    /// Optional set of checkpoint IDs allowed to retry after `StoreReason::Slabs`.
+    retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
 }
 
 impl FakeStore {
@@ -2127,6 +2141,7 @@ impl FakeStore {
             refused_lookups: 0,
             evicted: Vec::new(),
             pool_candidates: Vec::new(),
+            retry_slabs_ready: None,
         }
     }
 }
@@ -2247,6 +2262,11 @@ impl flare_selene::HostStore for FakeStore {
             self.copies.insert(checkpoint.key);
         }
         Ok(outcome)
+    }
+    fn can_retry_slabs(&self, checkpoint: &flare_selene::PublishedCheckpoint) -> bool {
+        self.retry_slabs_ready
+            .as_ref()
+            .is_none_or(|ready| ready.contains(&checkpoint.id))
     }
     fn fetch(
         &mut self,
@@ -3303,7 +3323,7 @@ fn an_export_is_refused_when_the_next_admission_would_no_longer_fit() {
 }
 
 #[test]
-fn only_pooled_stores_hear_of_evictions() {
+fn attached_stores_hear_of_evictions_whether_pooled_or_local() {
     for pooled in [true, false] {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 3;
@@ -3317,11 +3337,9 @@ fn only_pooled_stores_hear_of_evictions() {
         let _ = worker.admit().unwrap();
         worker.service_store().unwrap();
         let evicted = &fake_store(&mut worker).evicted;
-        assert_eq!(evicted.len(), usize::from(pooled));
-        if pooled {
-            assert_eq!(evicted[0].0, key);
-            assert!(evicted[0].1.is_none());
-        }
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, key);
+        assert!(evicted[0].1.is_none());
         assert_eq!(publication.key, key);
     }
 }
@@ -3499,7 +3517,6 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     begin_pool_lookup(
         &mut worker.scheduler,
         worker.store.as_mut().unwrap().as_mut(),
-        &worker.config.contract.core_parameters,
         &mut incoming,
     );
     incoming.pool_lookup_started =
@@ -3576,7 +3593,6 @@ fn pooled_lookup_passes_resident_tokens_and_bounds_stale_ticket_reissues() {
     begin_pool_lookup(
         &mut worker.scheduler,
         worker.store.as_mut().unwrap().as_mut(),
-        &worker.config.contract.core_parameters,
         &mut queued,
     );
     assert!(queued.pool_lookup_reissued);
@@ -4850,7 +4866,7 @@ async fn unread_http_stream_preserves_all_tokens_and_its_terminal_event() {
         // kernel send-buffer sizes or wall-clock delays to make the test fail.
         let expected = (0..100).map(|i| 1 + i % 3).collect::<Vec<_>>();
         for &token in &expected {
-            incoming[0].observe_token(token);
+            incoming[0].observe_token(token, 0);
             incoming[0].emit_token(token);
         }
         if fail {
@@ -5308,14 +5324,14 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
         let incoming = receiver.try_recv().unwrap().remove(0);
         incoming.notify_admission(Ok(()));
-        incoming.observe_token(1);
+        incoming.observe_token(1, 0);
         incoming.emit_token(1);
         let mut reader = response.into_body().into_data_stream();
         let first = reader.next().await.unwrap().unwrap();
         // Not polling the body reproduces transport backpressure deterministically,
         // without depending on the OS TCP send-buffer size or a timed sleep.
         for _ in 1..3000 {
-            incoming.observe_token(1);
+            incoming.observe_token(1, 0);
             incoming.emit_token(1);
         }
         incoming.emit(GenerationEvent::Finished {
@@ -5540,7 +5556,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
         .await.unwrap().unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     incoming[0].notify_admission(Ok(()));
-    incoming[0].observe_token(1);
+    incoming[0].observe_token(1, 0);
     incoming[0].emit_token(1);
     incoming[0].emit(GenerationEvent::Finished {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
@@ -5804,7 +5820,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
     .unwrap();
     let mut socket = client.await.unwrap();
     incoming[0].notify_admission(Ok(()));
-    incoming[0].observe_token(1);
+    incoming[0].observe_token(1, 0);
     incoming[0].emit_token(1);
     tokio::task::spawn_blocking(move || {
         socket
@@ -7185,6 +7201,38 @@ fn publication_losses_classify_oversize_and_copy_failure() {
     }
 }
 
+#[test]
+fn unprofitable_store_outcome_unpins_without_deferring_and_populates_prefill_saved_ns() {
+    use flare_selene::StoreOutcome;
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // Seed a measured prefill duration and poison the cold EMA fallback so the test proves
+    // publication uses `estimate_prefill_delta_ns` rather than `worker.prefill_rate`.
+    set_measured_prefill_ns(&fixture, &mut worker, 12_345_678);
+    worker.prefill_rate = 0.001;
+    let expected_saved_ns = worker
+        .scheduler
+        .estimate_prefill_delta_ns(64, 0, 64, false, &[], &[])
+        .expect("measured prefill timing must produce an exact delta");
+    assert_eq!(expected_saved_ns, 12_345_678);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Unprofitable);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 0);
+    assert!(worker.deferred_stores.is_empty());
+    let stored = &fake_store(&mut worker).stored;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].prefill_saved_ns, expected_saved_ns);
+    for abandoned in &fixture.metrics.host_retry_abandoned {
+        assert_eq!(abandoned.load(Ordering::Relaxed), 0);
+    }
+    let rendered = fixture.metrics.render();
+    assert!(rendered.contains("flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n"));
+}
+
 
 #[test]
 fn local_copyout_defers_without_a_pin_until_pending_admission_headroom_returns() {
@@ -7421,10 +7469,12 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         .map(|active| active.request)
         .collect::<Vec<_>>();
     worker.retire(&running).unwrap();
+    assert!(worker.scheduler.plan_admission(&request).is_err());
+    let other_parameters = std::collections::BTreeMap::from([("gain".into(), 0.25f32)]);
     assert_eq!(
         worker
             .scheduler
-            .plan_admission(&request)
+            .plan_admission_with_core_parameters(&request, &other_parameters)
             .unwrap()
             .resident_tokens(),
         0
@@ -7432,11 +7482,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     assert!(
         worker
             .scheduler
-            .plan_admission_with_core_parameters(
-                &request,
-                &fixture.config.contract.core_parameters,
-                &parameters,
-            )
+            .plan_admission_with_core_parameters(&request, &parameters)
             .unwrap()
             .resident_tokens()
             > 0
@@ -7890,7 +7936,7 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
     let handle = worker.active[0].as_ref().unwrap().request;
     let slot = handle.slot as usize;
     assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_none());
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
 
     advance(&mut worker, GraphKind::Init, 1, None);
     advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
@@ -7955,7 +8001,7 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
     let next_handle = worker.active.iter().flatten().next().unwrap().request;
     let next_slot = next_handle.slot as usize;
     assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
 
     advance(&mut worker, GraphKind::Restore, 6, None);
     advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // "c"
@@ -8095,7 +8141,7 @@ fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_
         let next_handle = worker.active.iter().flatten().next().unwrap().request;
         let next_slot = next_handle.slot as usize;
         assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
 
         let mut seq = 10;
         if first_token_forbidden {
@@ -8279,7 +8325,7 @@ fn speculative_grammar_reasoning_integrates_with_thinking_budget_and_logprobs() 
         let next_handle = worker.active.iter().flatten().next().unwrap().request;
         let next_slot = next_handle.slot as usize;
         assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
 
         let mut logprob_tokens = Vec::new();
         let mut plain_tokens = Vec::new();
@@ -8324,7 +8370,7 @@ fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrai
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[0].as_ref().unwrap().grammar_mask.is_some());
+    assert!(worker.admissions[0].as_ref().unwrap().grammar.mask().is_some());
     advance(&mut worker, GraphKind::Init, 1, None);
     advance(&mut worker, GraphKind::Prefill, 2, Some(2));
     advance(&mut worker, GraphKind::Snapshot, 3, None);
@@ -8378,7 +8424,7 @@ fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrai
     let next_handle = worker.active.iter().flatten().next().unwrap().request;
     let next_slot = next_handle.slot as usize;
     assert!(!worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_none());
+    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_none());
 }
 
 #[test]
@@ -8479,25 +8525,28 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let h0 = worker.active[0].as_ref().unwrap().request;
     assert!(worker.scheduler.request(h0).unwrap().grammar_constrained);
-    assert!(worker.admissions[0].as_ref().unwrap().grammar_mask.is_some());
+    assert!(worker.admissions[0].as_ref().unwrap().grammar.mask().is_some());
 
     advance(&mut worker, GraphKind::Init, 1, None);
-    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering transition.
+    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering a checkpoint-preserving
+    // transition (Snapshot -> publish -> Restore) instead of discarding the prompt KV via cancel.
     advance(&mut worker, GraphKind::Prefill, 2, Some(think));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
     assert_eq!(worker.parked.len(), 1);
 
-    // Readmits in unconstrained speculative reasoning mode.
+    // Readmits in unconstrained speculative reasoning mode, restoring the cached prompt checkpoint.
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let h1 = worker.active.iter().flatten().next().unwrap().request;
     let s1 = h1.slot as usize;
     assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
-    assert!(worker.admissions[s1].as_ref().unwrap().grammar_mask.is_none());
+    assert!(worker.admissions[s1].as_ref().unwrap().grammar.mask().is_none());
 
-    advance(&mut worker, GraphKind::Init, 3, None);
-    advance(&mut worker, GraphKind::Prefill, 4, Some(1)); // "b"
-    advance(&mut worker, GraphKind::Snapshot, 5, None);
+    advance(&mut worker, GraphKind::Restore, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, Some(1)); // "b"
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
 
-    let step = planned(&mut worker, GraphKind::Speculative, 6);
+    let step = planned(&mut worker, GraphKind::Speculative, 7);
     assert_eq!(step.lanes[0].tokens, 8);
     assert!(!step.requires_feedback);
     let live = worker.scheduler.request(h1).unwrap();
@@ -8505,7 +8554,7 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     let frame = speculative_burst_frame(
         &worker,
         &step,
-        6,
+        7,
         s1,
         live.consumed_tokens as i64,
         live.generated_tokens as i64,
@@ -8525,18 +8574,18 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     let h2 = worker.active.iter().flatten().next().unwrap().request;
     let s2 = h2.slot as usize;
     assert!(worker.scheduler.request(h2).unwrap().grammar_constrained);
-    assert!(worker.admissions[s2].as_ref().unwrap().grammar_mask.is_some());
+    assert!(worker.admissions[s2].as_ref().unwrap().grammar.mask().is_some());
 
-    advance(&mut worker, GraphKind::Restore, 7, None);
-    advance(&mut worker, GraphKind::Prefill, 8, Some(model));
+    advance(&mut worker, GraphKind::Restore, 8, None);
+    advance(&mut worker, GraphKind::Prefill, 9, Some(model));
     if worker
         .scheduler
         .request(h2)
         .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
     {
-        advance(&mut worker, GraphKind::Snapshot, 9, None);
+        advance(&mut worker, GraphKind::Snapshot, 10, None);
     }
-    let mut seq = 10;
+    let mut seq = 11;
     for &(token, done) in &[(text, false), (2u32, false), (end, false), (eos, true)] {
         let step = planned(&mut worker, GraphKind::Speculative, seq);
         assert_eq!(step.lanes[0].tokens, 1);
@@ -8586,6 +8635,662 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
 }
 
 #[test]
+fn non_speculative_grammar_reasoning_toggles_in_place_without_cancel_or_reprefill() {
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Non-speculative core: empty speculative_widths.
+    fixture.config.speculative_widths.clear();
+    fixture.config.speculative_fixed_width = None;
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    // Non-speculative models keep grammar_constrained=true (no 2-frame pipelining) while
+    // initializing device grammar_enabled=true with a cached all-ones mask during reasoning.
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Decode emits reasoning token 1 then closes reasoning with `</think>`.
+    let d1 = planned(&mut worker, GraphKind::Decode, 4);
+    assert!(d1.requires_feedback);
+    let f1 = completion(&worker, &d1, 4, Some(1));
+    worker.complete(GraphKind::Decode, f1).unwrap();
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
+
+    let d2 = planned(&mut worker, GraphKind::Decode, 5);
+    assert!(d2.requires_feedback);
+    let f2 = completion(&worker, &d2, 5, Some(think_end));
+    worker.complete(GraphKind::Decode, f2).unwrap();
+
+    // Must stay live on the exact same handle with zero park, zero cancel, and synced mask.
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
+    assert!(worker.active[slot].as_ref().unwrap().reasoning.is_none());
+    let synced = worker.active[slot]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .prompt
+        .grammar
+        .as_ref()
+        .unwrap();
+    assert!(synced.allows(2));
+    assert!(!synced.allows(4));
+
+    // Continue decoding answer directly on the live KV cache without Restore or Prefill.
+    let d3 = planned(&mut worker, GraphKind::Decode, 6);
+    let f3 = completion(&worker, &d3, 6, Some(2)); // "c"
+    worker.complete(GraphKind::Decode, f3).unwrap();
+    let d4 = planned(&mut worker, GraphKind::Decode, 7);
+    let f4 = completion(&worker, &d4, 7, Some(3)); // "d"
+    worker.complete(GraphKind::Decode, f4).unwrap();
+    let d5 = planned(&mut worker, GraphKind::Decode, 8);
+    let mut f5 = completion(&worker, &d5, 8, Some(eos));
+    f5.records[slot].status = 2;
+    worker.complete(GraphKind::Decode, f5).unwrap();
+    if worker
+        .scheduler
+        .request(handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 9, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Token(t) => tokens.push(t),
+            GenerationEvent::ObservedToken { .. } => {}
+            GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                finished = Some((generated_tokens, reason));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
+    assert_eq!(finished, Some((6, "stop")));
+}
+
+#[test]
+fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Declare per-step `GrammarEnabled` binding on every sampling graph in the contract.
+    for graph in &mut fixture.config.contract.graphs {
+        if matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+                | GraphOperation::Resume
+        ) {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_enabled".into(),
+                source: ValueSource::GrammarEnabled,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(!worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Single speculative frame closes cleanly on `</think>` with skipped == 0 && pending == 0.
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 8);
+    assert!(!step.requires_feedback);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, think_end],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+
+    // Toggled strictly in place on the exact same handle: zero cancel, zero park, zero Restore.
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
+
+    // Next speculative step runs width-1 constrained directly on the live slot.
+    for (seq, &(tok, done)) in [(2u32, false), (3u32, false), (eos, true)].iter().enumerate() {
+        let s = 5 + seq as u64;
+        let next = planned(&mut worker, GraphKind::Speculative, s);
+        assert_eq!(next.lanes[0].tokens, 1);
+        assert!(next.requires_feedback);
+        let live = worker.scheduler.request(handle).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &next,
+            s,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[tok],
+            done,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+    }
+    if worker
+        .scheduler
+        .request(handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 8, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
+}
+
+#[test]
+fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_for_zero_overshoot_and_pending_frame() {
+    // 1. Existing speculative core (no per-step GrammarEnabled binding) with skipped == 0, pending == 0:
+    //    publishes a terminal checkpoint covering reasoning KV state so Restore reuses all reasoning tokens.
+    {
+        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let live = worker.scheduler.request(handle).unwrap();
+        // Reasoning burst ends cleanly on `</think>` with skipped == 0 and no 2nd frame queued.
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            4,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[1, 1, think_end],
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        // Must arm terminal Snapshot rather than discarding reasoning KV via cancel.
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().phase,
+            RequestPhase::Snapshot
+        );
+        advance(&mut worker, GraphKind::Snapshot, 5, None);
+        assert!(worker.publish().unwrap());
+        assert_eq!(worker.parked.len(), 1);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next = worker.active.iter().flatten().next().unwrap().request;
+        let next_live = worker.scheduler.request(next).unwrap();
+        assert!(next_live.grammar_constrained);
+        // Reuses all 5 consumed tokens ([0, 1, 0, 1, 1]) instead of rolling back to 2 prompt tokens!
+        assert_eq!(next_live.consumed_tokens, 5);
+        assert_eq!(next_live.prompt_tokens, 6);
+        advance(&mut worker, GraphKind::Restore, 6, None);
+        advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // only 1 token (`</think>`) prefilled!
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 8, None);
+        }
+        let s = planned(&mut worker, GraphKind::Speculative, 9);
+        let live = worker.scheduler.request(next).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &s,
+            9,
+            next.slot as usize,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
+            .filter_map(|e| match e {
+                GenerationEvent::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, vec![0, 1, 1, think_end, 2, eos]);
+    }
+
+    // 2. Existing speculative core with skipped == 0 && pending == 1:
+    //    Frame 2 consumes only `</think>` (0 accepted overshoot drafts) -> suppresses Frame 2 token,
+    //    publishes terminal checkpoint at exact_len, and readmits via Restore -> Resume (0 re-prefill!).
+    {
+        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let first = planned(&mut worker, GraphKind::Speculative, 4);
+        let second = planned(&mut worker, GraphKind::Speculative, 5);
+        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 2);
+
+        let live = worker.scheduler.request(handle).unwrap();
+        let consumed_before = live.consumed_tokens as i64;
+        let generated_before = live.generated_tokens as i64;
+        let frame1 = speculative_burst_frame(
+            &worker,
+            &first,
+            4,
+            slot,
+            consumed_before,
+            generated_before,
+            &[1, think_end],
+            false,
+        );
+        // Frame 2 consumes `</think>` (consumed += 1 -> exact_len = 5) and emits 1 overshoot token `4`.
+        let frame2 = speculative_burst_frame(
+            &worker,
+            &second,
+            5,
+            slot,
+            consumed_before + 2,
+            generated_before + 2,
+            &[4],
+            false,
+        );
+
+        worker.complete(GraphKind::Speculative, frame1).unwrap();
+        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 1);
+        // Must pause the slot so no Frame 3 can be scheduled while Frame 2 drains.
+        assert!(worker.scheduler.plan().is_none());
+        assert!(worker.parked.is_empty());
+
+        worker.complete(GraphKind::Speculative, frame2).unwrap();
+        // Frame 2 consumed exactly through `</think>` (5 == exact_len), so terminal Snapshot arms!
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().phase,
+            RequestPhase::Snapshot
+        );
+        advance(&mut worker, GraphKind::Snapshot, 6, None);
+        assert!(worker.publish().unwrap());
+        assert_eq!(worker.parked.len(), 1);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next = worker.active.iter().flatten().next().unwrap().request;
+        let next_live = worker.scheduler.request(next).unwrap();
+        assert!(next_live.grammar_constrained);
+        // Full exact_len (5/5 tokens) cached: Restore -> Resume with zero re-prefill!
+        assert_eq!(next_live.consumed_tokens, 5);
+        assert_eq!(next_live.prompt_tokens, 5);
+        advance(&mut worker, GraphKind::Restore, 7, None);
+        advance(&mut worker, GraphKind::Resume, 8, Some(2)); // "c"
+        let s = planned(&mut worker, GraphKind::Speculative, 9);
+        let live = worker.scheduler.request(next).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &s,
+            9,
+            next.slot as usize,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
+            .filter_map(|e| match e {
+                GenerationEvent::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        // Overshoot token `4` from Frame 2 was never emitted!
+        assert_eq!(tokens, vec![0, 1, think_end, 2, eos]);
+    }
+
+    // 3. Existing speculative core with skipped == 0 && pending == 1 where Frame 2 DOES accept
+    //    an overshoot draft into KV/state (consumed_tokens > exact_len): safely falls back to cancel.
+    {
+        let (fixture, compiler, _eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let first = planned(&mut worker, GraphKind::Speculative, 4);
+        let second = planned(&mut worker, GraphKind::Speculative, 5);
+        let live = worker.scheduler.request(handle).unwrap();
+        let consumed_before = live.consumed_tokens as i64;
+        let generated_before = live.generated_tokens as i64;
+        let frame1 = speculative_burst_frame(
+            &worker,
+            &first,
+            4,
+            slot,
+            consumed_before,
+            generated_before,
+            &[1, think_end],
+            false,
+        );
+        // Frame 2 emits TWO overshoot tokens `[4, 4]`, advancing consumed_tokens to 6 > exact_len (5).
+        let frame2 = speculative_burst_frame(
+            &worker,
+            &second,
+            5,
+            slot,
+            consumed_before + 2,
+            generated_before + 2,
+            &[4, 4],
+            false,
+        );
+
+        worker.complete(GraphKind::Speculative, frame1).unwrap();
+        worker.complete(GraphKind::Speculative, frame2).unwrap();
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.parked.len(), 1);
+        let (parked_in, parked_state) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, think_end]);
+        assert_eq!(parked_state.carried.generated_tokens, 3);
+    }
+}
+
+#[test]
+fn preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget() {
+    // Under page pressure, `complete_inner` can invoke `preempt_newest()` on the exact step where
+    // a growable request closes reasoning with `reasoning_cut.after > 0`. `Worker::publish()` must
+    // apply `PendingGrammarPark` rather than letting `park_if_preempted` discard the transition.
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    let caps = crate::model::scheduler_capabilities(&fixture.config);
+    let page_tokens = caps.page_tokens;
+    fixture.config.prepared_sequence_tokens = page_tokens * 8;
+    fixture.config.limits.max_sequence_tokens = page_tokens * 8;
+    // Both requests hold `2 + draft_pages` pages each (prompt + 1 growable output + draft),
+    // leaving 0 free pages so h0 crossing into page 3 preempts h1.
+    fixture.config.limits.pages = ((2 + caps.draft_pages_per_request) * 2) as u32;
+    let output_cfg =
+        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"c\"", Some(&envelope))
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut older, _older_gen) = fixture.incoming(vec![0; page_tokens], (page_tokens * 2) as u32);
+    older.prompt.max_new_tokens = (page_tokens * 2) as u32;
+    let (mut newer, mut newer_gen) = fixture.incoming(vec![1; page_tokens], 20);
+    newer.prompt.max_new_tokens = 20;
+    newer.prompt.grammar = Some(grammar);
+    newer.prompt.grammar_reasoning = Some(output_cfg.clone());
+    newer.prompt.reasoning_cut = Some(ReasoningCut {
+        after: 10,
+        close: vec![think_end],
+        output: Some(output_cfg),
+    });
+    sender.send(vec![older, newer]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if matches!(
+            graph.kind,
+            GraphKind::Init | GraphKind::Prefill | GraphKind::Snapshot
+        ) {
+            1_000
+        } else {
+            10_000_000_000
+        };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let h1 = worker.active[1].as_ref().unwrap().request;
+
+    let make_spec_frame =
+        |worker: &Worker<'_>, step: &ScheduledStep, seq: u64, bursts: &[(RequestHandle, &[u32])]| {
+            let mut frame = completion(worker, step, seq, Some(0));
+            for (lane_idx, lane) in step.lanes.iter().enumerate() {
+                let r = worker.scheduler.request(lane.request).unwrap();
+                let tokens = bursts
+                    .iter()
+                    .find(|(h, _)| *h == lane.request)
+                    .map(|(_, t)| *t)
+                    .unwrap_or(&[0]);
+                let count = tokens.len() as i64;
+                let rec = &mut frame.records[lane.request.slot as usize];
+                rec.consumed_tokens = r.consumed_tokens as i64 + count;
+                rec.generated_tokens = i64::from(r.generated_tokens) + count;
+                rec.token_id = i64::from(*tokens.last().unwrap());
+                rec.status = 1;
+                let mut vec_tokens = vec![-1i64; 16];
+                for (i, &t) in tokens.iter().enumerate() {
+                    vec_tokens[i] = i64::from(t);
+                }
+                rec.vector = Some(crate::execution::TokenVector {
+                    verification_width: step.token_capacity as i64,
+                    offered_drafts: step.lanes[lane_idx].tokens as i64 - 1,
+                    emitted_count: count,
+                    accepted_drafts: (count - 1).max(0),
+                    draft_cache_consumed: rec.consumed_tokens - 1,
+                    tokens: vec_tokens,
+                    ..Default::default()
+                });
+            }
+            frame
+        };
+
+    // Advance both through Init -> Prefill -> Snapshot -> Decode.
+    let mut seq = 1u64;
+    for _ in 0..16 {
+        let p0 = worker.scheduler.request(h0).unwrap().phase;
+        let p1 = worker.scheduler.request(h1).unwrap().phase;
+        if p0 == RequestPhase::Decode && p1 == RequestPhase::Decode {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("warmup step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let frame = if kind == GraphKind::Speculative {
+            make_spec_frame(&worker, &step, seq, &[])
+        } else {
+            let token = kind.is_prefill().then_some(0);
+            completion(&worker, &step, seq, token)
+        };
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
+
+    // Advance h0 close to its 2nd page boundary so one more speculative burst pushes
+    // `consumed + decode_horizon (16) > page_tokens * 2`, triggering `refill_reservations()` ->
+    // `preempt_newest()` on h1 in the same `complete_inner` call where h1 closes reasoning with
+    // `</think>` (`skipped == 0`, `pending == 0`).
+    let mut h1_closed = false;
+    while !h1_closed {
+        let step = worker.plan().unwrap().0.expect("decode step");
+        let kind = step.kind;
+        assert!(step.lanes.iter().any(|l| l.request == h0));
+        assert!(step.lanes.iter().any(|l| l.request == h1));
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let r0 = worker.scheduler.request(h0).unwrap();
+        let burst0 = ((page_tokens * 2) as i64 - r0.consumed_tokens as i64).clamp(1, 8) as usize;
+        let b0 = vec![0u32; burst0];
+        let tok1 = if r0.consumed_tokens as usize + burst0 + 16 > page_tokens * 2 {
+            h1_closed = true;
+            think_end
+        } else {
+            0
+        };
+        let b1 = [tok1];
+        let frame = make_spec_frame(&worker, &step, seq, &[(h0, &b0), (h1, &b1)]);
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+
+    // Verify h1 WAS preempted in complete_inner AND still retained PendingGrammarPark.
+    assert!(
+        worker.scheduler.request(h1).unwrap().preempted(),
+        "test setup must trigger preempt_newest on the grammar-transitioning request"
+    );
+    assert!(
+        worker.active[h1.slot as usize]
+            .as_ref()
+            .unwrap()
+            .pending_grammar_park
+            .is_some()
+    );
+
+    if worker.scheduler.request(h1).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+    }
+    assert!(worker.publish().unwrap());
+    assert_eq!(
+        worker.parked.len(),
+        1,
+        "publish must apply pending_grammar_park before park_if_preempted"
+    );
+    let (parked_in, parked_state) = worker.parked.front().unwrap();
+    // Must switch to constrained answer mode, drop reasoning decoder, and preserve cut.after (+10).
+    assert_eq!(
+        parked_in.grammar_reasoning_mode,
+        Some(false),
+        "publish must apply pending_grammar_park before park_if_preempted"
+    );
+    assert!(!parked_in.speculative_grammar_reasoning());
+    assert!(parked_state.reasoning.is_none());
+    let expected_remaining = 20u32
+        .saturating_sub(parked_state.carried.generated_tokens)
+        .saturating_add(10);
+    assert_eq!(parked_in.prompt.max_new_tokens, expected_remaining);
+    let _ = (eos, &mut newer_gen);
+}
+
+#[test]
 fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_envelopes() {
     use crate::server::protocol::Protocol;
     use serde_json::json;
@@ -8606,7 +9311,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_some());
     assert!(incoming.speculative_grammar_reasoning());
-    assert!(!incoming.spec().grammar_constrained);
+    assert!(!incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 
     // 2. Content-start chat request with grammar gets `grammar_reasoning: None` (constrained immediately).
     let content_fixture = Fixture::new();
@@ -8624,7 +9330,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec().grammar_constrained);
+    assert!(incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 
     // 3. Raw completions request with grammar gets `grammar_reasoning: None` (constrained immediately).
     let (incoming, _, _, _) = prepared_budget_request(
@@ -8640,7 +9347,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec().grammar_constrained);
+    assert!(incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 }
 
 #[test]
@@ -8688,7 +9396,7 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     let (incoming, _generation, _, _) =
         prepared_budget_request(&reasoning_fixture, Protocol::Chat, reasoning_body);
     assert!(incoming.prompt.preserve_message_anchor);
-    assert!(incoming.spec().preserve_message_anchor);
+    assert!(incoming.spec(false).preserve_message_anchor);
     let (sender, receiver) = mpsc::channel();
     sender.send(vec![incoming]).unwrap();
     let mut worker = reasoning_fixture.worker(receiver);
@@ -10365,4 +11073,1371 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
         assert_eq!(worker.scheduler.free_page_count(), initial_pages);
         assert!(worker.admissions.iter().all(Option::is_none));
     }
+}
+
+fn text_http_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    fixture
+}
+
+fn chatml_tool_fixture() -> Fixture {
+    let mut fixture = Fixture::reasoning();
+    fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+        kind: crate::model::contract::ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    fixture
+}
+
+fn worker_for_http_state<'a>(
+    state: &'a super::super::HttpState,
+    stop: &'a AtomicBool,
+    receiver: mpsc::Receiver<Vec<Incoming>>,
+) -> Worker<'a> {
+    let config = state.model.config();
+    let manifest = crate::model::testing::manifest(config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        crate::model::scheduler_capabilities_with_manifest(config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut graphs = manifest.graphs.clone();
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = 1000;
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    let mut worker = Worker::new(
+        config,
+        &state.frontend,
+        stop,
+        state.model.metrics(),
+        scheduler,
+        receiver,
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
+    worker
+}
+
+fn emit_worker_tokens(worker: &mut Worker<'_>, sequence: &mut u64, tokens: &[u32]) {
+    let mut iter = tokens.iter().copied().peekable();
+    for _ in 0..(tokens.len() * 4 + 32) {
+        let Some(step) = worker.plan().unwrap().0 else {
+            break;
+        };
+        let lane = &step.lanes[0];
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind == GraphKind::Prefill
+                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let token = if generates {
+            match iter.next() {
+                Some(token) => Some(token),
+                None => break,
+            }
+        } else {
+            None
+        };
+        *sequence += 1;
+        worker.reserve_and_pack(&step, Fence(*sequence)).unwrap();
+        let mut frame = completion(worker, &step, *sequence, token);
+        let slot = lane.request.slot as usize;
+        if token.is_some_and(|t| worker.config.eos_token_ids.contains(&t))
+            && !worker.active[slot].as_ref().unwrap().incoming.prompt.ignore_eos
+        {
+            frame.records[slot].status = 2;
+        }
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+    }
+    assert!(iter.peek().is_none(), "worker did not consume all scripted tokens");
+}
+
+fn tool_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::Value {
+    match path {
+        "/v1/chat/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"n": {"type": "string"}}
+                    }
+                }
+            }]
+        }),
+        "/v1/messages" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"n": {"type": "string"}}
+                }
+            }]
+        }),
+        "/v1/responses" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_output_tokens": max_tokens,
+            "input": "a",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "string"}}
+                }
+            }]
+        }),
+        "/v1/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "prompt": "a"
+        }),
+        _ => panic!("unexpected path: {path}"),
+    }
+}
+
+fn plain_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::Value {
+    match path {
+        "/v1/chat/completions" | "/v1/messages" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}]
+        }),
+        "/v1/responses" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_output_tokens": max_tokens,
+            "input": "a"
+        }),
+        "/v1/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "prompt": "a"
+        }),
+        _ => panic!("unexpected path: {path}"),
+    }
+}
+
+async fn send_http_generate(
+    state: &Arc<super::super::HttpState>,
+    path: &str,
+    body: serde_json::Value,
+) -> tokio::task::JoinHandle<axum::response::Response> {
+    use axum::{Extension, extract::State};
+    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    tokio::spawn(super::super::http::generate(
+        State(state.clone()),
+        Extension(ingress),
+        request,
+    ))
+}
+
+async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
+    for _ in 0..1000 {
+        let _ = worker.admit().unwrap();
+        if worker.active.iter().filter(|slot| slot.is_some()).count() == count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!(
+        "timed out waiting for {count} admitted request(s); active={}",
+        worker.active.iter().filter(|slot| slot.is_some()).count()
+    );
+}
+
+#[tokio::test]
+async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() {
+    use futures_util::StreamExt;
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(&state, path, tool_request_body(path, true, 20)).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        // Wait for the HTTP task to enqueue the request, then admit and emit a
+        // malformed ChatML tool call with duplicate parameter names while keeping
+        // the request active in the worker.
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        emit_worker_tokens(
+            &mut worker,
+            &mut seq,
+            &[
+                tok("</think>"),
+                tok("<tool_call>"),
+                tok("<function=lookup>"),
+                tok("<parameter=n>"),
+                tok("a"),
+                tok("</parameter>"),
+                tok("<parameter=n>"),
+                tok("b"),
+                tok("</parameter>"),
+                tok("</function>"),
+                tok("</tool_call>"),
+            ],
+        );
+        assert!(
+            worker.active[0].is_some(),
+            "{path}: worker should still hold active slot before stream aborts"
+        );
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let mut body_bytes = Vec::new();
+        let mut stream = response.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            body_bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let payload = String::from_utf8(body_bytes).unwrap();
+        assert!(
+            payload.contains("tool parameter names must be nonempty and unique"),
+            "{path}: expected SSE parse error frame, got {payload:?}"
+        );
+        // Worker observes the closed channel / cancellation on the next decode
+        // step and admit pass; the request must stay failed, never cancelled.
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("a")]);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active.iter().all(Option::is_none), "{path}");
+        assert_eq!(worker.scheduler.stats().active_requests, 0, "{path}");
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn output_failure_after_worker_completion_counts_as_failed_without_double_counting() {
+    use futures_util::StreamExt;
+    for (stream_mode, incomplete_at_eos) in [(true, false), (true, true), (false, true)] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(
+            &state,
+            "/v1/chat/completions",
+            tool_request_body("/v1/chat/completions", stream_mode, 20),
+        )
+        .await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        let tokens = if incomplete_at_eos {
+            vec![tok("</think>"), tok("<tool_call>"), tok("<function=lookup>"), tok("<eos>")]
+        } else {
+            vec![
+                tok("</think>"),
+                tok("<tool_call>"),
+                tok("<function=lookup>"),
+                tok("<parameter=n>"),
+                tok("a"),
+                tok("</parameter>"),
+                tok("<parameter=n>"),
+                tok("b"),
+                tok("</parameter>"),
+                tok("</function>"),
+                tok("</tool_call>"),
+                tok("<eos>"),
+            ]
+        };
+        emit_worker_tokens(&mut worker, &mut seq, &tokens);
+        // Drain terminal checkpoint / publish phases so the worker finishes and
+        // retires the active slot before HTTP decodes the buffered output.
+        for _ in 0..16 {
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+            emit_worker_tokens(&mut worker, &mut seq, &[]);
+            worker.publish().unwrap();
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let response = response_task.await.unwrap();
+        if stream_mode {
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let mut body_bytes = Vec::new();
+            let mut stream = response.into_body().into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                body_bytes.extend_from_slice(&chunk.unwrap());
+            }
+            let payload = String::from_utf8(body_bytes).unwrap();
+            assert!(
+                payload.contains("\"error\""),
+                "expected SSE error frame for incomplete_at_eos={incomplete_at_eos}, got {payload:?}"
+            );
+        } else {
+            assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn http_client_disconnect_without_output_error_still_counts_as_cancelled() {
+    use futures_util::StreamExt;
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(text_http_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(&state, path, plain_request_body(path, true, 10)).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("a")]);
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let mut stream = response.into_body().into_data_stream();
+        assert!(stream.next().await.unwrap().is_ok(), "{path}");
+        // Drop the HTTP response stream without any output failure.
+        drop(stream);
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("b")]);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active.iter().all(Option::is_none), "{path}");
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn http_normal_completion_and_multichoice_output_failure_accounting() {
+    use futures_util::StreamExt;
+    // Normal streaming and non-streaming completions across all protocols.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        for stream_mode in [false, true] {
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let state = http_state_for(text_http_fixture(), sender, None, &[]);
+            let stop = AtomicBool::new(false);
+            let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+            let response_task =
+                send_http_generate(&state, path, plain_request_body(path, stream_mode, 2)).await;
+            let mut worker = worker_for_http_state(&state, &stop, receiver);
+            wait_for_admitted(&mut worker, 1).await;
+            let mut seq = 1;
+            emit_worker_tokens(&mut worker, &mut seq, &[tok("a"), tok("<eos>")]);
+            for _ in 0..16 {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                emit_worker_tokens(&mut worker, &mut seq, &[]);
+                worker.publish().unwrap();
+            }
+            let response = response_task.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path} stream={stream_mode}");
+            let mut stream = response.into_body().into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                assert!(chunk.is_ok(), "{path} stream={stream_mode}");
+            }
+            assert_eq!(
+                state.model.metrics().completed.load(Ordering::Relaxed),
+                1,
+                "{path} stream={stream_mode}"
+            );
+            assert_eq!(
+                state.model.metrics().cancelled.load(Ordering::Relaxed),
+                0,
+                "{path} stream={stream_mode}"
+            );
+            assert_eq!(
+                state.model.metrics().failed.load(Ordering::Relaxed),
+                0,
+                "{path} stream={stream_mode}"
+            );
+        }
+    }
+
+    // Multi-choice (n = 2): choice 0 fails in output decoding while choice 1 is
+    // still active in the worker; choice 0 counts as failed and choice 1 cancels.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "prompt": "a",
+        "max_tokens": 6,
+        "stream": true,
+        "n": 2
+    });
+    let response_task = send_http_generate(&state, "/v1/completions", body).await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 2).await;
+    // Mix token and protocol events on choice 0 so Decoder::push_protocol returns
+    // an output-layer error while choice 1 remains live in the worker.
+    worker.active[0].as_ref().unwrap().incoming.emit_token(0);
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .emit(GenerationEvent::Protocol(vec![crate::output::Piece::Text("bad".into())]));
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body_bytes = Vec::new();
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        body_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let payload = String::from_utf8(body_bytes).unwrap();
+    assert!(
+        payload.contains("cannot mix token decoding with worker-decoded protocol pieces"),
+        "expected output error frame, got {payload:?}"
+    );
+    let _ = worker.admit().unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+
+    // Multi-choice (n = 2): sibling choice 1 already finished generating in the
+    // worker (`GENERATED`) before choice 0 fails in output decoding on its first
+    // polled event. Because choice 1's buffered output was never delivered or
+    // validated, dropping it counts as cancelled rather than completed.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "prompt": "a",
+        "max_tokens": 6,
+        "stream": true,
+        "n": 2
+    });
+    let response_task = send_http_generate(&state, "/v1/completions", body).await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 2).await;
+    // Finish choice 1 on the worker side first so its outcome parks in GENERATED.
+    let choice1 = worker.clear_active_slot(1).unwrap();
+    worker.scheduler.cancel(choice1.request).unwrap();
+    choice1.incoming.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 1,
+        generated_tokens: 0,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    drop(choice1);
+    // Fail choice 0 on its first event (cursor starts at 0) while choice 1's
+    // buffered Finished remains unread in `generations[1]`.
+    worker.active[0].as_ref().unwrap().incoming.emit(
+        GenerationEvent::LogprobToken(crate::execution::TokenLogprobs {
+            token: 0,
+            logprob: 0.0,
+            top: vec![],
+        }),
+    );
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body_bytes = Vec::new();
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        body_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let payload = String::from_utf8(body_bytes).unwrap();
+    assert!(
+        payload.contains("logprob decoder was not initialized"),
+        "expected output error frame, got {payload:?}"
+    );
+    let _ = worker.admit().unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+
+    // Deferred client disconnect after the worker already finished generating
+    // (`GENERATED`) and retired the active slot, before the HTTP stream reads
+    // or validates the terminal event, counts as cancelled rather than completed.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+    let response_task = send_http_generate(
+        &state,
+        "/v1/completions",
+        plain_request_body("/v1/completions", true, 4),
+    )
+    .await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 1).await;
+    let mut seq = 1;
+    emit_worker_tokens(&mut worker, &mut seq, &[tok("a"), tok("<eos>")]);
+    for _ in 0..16 {
+        if worker.active.iter().all(Option::is_none) {
+            break;
+        }
+        emit_worker_tokens(&mut worker, &mut seq, &[]);
+        worker.publish().unwrap();
+    }
+    assert!(worker.active.iter().all(Option::is_none));
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    // Drop the unread SSE stream without consuming or validating `Finished`.
+    drop(response);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messages() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    fn parse_sse_json(text: &str) -> Vec<(Option<String>, Value)> {
+        let mut events = Vec::new();
+        let mut current_event: Option<String> = None;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("event:") {
+                current_event = Some(name.trim().to_owned());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload != "[DONE]" {
+                    events.push((
+                        current_event.take(),
+                        serde_json::from_str::<Value>(payload).unwrap(),
+                    ));
+                }
+            }
+        }
+        events
+    }
+
+    // Drive requests through a single Worker so the scheduler publishes and
+    // reuses a real prefix checkpoint across requests.
+    let (http_tx, http_rx) = mpsc::sync_channel(8);
+    let mut fixture = Fixture::new();
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let state = http_state_for(fixture, http_tx, None, &[]);
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let mut worker_fixture = Fixture::new();
+    for graph in &mut worker_fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let mut worker = worker_fixture.worker(worker_rx);
+    let mut fence = 1u64;
+
+    // Warm the prefix cache with a 13-token prompt of token 0 ("a").
+    let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
+    worker_tx.send(vec![warm_incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    for (kind, token) in [
+        (GraphKind::Init, None),
+        (GraphKind::Prefill, Some(1)),
+        (GraphKind::Snapshot, None),
+    ] {
+        advance(&mut worker, kind, fence, token);
+        fence += 1;
+    }
+    assert!(worker.publish().unwrap());
+    assert!(worker.active.iter().all(Option::is_none));
+
+    async fn run_http_with_worker(
+        state: &Arc<super::super::HttpState>,
+        http_rx: &mpsc::Receiver<Vec<Incoming>>,
+        worker_tx: &mpsc::Sender<Vec<Incoming>>,
+        worker: &mut Worker<'_>,
+        fence: &mut u64,
+        path: &str,
+        body: Value,
+        samples: &[u32],
+    ) -> (Vec<(Option<String>, Value)>, Vec<u64>) {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("anthropic-version", "2023-06-01")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(super::super::http::generate(
+            State(state.clone()),
+            Extension(ingress),
+            request,
+        ));
+        let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match http_rx.try_recv() {
+                    Ok(incoming) => return incoming,
+                    Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for item in &mut incoming {
+            item.prompt.data.vision_token_indices = vec![-1; item.prompt.tokens.len()];
+        }
+        worker_tx.send(incoming).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let reused_per_slot: Vec<u64> = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|active| {
+                worker
+                    .scheduler
+                    .request(active.request)
+                    .unwrap()
+                    .reused_prompt_tokens()
+            })
+            .collect();
+        let reader = tokio::spawn(async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+        });
+        let mut generated_per_slot = [0usize; 4];
+        for _ in 0..64 {
+            let _ = worker.admit().unwrap();
+            let Some(step) = worker.plan().unwrap().0 else {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                let _ = worker.publish().unwrap();
+                continue;
+            };
+            let seq = *fence;
+            *fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let mut records = vec![CompletionRecord::default(); 4];
+            for lane in &step.lanes {
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let slot = lane.request.slot as usize;
+                let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (step.kind == GraphKind::Prefill
+                        && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+                let token = generates.then(|| {
+                    let idx = generated_per_slot[slot];
+                    generated_per_slot[slot] += 1;
+                    samples[idx.min(samples.len() - 1)]
+                });
+                records[slot] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: seq as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: live.generated_tokens as i64 + i64::from(token.is_some()),
+                    token_id: token.map_or(-1, i64::from),
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let frame = FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                fence: Fence(seq),
+                graph_index: 0,
+                timing: Default::default(),
+                records: records.into(),
+            };
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        (parse_sse_json(text), reused_per_slot)
+    }
+
+    // 1. Chat streaming with prefix reuse and continuous_usage_stats=true:
+    // every chunk (initial role, intermediate content, finish, final usage)
+    // must report the real reused prompt token count.
+    let (chat_hit_events, chat_hit_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "aaaaaaaaaaaaa"}],
+            "max_tokens": 3,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[1, 2, 3],
+    )
+    .await;
+    assert_eq!(chat_hit_reused, vec![13]);
+    assert!(chat_hit_events.len() >= 5, "{chat_hit_events:?}");
+    let final_cached = chat_hit_events
+        .last()
+        .unwrap()
+        .1["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(final_cached, 13);
+    for (_, chunk) in &chat_hit_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 13,
+            "chunk={chunk}"
+        );
+    }
+
+    // 2. Chat streaming with zero prefix reuse still reports cached_tokens=0.
+    let (chat_miss_events, chat_miss_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "bbbbbbbbbbbbb"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[2, 3],
+    )
+    .await;
+    assert_eq!(chat_miss_reused, vec![0]);
+    assert!(chat_miss_events.len() >= 4, "{chat_miss_events:?}");
+    for (_, chunk) in &chat_miss_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 0,
+            "chunk={chunk}"
+        );
+    }
+
+    // 3. Completions streaming with n=2 and prefix reuse reports the first
+    // choice's cached_tokens on intermediate chunks and matches final usage.
+    let (cmpl_events, cmpl_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/completions",
+        json!({
+            "prompt": "aaaaaaaaaaaaa",
+            "n": 2,
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[1, 2],
+    )
+    .await;
+    assert_eq!(cmpl_reused, vec![13, 13]);
+    assert!(cmpl_events.len() >= 5, "{cmpl_events:?}");
+    for (_, chunk) in &cmpl_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 13,
+            "chunk={chunk}"
+        );
+    }
+
+    // 4. Anthropic Messages streaming preserves message_start=0 cache reads
+    // and reports the actual cache_read_input_tokens on message_delta.
+    let (msg_events, msg_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/messages",
+        json!({
+            "messages": [{"role": "user", "content": "aaaaaaaaaaaaa"}],
+            "max_tokens": 2,
+            "stream": true,
+        }),
+        &[1, 2],
+    )
+    .await;
+    assert_eq!(msg_reused, vec![13]);
+    let message_start = msg_events
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_start"))
+        .expect("missing message_start");
+    assert_eq!(message_start.1["message"]["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(message_start.1["message"]["usage"]["input_tokens"], 13);
+    let message_delta = msg_events
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_delta"))
+        .expect("missing message_delta");
+    assert_eq!(message_delta.1["usage"]["cache_read_input_tokens"], 13);
+    assert_eq!(message_delta.1["usage"]["input_tokens"], 0);
+}
+
+
+#[tokio::test]
+async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() {
+    use serde_json::{Value, json};
+
+    let (response, incoming) = http_generation_request(
+        "/v1/completions",
+        json!({
+            "prompt": ["aaaaaaaaaaaaa", "bbbbbbbbbbbbb"],
+            "n": 2,
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 4);
+    for item in &incoming {
+        item.notify_admission(Ok(()));
+    }
+
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+
+    async fn next_chunk(
+        body: &mut (impl futures_util::Stream<Item = std::result::Result<axum::body::Bytes, axum::Error>> + Unpin),
+    ) -> Value {
+        use futures_util::StreamExt;
+        loop {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .expect("stream ended unexpectedly")
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for line in text.lines() {
+                if let Some(payload) = line.strip_prefix("data:") {
+                    let payload = payload.trim();
+                    if payload != "[DONE]" {
+                        return serde_json::from_str(payload).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // Choice 1 (sibling of prompt 0) emits before prompt 0's first choice (index 0)
+    // has reached its first token: sibling reuse (9) must not populate prompt 0.
+    incoming[1].observe_token(1, 9);
+    incoming[1].emit_token(1);
+    let c1 = next_chunk(&mut body).await;
+    assert_eq!(c1["choices"][0]["index"], 1);
+    assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    // Prompt 0's first choice (index 0) reaches its first token with reused=5.
+    incoming[0].observe_token(1, 5);
+    incoming[0].emit_token(1);
+    let c0 = next_chunk(&mut body).await;
+    assert_eq!(c0["choices"][0]["index"], 0);
+    assert_eq!(c0["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+
+    // Prompt 1's first choice (index 2) reaches its first token with reused=3,
+    // followed by sibling choice 3 with reused=7. Cumulative cached count is 5 + 3 = 8.
+    incoming[2].observe_token(2, 3);
+    incoming[2].emit_token(2);
+    let c2 = next_chunk(&mut body).await;
+    assert_eq!(c2["choices"][0]["index"], 2);
+    assert_eq!(c2["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+
+    incoming[3].observe_token(2, 7);
+    incoming[3].emit_token(2);
+    let c3 = next_chunk(&mut body).await;
+    assert_eq!(c3["choices"][0]["index"], 3);
+    assert_eq!(c3["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+
+    for (idx, reused) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        incoming[idx].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[idx].prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: reused,
+            reason: "stop",
+            termination: crate::output::Termination::Eos,
+            stop_sequence: None,
+        });
+    }
+    let mut final_usage = None;
+    use futures_util::StreamExt;
+    while let Some(bytes) = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+        .await
+        .unwrap()
+    {
+        let bytes = bytes.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data:") {
+                let payload = payload.trim();
+                if payload != "[DONE]" {
+                    let value: Value = serde_json::from_str(payload).unwrap();
+                    assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+                    if value["choices"].as_array().is_some_and(Vec::is_empty) {
+                        final_usage = Some(value);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        final_usage.expect("missing final usage chunk")["usage"]["prompt_tokens_details"]
+            ["cached_tokens"],
+        8
+    );
+}
+
+#[tokio::test]
+async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    // Exercise both an initial prefix hit (13) and an initial prefix miss (0)
+    // followed by preemption after token 1, checkpoint publication, and
+    // readmission where the continuation prompt hits the newly published prefix.
+    for (prompt_text, expected_cached) in [("aaaaaaaaaaaaa", 13u64), ("bbbbbbbbbbbbb", 0u64)] {
+        let (http_tx, http_rx) = mpsc::sync_channel(8);
+        let mut fixture = Fixture::new();
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let state = http_state_for(fixture, http_tx, None, &[]);
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let mut worker_fixture = Fixture::new();
+        for graph in &mut worker_fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let mut worker = worker_fixture.worker(worker_rx);
+        let mut fence = 1u64;
+
+        // Warm prefix cache with 13 tokens of "a" so "aaaaaaaaaaaaa" hits (13)
+        // while "bbbbbbbbbbbbb" misses (0).
+        let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
+        worker_tx.send(vec![warm_incoming]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        for (kind, token) in [
+            (GraphKind::Init, None),
+            (GraphKind::Prefill, Some(1)),
+            (GraphKind::Snapshot, None),
+        ] {
+            advance(&mut worker, kind, fence, token);
+            fence += 1;
+        }
+        assert!(worker.publish().unwrap());
+
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "max_tokens": 3,
+                    "stream": true,
+                    "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = tokio::spawn(super::super::http::generate(
+            State(state.clone()),
+            Extension(ingress),
+            request,
+        ));
+        let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match http_rx.try_recv() {
+                    Ok(incoming) => return incoming,
+                    Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
+        worker_tx.send(incoming).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            expected_cached
+        );
+
+        let reader = tokio::spawn(async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+        });
+
+        // Generate token 1 before parking/preemption.
+        let mut generated = 0usize;
+        let samples = [1u32, 2, 3];
+        while generated == 0 {
+            let step = worker.plan().unwrap().0.unwrap();
+            let seq = fence;
+            fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let lane = &step.lanes[0];
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind == GraphKind::Prefill
+                    && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+            let token = generates.then(|| {
+                let t = samples[generated];
+                generated += 1;
+                t
+            });
+            let frame = completion(&worker, &step, seq, token);
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+
+        // Park the active request mid-decode (preserving carried.reused_prompt_tokens),
+        // warm a checkpoint for the continuation prefix so readmission sees a different
+        // live.reused_prompt_tokens() in the initial-miss case, then readmit and finish.
+        let continuation = worker.scheduler.request(handle).unwrap().tokens().to_vec();
+        worker
+            .park_with_tokens(0, continuation.clone(), 1, 2, false, None, false)
+            .unwrap();
+        if expected_cached == 0 {
+            let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
+            let saved_parked = worker.parked.pop_front().unwrap();
+            worker_tx.send(vec![warm_cont]).unwrap();
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            for (kind, token) in [
+                (GraphKind::Init, None),
+                (GraphKind::Prefill, Some(2)),
+                (GraphKind::Snapshot, None),
+            ] {
+                advance(&mut worker, kind, fence, token);
+                fence += 1;
+            }
+            assert!(worker.publish().unwrap());
+            worker.parked.push_front(saved_parked);
+        }
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let readmitted = worker.active[0].as_ref().unwrap();
+        assert_eq!(readmitted.carried.reused_prompt_tokens, Some(expected_cached));
+        if expected_cached == 0 {
+            assert_eq!(
+                worker
+                    .scheduler
+                    .request(readmitted.request)
+                    .unwrap()
+                    .reused_prompt_tokens(),
+                13
+            );
+        }
+
+        for _ in 0..32 {
+            let Some(step) = worker.plan().unwrap().0 else {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                let _ = worker.publish().unwrap();
+                continue;
+            };
+            let seq = fence;
+            fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let lane = &step.lanes[0];
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind == GraphKind::Prefill
+                    && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+            let token = generates.then(|| {
+                let t = samples[generated.min(samples.len() - 1)];
+                generated += 1;
+                t
+            });
+            let frame = completion(&worker, &step, seq, token);
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let chunks: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|payload| *payload != "[DONE]")
+            .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+            .collect();
+        assert!(chunks.len() >= 5, "{chunks:?}");
+        for chunk in &chunks {
+            assert_eq!(
+                chunk["usage"]["prompt_tokens_details"]["cached_tokens"], expected_cached,
+                "prompt={prompt_text} chunk={chunk}"
+            );
+        }
+        assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], 3);
+    }
+}
+
+#[test]
+fn repeated_deferred_store_retry_does_not_report_worker_progress() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([Retry(StoreReason::Slabs), Retry(StoreReason::Slabs), Queued]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // First deferral enters deferred_stores -> genuine state transition.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+
+    // Progress bumps, store still returns Retry(Slabs) -> no state change, must not spin.
+    fake_store(&mut worker).progress += 1;
+    assert!(
+        !worker.service_store().unwrap(),
+        "repeated identical Retry(Slabs) must not report worker progress"
+    );
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+
+    // Progress bumps again, store accepts -> genuine progress and retry success.
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn service_store_skips_unready_slab_retries_without_starving_ready_ones() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Slabs),
+        Queued,
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let large = unpinned_checkpoint(&mut worker, 0, 64);
+    let small = unpinned_checkpoint(&mut worker, 1, 64);
+
+    // First pass defers both with StoreReason::Slabs.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(
+        worker.deferred_stores,
+        [(large, StoreReason::Slabs), (small, StoreReason::Slabs)]
+    );
+
+    // Mark only `small` as fitting in slabs and advance progress:
+    // `large` must NOT be passed to store() (or export_fits()), while `small` succeeds.
+    fake_store(&mut worker).retry_slabs_ready = Some([small].into_iter().collect());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[2].id, small);
+    assert_eq!(worker.deferred_stores, [(large, StoreReason::Slabs)]);
+    assert_eq!(pins(&worker, small), 1);
+
+    // Another progress tick while `large` still does not fit must skip export_fits()
+    // (proven because a huge pending admission does NOT move `large` to deferred_copyouts)
+    // and return Ok(false) so the worker can park instead of spinning.
+    let (incoming, _generation) = fixture.incoming(vec![9; 240], 4);
+    worker.pending.push_back(incoming);
+    fake_store(&mut worker).progress += 1;
+    assert!(!worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(worker.deferred_stores, [(large, StoreReason::Slabs)]);
+
+    // Once slabs free up and headroom returns, `large` wakes up and succeeds.
+    worker.pending.clear();
+    fake_store(&mut worker).retry_slabs_ready = Some([large].into_iter().collect());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 4);
+    assert_eq!(fake_store(&mut worker).stored[3].id, large);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        2
+    );
+}
+
+#[test]
+fn fresh_and_deferred_collision_without_progress_updates_reason_and_clears_waiter() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Inflight),
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // Initial publication defers into `deferred_stores` with `Slabs`.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+    // Same ID re-appears in `take_publications()` while `retry == false` (no progress bump)
+    // and fails with a NEW reason (`Inflight`): must be processed once and replace the old reason.
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Inflight)]);
+
+    // Same ID re-appears in `take_publications()` while `retry == false` and succeeds (`Queued`):
+    // must NOT leave a zombie waiter in `deferred_stores` and MUST credit `host_retry_success`.
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(
+        worker.deferred_stores.is_empty(),
+        "successful fresh attempt for previously deferred ID must not leave a zombie waiter"
+    );
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn fresh_and_deferred_collision_with_progress_processes_once_and_credits_retry_success() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Inflight),
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // Initial publication defers into `deferred_stores` with `Slabs`.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+    // Mark `can_retry_slabs` false so only a fresh publication may bypass it, then
+    // reoffer `id` AND bump `progress` (`retry == true`): must attempt `store()`
+    // exactly once and update the deferred reason to `Inflight`.
+    fake_store(&mut worker).retry_slabs_ready = Some(std::collections::HashSet::new());
+    fake_store(&mut worker).progress += 1;
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        fake_store(&mut worker).stored.len(),
+        2,
+        "colliding fresh + deferred ID must be submitted at most once"
+    );
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Inflight)]);
+
+    // Reoffer `id` again with `retry == true` and succeed (`Queued`):
+    // must submit once, empty `deferred_stores`, and increment `host_retry_success`.
+    fake_store(&mut worker).progress += 1;
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
 }

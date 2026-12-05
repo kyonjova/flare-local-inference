@@ -8,10 +8,10 @@
 //! and command bounds/alignment validators.
 
 use super::ring::{
-    BOUNCE_HOST_OFFSET, COMMAND_BYTES, ErrorCode, ExtentEntry, HEADER_BYTES, MAX_RING_CAPACITY,
-    MIN_ALIGNMENT, MIN_RING_CAPACITY, NO_COMPLETION_SLOT, Opcode, Priority, TransferCommand,
-    ValidatedCommand, resolve_pool_bytes, validate_command, validate_control_layout,
-    validate_extent_entry,
+    BOUNCE_HOST_OFFSET, COMMAND_BYTES, COMPLETION_ERROR_BIT, ErrorCode, ExtentEntry, HEADER_BYTES,
+    MAX_RING_CAPACITY, MIN_ALIGNMENT, MIN_RING_CAPACITY, NO_COMPLETION_SLOT, Opcode, Priority,
+    TransferCommand, ValidatedCommand, completion_error_sentinel, resolve_pool_bytes,
+    validate_command, validate_control_layout, validate_extent_entry,
 };
 
 #[kani::proof]
@@ -136,11 +136,22 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
         bounce_slot_bytes,
     ) {
         Ok(ValidatedCommand::CancelEpoch {
-            completion_slot, ..
+            completion_slot,
+            signal_value,
+            ..
         }) => {
             assert_eq!(cmd.opcode, Opcode::CancelEpoch as u32);
             if let Some(slot) = completion_slot {
                 assert!(slot < completion_slots);
+                assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
+                assert_ne!(
+                    signal_value,
+                    completion_error_sentinel(ErrorCode::IoFailure)
+                );
+                assert_ne!(
+                    signal_value,
+                    completion_error_sentinel(ErrorCode::CudaFailure)
+                );
             } else {
                 assert_eq!(cmd.completion_slot, NO_COMPLETION_SLOT);
             }
@@ -150,6 +161,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             extent,
             host_offset,
             completion_slot,
+            signal_value,
             ..
         }) => {
             assert_eq!(cmd.opcode, Opcode::DiskToHost as u32);
@@ -162,6 +174,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             assert!((host_offset as u128) + (extent.nbytes as u128) <= (host_pool_bytes as u128));
             if let Some(slot) = completion_slot {
                 assert!(slot < completion_slots);
+                assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
             }
         }
         Ok(ValidatedCommand::HostToDev {
@@ -170,6 +183,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             device_offset,
             nbytes,
             completion_slot,
+            signal_value,
             ..
         }) => {
             assert_eq!(cmd.opcode, Opcode::HostToDev as u32);
@@ -179,6 +193,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             assert!((device_offset as u128) + (nbytes as u128) <= (device_pool_bytes as u128));
             if let Some(slot) = completion_slot {
                 assert!(slot < completion_slots);
+                assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
             }
         }
         Ok(ValidatedCommand::DiskToDev {
@@ -187,6 +202,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             host_offset,
             device_offset,
             completion_slot,
+            signal_value,
             ..
         }) => {
             assert_eq!(cmd.opcode, Opcode::DiskToDev as u32);
@@ -208,6 +224,7 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
             assert!((device_offset as u128) + (extent.nbytes as u128) <= (device_pool_bytes as u128));
             if let Some(slot) = completion_slot {
                 assert!(slot < completion_slots);
+                assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
             }
         }
         Err(code) => {

@@ -213,49 +213,48 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
     for asset in &core.core().assets {
         add(asset.payload.as_ref())?;
     }
-    for rank in core.ranks() {
-        for initializer in &rank.initializers {
-            add(initializer.source.as_ref())?;
-        }
-        for module in &rank.modules {
-            for global in &module.globals {
-                add(global.contents.as_ref())?;
-            }
-        }
-        for table in &rank.external_extents {
-            add(table.directory.as_ref())?;
-            for segment in &table.segments {
-                add(Some(segment))?;
-            }
-        }
-    }
     if let Some(engram) = core
         .deployment()
         .and_then(|deployment| deployment.engram.as_ref())
     {
         for table in &engram.tables {
+            let has_scales = super::schema::engram_encoding_has_scales(table.encoding)?;
             if table.shards.is_empty() {
                 add(table.weights.as_ref())?;
-                add(table.scales.as_ref())?;
+                if has_scales {
+                    add(table.scales.as_ref())?;
+                }
             } else {
                 for shard in &table.shards {
                     if core.rank(shard.rank).is_some() {
                         add(shard.weights.as_ref())?;
-                        add(shard.scales.as_ref())?;
+                        if has_scales {
+                            add(shard.scales.as_ref())?;
+                        }
                     }
                 }
             }
         }
     }
     for rank in core.ranks() {
-        for resource in &rank.resources {
-            let slice = resource
-                .stored
-                .as_ref()
-                .ok_or_else(|| invalid("executable resource has no stored slice"))?;
+        rank.try_visit_payload_uses(|use_| -> Result<()> {
+            let slice = use_.slice().ok_or_else(|| {
+                invalid(match use_ {
+                    schema::RankPayloadUse::ExecutableResource(..) => {
+                        "executable resource has no stored slice"
+                    }
+                    schema::RankPayloadUse::Initializer(..)
+                    | schema::RankPayloadUse::ModuleGlobal(..)
+                    | schema::RankPayloadUse::ExternalExtentDirectory(..)
+                    | schema::RankPayloadUse::ExternalExtentSegment(..) => {
+                        "payload consumer has no source slice"
+                    }
+                })
+            })?;
             core.catalog().check_slice(slice)?;
             ids.insert(slice.payload_id.clone());
-        }
+            Ok(())
+        })?;
     }
     Ok(ids)
 }

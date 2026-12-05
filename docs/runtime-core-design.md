@@ -89,8 +89,8 @@ owners. Final assembly consumes rank indexes and open source file ranges
 independently of the prepared model.
 
 **Storage.** PyTorch's persistent device allocations come from one address range
-reserved before model loading: 1 TiB per rank from `0x0800_0000_0000` on Linux or
-`0x0400_0000_0000` on Windows, backed on
+reserved before model loading: 1 TiB per rank from `0x0800_0000_0000` on Linux
+(48 GiB from `0x0c_0000_0000` on integrated SM87) or `0x0400_0000_0000` on Windows, backed on
 demand with `cuMemCreate` and `cuMemMap` at allocation granularity. Cores
 reserve GiB-aligned ranges covering stored allocations and the declared maximum
 extents of dynamic caches; unused gaps in the preparation arena are omitted. PyTorch
@@ -101,8 +101,15 @@ separate PyTorch pools backed by that arena. Mapped host buffers, including
 n-gram request mailboxes, use fixed addresses from `0x0c00_0000_0000` when
 the device rank ranges fit below it. Larger Linux layouts start host storage
 at `0x2000_0000_0000` to avoid overlap. Each rank has a disjoint 1 TiB host
-range; the native allocator reports the selected base to Ignition.
-Linux maps and registers host pages; Windows uses host-backed CUDA VMM.
+range (or a smaller range — 8 GiB before the device window at or above the
+restore floor, or after the device windows, when the default host span cannot be
+reserved on non-WDDM host-VMM devices, and up to 1 TiB within `1 << bits` on
+narrow Windows WDDM adapters); on non-WDDM host-VMM devices the native allocator
+holds the probed host reservation for the preparation process and reports the
+selected host range and backing mode to Ignition. Linux maps and registers host pages when the device
+supports identity-addressed host registration (`HOST_REGISTER_SUPPORTED` and
+`CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`); Windows and Linux devices lacking
+either capability use host-backed CUDA VMM (`HOST_NUMA`).
 Both expose the recorded address to the CPU and GPU. A CUPTI subscriber logs
 driver allocations and removes records when their context is destroyed.
 Persistent device allocations outside the arena are grouped into complete
@@ -112,11 +119,13 @@ live byte spans are considered for payload storage; page gaps are zero. Before
 copying, the exporter checks that each external allocation belongs to the
 serving context. On Linux integrated GPUs, preparation reserves the low address
 window through its external device floor (`CoreStorage.EXTERNAL_FLOOR`: 256 GiB
-by default, or 36 GiB for integrated GA10B / SM 8.7's default 128 GiB VMM layout
-with a 72 GiB device base and 48 GiB reservation) without physical backing.
-Windows retains the driver's low allocation pool. Export on either integrated
-platform rejects reachable external device storage below that floor, where
-context mappings can prevent replay.
+by default, or 36 GiB for integrated GA10B / SM 8.7 with a 48 GiB device base
+and 48 GiB reservation, leaving `[36 GiB, 40 GiB)` for external allocations and
+`[40 GiB, 48 GiB)` for host VMM within both Orin Nano's ~96.5 GiB and AGX
+Orin's 128 GiB VMM ceilings) without physical backing. Windows retains the
+driver's low allocation pool. Export on either integrated platform rejects
+reachable external device storage below that floor, where context mappings can
+prevent replay.
 
 The model exporter retains allocations reachable from graph arguments, copy
 and memset endpoints, module globals, native execution buffers, and declared
@@ -154,7 +163,11 @@ conversions, inline assembly, or opaque calls retain conservative argument
 scanning. Untyped structs, tensor maps, globals, and integer/byte storage without
 a numeric role are scanned for address candidates. This can retain false
 positives and retains complete backing segments, including unused bytes within
-a reachable segment. The preparation metadata does not enter the serving index.
+a reachable segment. Argument-relative 8-byte-aligned kernel-argument values
+inside the recorded address envelope that resolve to no active recorded
+allocation (a gap between allocations or an inactive range) are reported on
+stderr per rank as a non-blocking diagnostic without retaining inactive storage.
+The preparation metadata does not enter the serving index.
 Omitted arena allocations keep their virtual ranges reserved and physically unmapped,
 so an unexpected access faults instead of reaching another allocation.
 
@@ -347,7 +360,9 @@ compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
-weight materialization, and frontend assets. Coordinators report export peer waits,
+weight materialization, and frontend assets. Each rank also writes a bounded
+stderr summary when kernel-argument reachability scanning finds aligned
+unresolved address candidates. Coordinators report export peer waits,
 rank transfers, and preparation-resource release before publication.
 Publication reports payload assembly, validation, frontend verification, each rank's
 executable compression and installation, each rank's data verification and
@@ -642,32 +657,47 @@ then rebased onto the live addresses and validated, and the server starts
 from this reconstructed contract. `flare run CORE` in
 `flare-cli/src/main.rs` starts the shared server directly from the typed contract.
 
-When a single-rank core declares an entry in `Execution.persistent_workers`
-(repeated field 8; at most one entry is currently accepted, and multi-rank or
-multi-host cluster cores declaring a persistent worker are rejected),
-`NativeResources` resolves the CUDA driver Green Context entrypoints optionally
-at driver load (failing load explicitly only when a core requires them on an
-unsupported driver), retains the device's primary context, and partitions device
-SMs with `cuDevSmResourceSplit` into disjoint structured SM resource groups:
-two groups (a `worker` green context aligned to the device's co-scheduled SM
-alignment and a `compute` backfill green context preserving co-scheduled SM
-alignment for multi-CTA cluster launches) when prefix-cache offload does not use
-GPU compression, or three groups (`worker`, one minimal aligned `codec` green
-context, and `compute` backfill) when prefix-cache offload is enabled with
-`--lossless-kv-compression gpu` (failing load explicitly if remaining SMs cannot
-form a structured compute partition). Helios applies the core's recorded CUDA
-context limits and cache configuration to the primary context and every created
-green context (`worker`, `compute`, and `codec` when present), and opens
-non-blocking streams for the worker and compute contexts. Offload transfers and
-GPU KV-codec kernels bind the `codec` green context when present and the rank's
-base context otherwise, while host slab registration remains portable
-(`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. All modules, kernels, graph
-executables, and host prefix-store GPU codec modules are loaded, instantiated
-under their partition's green context (clamping cooperative grids to that
-partition's SM count), and uploaded on their partition's non-blocking stream
-before the persistent worker starts; `ModelRuntime` opens the host prefix store
-before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU codec
-kernels finishes before any worker graph launches. The executor launches the
+When a core declares an entry in `Execution.persistent_workers` (repeated field
+8; at most one entry is accepted on single-rank cores, and multi-rank or
+multi-host cluster cores declaring a persistent worker are rejected) or when
+prefix-cache offload enables `--lossless-kv-compression gpu` on any single-rank
+or multi-rank core, `NativeResources` resolves the CUDA driver Green Context
+entrypoints optionally at driver load (failing load explicitly only when a core
+or offload configuration requires them on an unsupported driver), retains the
+device's primary context, and partitions device SMs into disjoint green
+contexts: two groups `(worker, compute)` for persistent-worker cores without
+GPU compression, two groups `(codec, compute)` for standard cores with
+`--lossless-kv-compression gpu`, or three groups `(worker, codec, compute)` when
+both are active. On CUDA 13.1+ drivers Helios partitions SMs with
+`cuDevSmResourceSplit` (giving the compute group backfill discovery and
+co-scheduled SM alignment); on CUDA 13.0 drivers lacking
+`cuDevSmResourceSplit`, Helios falls back to `cuDevSmResourceSplitByCount`,
+placing the compute partition in the structured `result[0]` group and, for
+three-way splits, refreshing the remainder through a temporary green context to
+split `worker` and `codec`. Helios validates the compute partition's
+driver-reported SM count and co-scheduled alignment against the maximum
+`min_compute_sms` and `max_cluster_size` across non-worker graphs (failing load
+explicitly with `--lossless-kv-compression cpu` guidance when remaining SMs or
+cluster alignment cannot satisfy the core's graphs), applies the core's recorded
+CUDA context limits and cache configuration to the primary context and every
+created green context (`compute`, plus `worker` and `codec` when present), and
+opens non-blocking streams for the created worker and compute contexts. Offload
+transfers and GPU KV-codec kernels bind the `codec` green context when present
+and the rank's base context otherwise, while host slab registration remains
+portable (`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. `Stream::open`
+and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx` once and route
+Green Context streams through `cuMemcpyAsync` inside `Stream::copy_batch` to
+avoid R580 driver faults on `cuMemcpyBatchAsync_v2` against `cuMemMap` VMM
+ranges. All modules, kernels, graph executables, and host prefix-store GPU codec
+modules are loaded, instantiated under their partition's green context (clamping
+cooperative grids to that partition's SM count and validating each graph's
+`min_compute_sms`, `max_cluster_size`, and per-node
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes against the partition's SM
+count and driver-reported co-scheduled alignment), and uploaded on their
+partition's non-blocking stream before any persistent worker starts;
+`ModelRuntime` opens the host prefix store before constructing `RankExecutor` so
+`cuModuleLoadData` for embedded GPU codec kernels finishes before any worker
+graph launches. When a persistent worker is declared, the executor launches the
 worker graph once on its worker stream only after startup completes, while
 compute graphs replay on the compute green context. When the entry also declares
 an optional mapped-host `metrics` reference with positive `metrics_count`,
@@ -678,40 +708,67 @@ serving dashboard without synchronizing GPU streams. Shutdown drains compute and
 copy streams first, writes `1u32` (release) to the mapped-host `stop_flag`
 reference, and polls `cuStreamQuery` on the worker stream against a bounded
 drain timeout with context save/restore (returning `ExecutionError::Drain` and
-retaining GPU resources on timeout). Resource teardown stops any still-running
-worker, synchronizes the primary context, drains active telemetry counter
-readers before unmapping allocations, and only after context synchronization
-succeeds destroys worker and compute streams, executables, modules, mappings,
-all created green contexts (worker, compute, and optional codec, clearing rather
-than restoring the caller's current context if it referred to any destroyed
-green context), virtual-address reservations, and the primary context.
+retaining GPU resources on timeout). Multi-rank model teardown executes a
+three-phase cross-rank barrier: first, every rank stops both persistent workers
+and async-transfer workers without short-circuiting and synchronizes its CUDA
+context before any rank frees shared memory; second, while `Memory::MappedHost`
+mailboxes and CUDA contexts remain live, Engram background workers and prefix
+offload workers join, after which every rank destroys its streams, executables,
+modules, and allocations (draining active telemetry counter readers before
+unmapping); third, every rank destroys all created green contexts (`compute`,
+plus `worker` and `codec` when present, clearing rather than restoring the
+caller's current context if it referred to any destroyed green context),
+virtual-address reservations, and primary CUDA contexts in reverse rank order.
+If any rank fails drain, all ranks retain their CUDA and host resources until
+process exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
 
 When a core declares `Capacity::DEVICE_POOL` allocations and
-`Execution.async_transfers` channels, `allocate_caches` first reserves
-`pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per rank for `cuMemHostRegister_v2`
-GPU MMU page tables and worker streams (covering each channel's planned pinned
-`HOST_POOL` and bounded internal bounce pool, which is disabled when channel
-alignment exceeds 32 MiB), then sizes and maps each `DEVICE_POOL` at its fixed
-reserved CUDA virtual address before computing KV page capacity (leaving space
-for execution state rows and the minimum KV cache requirement, bounded by
-`--pool-vram-memory` / `[memory] pool_vram`). Across tensor-parallel ranks,
-`DEVICE_POOL` physical byte capacity is agreed as the minimum across ranks, and
-`Execution.buffers` views backed by that allocation are rewritten to
-`floor(agreed_bytes / row_bytes)` leading rows (truncating any partial trailing
-row). `NativeResources::prepare_async_transfers` authenticates and opens the
-4 KiB-aligned `RankBody.external_extents` payload segments directly (`O_DIRECT`
-on Linux), allocates each channel's runtime-sized pinned `HOST_POOL` (clamped to
-the planned per-rank host ceiling from `allocate_caches`, with an internal
-pinned bounce pool when enabled), writes immutable startup geometry into the
-mapped-host `ControlHeader`, and starts the channel workers before executing
-`Execution.tuning_graphs`. Shutdown stops and drains all async transfer
-channels after compute streams drain and before unmapping device or mapped-host
-storage; unconfirmed drain transitions the channel to `FailedDrain` and retains
-pinned memory and CUDA handles until process exit. Cores without
-`Execution.async_transfers` channels bypass this path completely.
+`Execution.async_transfers` channels, `NativeModel` rejects cores whose graphs
+also contain Copy Engine `Memory::Peer` copy nodes at load time, preventing
+unbounded Copy Engine deadlocks when in-graph demand transfers cannot yield to
+`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks reserve host RAM
+after subtracting planned prefix-cache offload and vision input windows
+(`host_future`), reserve `pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per
+rank for `cuMemHostRegister_v2` GPU MMU page tables and worker streams
+(covering each channel's planned pinned `HOST_POOL` and bounded internal bounce
+pool, which is disabled when channel alignment exceeds 32 MiB), and deduct the
+pinned host reservation from prefix-cache capture growth. On integrated
+unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
+`DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`
+defaults to zero unless `--pool-ram-memory` is explicitly configured, explicit
+host-pool limits are bounded above the minimum KV cache requirement, and the
+full `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
+unified cache budget before sizing `DEVICE_POOL`. Helios then sizes each
+`DEVICE_POOL` (leaving room for execution state rows and the minimum KV cache
+requirement, bounded by `--pool-vram-memory` / `[memory] pool_vram`), agrees on
+the elementwise minimum across local ranks and across multi-host cluster ranks
+through `CacheAgreement::device_pools`, maps each pool at its fixed reserved
+CUDA virtual address, and rewrites `Execution.buffers` views backed by that
+allocation to `floor(agreed_bytes / row_bytes)` leading rows (truncating any
+partial trailing row). `NativeResources::prepare_async_transfers` authenticates
+and opens the 4 KiB-aligned `RankBody.external_extents` payload segments
+directly (`O_DIRECT` on Linux), allocates each channel's runtime-sized pinned
+`HOST_POOL` (clamped to the planned per-rank host ceiling from
+`allocate_caches`, with an internal pinned bounce pool when enabled), writes
+immutable startup geometry into the mapped-host `ControlHeader`, and blocks in
+`start()` until each channel worker binds its CUDA context, allocates its event
+pool, and publishes `ControlHeader.worker_state = Running` before executing
+`Execution.tuning_graphs`. All device completion writes serialize on the
+channel's single Copy Engine stream, host completion mirrors advance
+monotonically via `fetch_max`, and storage or CUDA transfer failures publish
+the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`) rather than the
+caller's requested success cookie. Partial DMA submission failures after
+`cuMemcpyHtoDAsync_v2` retain their in-flight and bounce-slot ownership until
+hardware stream drain is confirmed. Shutdown stops and drains all async
+transfer channels after compute streams drain (bounding Linux `io_uring` waits
+with a kernel timespec), invalidates mapped-host control telemetry before
+unmapping device or mapped-host storage, and on unconfirmed drain transitions
+the channel to `FailedDrain` while retaining pinned memory, storage handles,
+and CUDA handles until process exit. Cores without `Execution.async_transfers`
+channels bypass this path completely.
 When omitted, the list contains the first N visible GPUs for the core's N
 local ranks, or one GPU per host for a multi-host core. Core loading finishes
 its progress threads before setting visibility. Hub revision detection queries
@@ -733,9 +790,12 @@ maximum prefill chunk; intermediate prefill capacities are optional.
 tokens per completion. Zero or omission resolves to eight; positive values are
 literal. ABI6 records contain 16 metadata fields followed by that many token
 fields. Logprob storage uses the same token capacity. Optional survival storage
-uses one fewer position. Proposal-confidence buffers may have one through T−1
-positions and must cover every graph’s confidence width, where T is the completion
-token capacity. Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
+uses one fewer position. Proposal-confidence buffers (`proposal_confidence`)
+are contiguous FP32 storage with shape `[2, request_capacity, draft_capacity]`,
+indexed by completion frame, submission row (sized to
+`request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
+`1..=completion_token_capacity - 1`, covering every graph’s confidence width.
+Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
 fit this capacity; continuation-state storage has independently declared geometry.
 
 Execution metadata identifies complete speculative programs by B/D/W/P: request
@@ -751,7 +811,10 @@ reads. Graph names do not select semantics.
 inputs bind immutable ceilings and leave actual lengths to a captured GPU causal
 allocator. Fixed prefix selection supports host-allocated ragged programs; GPU
 allocation requires adaptive selection. A confidence output declares
-`confidence_width` and uses FP32 `[2, request_slots, draft_capacity]` frames.
+`confidence_width` and uses FP32 `[2, request_capacity, draft_capacity]`
+submission-row frames (where
+`request_capacity = Execution.max_active.next_power_of_two()` and
+`draft_capacity` is in `1..=completion_token_capacity - 1`).
 
 `flare run` accepts `--max-concurrency`, `--mtp-draft-tokens`, and adaptive/fixed
 selection flags. Unspecified values retain core defaults. A concurrency limit

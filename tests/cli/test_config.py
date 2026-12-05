@@ -236,3 +236,121 @@ def test_checkpoint_extra_work_fraction_configuration(tmp_path, value):
 def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, value):
     with pytest.raises(UsageError, match="scheduler_checkpoint_extra_work_fraction"):
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
+def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
+    with pytest.raises(UsageError, match=f"memory {key}"):
+        load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("literal", ["12", "0.5", "true"])
+def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
+    with pytest.raises(UsageError, match=f"{key} in .* must be str"):
+        load(tmp_path, f"[memory]\n{key} = {literal}\n")
+
+
+def _parse_rust_configuration_schema(rust_source: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Extract section fields and serde aliases declared by `flare::configuration::Configuration`."""
+    import re
+
+    structs: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for match in re.finditer(r"pub struct (\w+)\s*\{([^}]*)\}", rust_source, re.DOTALL):
+        name, body = match.group(1), match.group(2)
+        fields: list[tuple[str, str, list[str]]] = []
+        pending_aliases: list[str] = []
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("//"):
+                continue
+            alias_matches = re.findall(r'alias\s*=\s*"([^"]+)"', line)
+            if alias_matches:
+                pending_aliases.extend(alias_matches)
+                continue
+            field_match = re.match(r"pub\s+(\w+)\s*:\s*(.+?)\s*,?$", line)
+            if field_match:
+                fields.append((field_match.group(1), field_match.group(2).strip(), pending_aliases))
+                pending_aliases = []
+        structs[name] = fields
+
+    sections: dict[str, set[str]] = {}
+    aliases: dict[str, set[str]] = {}
+    for section, ty, _ in structs["Configuration"]:
+        struct_name = ty.split(",")[-1].strip().rstrip(">") if "<" in ty else ty
+        sections[section] = {field for field, _, _ in structs[struct_name]}
+        section_aliases = {alias for _, _, field_aliases in structs[struct_name] for alias in field_aliases}
+        if section_aliases:
+            aliases[section] = section_aliases
+    return sections, aliases
+
+
+def test_python_config_schema_matches_rust_configuration(tmp_path):
+    from pathlib import Path
+    from ignition.cli import config as py_config
+
+    rust_path = Path(__file__).resolve().parents[2] / "flare" / "src" / "configuration.rs"
+    assert rust_path.is_file()
+    rust_sections, rust_aliases = _parse_rust_configuration_schema(rust_path.read_text())
+    assert rust_sections, "expected non-empty Rust Configuration schema"
+
+    for section, fields in rust_sections.items():
+        if section == "models":
+            assert fields <= set(py_config._MODEL_KEYS), f"missing [models.*] keys: {fields - set(py_config._MODEL_KEYS)}"
+        else:
+            assert section in py_config._SECTIONS, f"missing Rust section [{section}] in ignition/cli/config.py"
+            missing = fields - set(py_config._SECTIONS[section])
+            assert not missing, f"missing keys in [{section}]: {sorted(missing)}"
+
+    # Exercise `Configuration.load` against a TOML file populating every Rust field.
+    sample_values: dict[tuple[str, str], str] = {
+        ("server", "host"): '"127.0.0.1"',
+        ("server", "port"): "9001",
+        ("server", "api_key"): '"secret"',
+        ("server", "advertise"): "false",
+        ("server", "thinking_token_budget"): "1024",
+        ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("defaults", "max_concurrency"): "4",
+        ("models", "max_concurrency"): "2",
+        ("memory", "reserve"): '"4G"',
+        ("memory", "pool_vram"): '"12G"',
+        ("memory", "pool_ram"): '"-16G"',
+        ("prefix_cache", "memory"): '"2G"',
+        ("prefix_cache", "disk_limit"): '"10G"',
+        ("prefix_cache", "drain_on_shutdown"): '"30s"',
+        ("prefix_cache", "max_age"): '"2h"',
+        ("prefix_cache", "compression"): '"cpu"',
+        ("paths", "core_cache"): '"/tmp/cores"',
+        ("paths", "prefix_cache"): '"/tmp/prefix"',
+        ("paths", "hub_cache"): '"/tmp/hub"',
+    }
+    rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
+    assert set(sample_values) == rust_pairs, (
+        f"update parity test sample_values to match flare/src/configuration.rs: "
+        f"missing={sorted(rust_pairs - set(sample_values))}, extra={sorted(set(sample_values) - rust_pairs)}"
+    )
+
+    lines: list[str] = []
+    for section, fields in rust_sections.items():
+        header = '[models."demo"]' if section == "models" else f"[{section}]"
+        lines.append(header)
+        for field in sorted(fields):
+            lines.append(f"{field} = {sample_values[(section, field)]}")
+        lines.append("")
+    loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
+    assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
+
+    for section, section_aliases in rust_aliases.items():
+        for alias in section_aliases:
+            assert section == "paths" and alias == "package_cache"
+            aliased = load(tmp_path, f'[{section}]\n{alias} = "/tmp/legacy-cores"\n')
+            assert aliased.get("paths.core_cache") == Setting("/tmp/legacy-cores", "[paths]")

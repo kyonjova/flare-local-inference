@@ -53,8 +53,28 @@ impl LoadOptions {
             .unwrap_or(if cfg!(windows) { 4 } else { 1 })
     }
 
-    pub(super) fn embedding_resident_scales(&self, has_tables: bool, integrated: bool) -> bool {
-        has_tables
+    pub(super) fn validate_embedding_resident_scales(
+        &self,
+        has_tables: bool,
+        has_scale_planes: bool,
+    ) -> Result<()> {
+        if self.embedding_table_resident_scales == Some(true) {
+            if !has_tables {
+                return Err(invalid(
+                    "resident embedding scales require an embedding table catalog",
+                ));
+            }
+            if !has_scale_planes {
+                return Err(invalid(
+                    "resident embedding scales require an embedding table with a scale plane",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
+        has_scale_planes
             && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
@@ -549,6 +569,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![function],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             })
             .collect();
         let functions = execution
@@ -606,7 +628,7 @@ mod tests {
         for name in ["tune", "unused_tune"] {
             core.graphs.push(Graph {
                 name: name.into(), flags: 0, resource: name.into(), node_count: 1, edge_count: 0,
-                functions: vec![function],
+                functions: vec![function], min_compute_sms: 0, max_cluster_size: 0,
             });
         }
         let execution = core.execution.as_mut().unwrap();
@@ -670,6 +692,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![function],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             });
             core.execution.as_mut().unwrap().persistent_workers = vec![wire::PersistentWorker {
                 worker_sm_count: 8,
@@ -728,6 +752,8 @@ mod tests {
             node_count: 1,
             edge_count: 0,
             functions: vec![function],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
         });
         two_workers[0]
             .execution
@@ -1036,6 +1062,15 @@ mod tests {
                         storage != Some(Storage::Ram) && override_value.unwrap_or(!integrated)
                     );
                 }
+                assert_eq!(
+                    options.validate_embedding_resident_scales(false, false).is_ok(),
+                    override_value != Some(true)
+                );
+                assert_eq!(
+                    options.validate_embedding_resident_scales(true, false).is_ok(),
+                    override_value != Some(true)
+                );
+                assert!(options.validate_embedding_resident_scales(true, true).is_ok());
             }
         }
     }
@@ -1197,6 +1232,8 @@ mod tests {
                     edge_count: 0,
                     flags: 0,
                     functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
                 });
             }
             LoadOptions {
@@ -1522,6 +1559,8 @@ mod tests {
                     edge_count: 0,
                     flags: 0,
                     functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
                 });
             }
             LoadOptions {
@@ -1572,6 +1611,8 @@ mod tests {
                         edge_count: 0,
                         flags: 0,
                         functions: vec![0],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     });
                 }
             }
@@ -1665,6 +1706,7 @@ mod tests {
         core.graphs = core.execution.as_ref().unwrap().graphs.iter().map(|graph| Graph {
             name: graph.name.clone(), flags: 0, resource: graph.name.clone(),
             node_count: 1, edge_count: 0, functions: vec![0],
+            min_compute_sms: 0, max_cluster_size: 0,
         }).collect();
     }
 

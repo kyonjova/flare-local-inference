@@ -818,7 +818,11 @@ normalization and projection examples. Autotuning uses private seeded fixtures.
 `ignition.preparation.scratch.ScratchArena` supplies byte storage for kernel
 preparation and candidate measurement. `arena.views(*shapes_and_dtypes)` returns
 contiguous typed views with 256-byte-aligned, nonoverlapping regions.
-`register_parallel(*plans)` declares preparation workspaces that must coexist.
+`register_parallel(*plans, reserve_sms=0)` declares preparation workspaces that
+must coexist and optionally enforces a cooperative SM reservation floor alongside
+`register_cooperative_plan(plan, reserve_sms=...)`, `require_reserve_sms`, and
+`resolve_reserve_sms` so overlapping cooperative plans leave headroom for
+concurrent auxiliary-stream collectives.
 The arena reserves the maximum requirement across sequential operations and
 concurrent groups in the complete candidate envelope. After selection and CUDA
 synchronization, `trim(nbytes)` sizes that storage from the selected plans, and
@@ -1225,7 +1229,10 @@ frames. Exact host `QueryLength` bindings select lengths before proposal draws;
 GPU `SpeculativePrefixLimit` bindings freeze per-lane ceilings while the captured
 program allocates within P. Both paths reserve cache against their full
 submitted lane limits. Confidence producers declare `confidence_width` and write
-FP32 `[2, request_slots, draft_capacity]` completion frames.
+FP32 `[2, request_capacity, draft_capacity]` completion frames indexed by
+completion frame, submission row (sized to
+`request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
+`1..=completion_token_capacity - 1`.
 
 Host pending-token, grammar, history, cost-discovery, and phase-transition
 dependencies serialize the affected program. Prefill, terminal prefill, scored
@@ -1723,18 +1730,29 @@ ordinary function arguments. An active strict function tool constrains its call
 using the declared schema and the core's tool syntax. The output encoder holds
 the call until it has validated the complete arguments; a truncated strict call
 does not publish partial arguments. The composed request grammar validates the entire generation: reasoning, prose,
-and tool calls. While generation is inside an open reasoning region declared by
-the output envelope, the runtime validates emitted tokens on the host without
-device grammar masks, allowing multi-token speculation and two-frame executor
-pipelining; when reasoning closes or a token is rejected by the grammar, the
-runtime truncates any burst overshoot, drains any queued frame, syncs the
-grammar mask, and readmits the continuation with device grammar enforcement.
-While device grammar masking is active (outside open reasoning, including prose
-and tool calls), the request uses MTP width one and the
+and tool calls. While generation is inside an open reasoning region declared by the output
+envelope, the runtime validates emitted tokens on the host without recomputing
+vocabulary masks. Non-speculative models keep one step in flight with device
+`GrammarEnabled` active and a cached all-ones mask during open reasoning, then
+toggle the synced vocabulary mask in place on the live slot when reasoning
+closes or re-opens without thinking-budget expansion (or publish and restore a
+terminal checkpoint when thinking-budget expansion applies). Speculative models run unmasked reasoning with multi-token
+speculation and two-frame executor pipelining; when reasoning closes with no
+overshoot and no pending frame or budget expansion, cores whose sampling graphs
+bind `ValueSource::GrammarEnabled` toggle in place, while cores without
+per-step `GrammarEnabled` bindings (or with one draining frame that does not
+consume past the boundary) preserve KV and recurrent state by publishing a
+terminal checkpoint and restoring it. Speculative burst overshoot or grammar
+rejection falls back to cancelling the live slot and readmitting the truncated
+prefix. While device grammar masking is active (outside open reasoning,
+including prose and tool calls), the request uses MTP width one and the
 [native replay loop](#native-replay-loop) keeps one step in flight for any
 decode batch containing it.
-`tool_choice=required` adds a prompt instruction and requires a completed call
-to a declared tool. Without a grammar it uses ordinary sampling. Named tool
+`tool_choice=required` requires a completed call to a declared tool;
+Jinja-template and TMLv0 prompt encoders also add a system prompt instruction,
+while native DeepSeek V4 and V4.1 encoders do not (see the
+[API contracts](api.md#conversation-and-tool-semantics)). Without a grammar it
+uses ordinary sampling. Named tool
 selection filters the definitions to that tool; it does not by itself enable a
 grammar. The encoder requires a completed call to the selected tool and rejects
 other tool names. It omits ordinary answer text but preserves reasoning and arguments.

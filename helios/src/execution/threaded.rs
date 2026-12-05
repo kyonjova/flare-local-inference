@@ -21,6 +21,8 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
+const WATCHDOG_POLL: Duration = Duration::from_secs(1);
 const HANDOFF_POLL: Duration = Duration::from_micros(500);
 const STACK_UPLOAD_CAPACITY: usize = 64;
 const MAX_RANKS: usize = 16;
@@ -370,6 +372,10 @@ impl DispatchRing {
         self.peer_exited.0.load(Ordering::SeqCst)
     }
 
+    fn drain_requested(&self) -> bool {
+        self.drain.0.load(Ordering::SeqCst)
+    }
+
     fn has_step(&self, next_epoch: u64) -> bool {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
@@ -538,10 +544,221 @@ fn drain_outstanding_frames<S, T>(
     Ok(())
 }
 
-struct PeerExitGuard(Arc<DispatchRing>);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WedgeReason {
+    /// A peer rank exited while the coordinator remained outside teardown past `peer_exit_grace`.
+    PeerExitedWithoutRecovery { elapsed: Duration },
+    /// Coordinator remained busy or held in-flight frames with no forward progress past `stall_timeout`.
+    CoordinatorStalled { elapsed: Duration },
+    /// Coordinator entered teardown (`close()`) and failed to return within `stall_timeout`.
+    CloseStalled { elapsed: Duration },
+}
+
+/// Lock-free heartbeat state observed by [`RankWedgeWatchdog`].
+struct WatchdogState {
+    activity: CacheAligned<AtomicU64>,
+    busy: CacheAligned<AtomicBool>,
+    closing: CacheAligned<AtomicBool>,
+    stopped: CacheAligned<AtomicBool>,
+    wake_lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl WatchdogState {
+    fn new() -> Self {
+        Self {
+            activity: CacheAligned(AtomicU64::new(0)),
+            busy: CacheAligned(AtomicBool::new(false)),
+            closing: CacheAligned(AtomicBool::new(false)),
+            stopped: CacheAligned(AtomicBool::new(false)),
+            wake_lock: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wake(&self) {
+        let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.notify_all();
+    }
+
+    fn mark_busy(&self) {
+        if !self.busy.0.swap(true, Ordering::AcqRel) {
+            self.wake();
+        }
+    }
+
+    fn record_progress(&self) {
+        self.activity.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn begin_close(&self) {
+        self.closing.0.store(true, Ordering::Release);
+        self.activity.0.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    fn stop(&self) {
+        self.stopped.0.store(true, Ordering::Release);
+        self.wake();
+    }
+}
+
+struct WatchdogCallGuard {
+    state: Arc<WatchdogState>,
+    keep_busy: bool,
+}
+
+impl WatchdogCallGuard {
+    fn enter(state: &Arc<WatchdogState>, keep_busy: bool) -> Self {
+        state.mark_busy();
+        Self {
+            state: Arc::clone(state),
+            keep_busy,
+        }
+    }
+}
+
+impl Drop for WatchdogCallGuard {
+    fn drop(&mut self) {
+        if !self.keep_busy {
+            self.state.busy.0.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Background monitor that detects unrecoverable CUDA driver wedges on rank zero
+/// (when software deadlines in `poll_ranks` or `coordinate_step` cannot execute because
+/// the coordinator thread is blocked inside `libcuda.so`).
+struct RankWedgeWatchdog {
+    state: Arc<WatchdogState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RankWedgeWatchdog {
+    fn spawn(
+        ring: Arc<DispatchRing>,
+        state: Arc<WatchdogState>,
+        stall_timeout: Duration,
+        peer_exit_grace: Duration,
+        poll_interval: Duration,
+        on_wedge: impl FnOnce(WedgeReason) + Send + 'static,
+    ) -> Result<Self> {
+        let thread_state = state.clone();
+        let thread = thread::Builder::new()
+            .name("flare-watchdog".into())
+            .spawn(move || {
+                let mut last_activity = thread_state.activity.0.load(Ordering::Acquire);
+                let mut stall_since: Option<Instant> = None;
+                let mut peer_exit_since: Option<Instant> = None;
+                let mut close_since: Option<Instant> = None;
+                let mut on_wedge = Some(on_wedge);
+                loop {
+                    if thread_state.stopped.0.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let busy = thread_state.busy.0.load(Ordering::Acquire);
+                    let closing = thread_state.closing.0.load(Ordering::Acquire);
+                    let peer_exited = ring.peer_exited();
+                    if !busy && !closing && !peer_exited {
+                        stall_since = None;
+                        peer_exit_since = None;
+                        close_since = None;
+                        let guard = thread_state
+                            .wake_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        drop(thread_state.wake.wait_while(guard, |_| {
+                            !thread_state.stopped.0.load(Ordering::Acquire)
+                                && !thread_state.busy.0.load(Ordering::Acquire)
+                                && !thread_state.closing.0.load(Ordering::Acquire)
+                                && !ring.peer_exited()
+                        }));
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if closing {
+                        let current = thread_state.activity.0.load(Ordering::Acquire);
+                        if current != last_activity {
+                            last_activity = current;
+                            close_since = Some(now);
+                        } else {
+                            let since = *close_since.get_or_insert(now);
+                            let elapsed = now.saturating_duration_since(since);
+                            if elapsed >= stall_timeout {
+                                if let Some(fire) = on_wedge.take() {
+                                    fire(WedgeReason::CloseStalled { elapsed });
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        close_since = None;
+                        if peer_exited {
+                            let since = *peer_exit_since.get_or_insert(now);
+                            let elapsed = now.saturating_duration_since(since);
+                            if elapsed >= peer_exit_grace {
+                                if let Some(fire) = on_wedge.take() {
+                                    fire(WedgeReason::PeerExitedWithoutRecovery { elapsed });
+                                }
+                                break;
+                            }
+                        } else {
+                            peer_exit_since = None;
+                        }
+                        if busy {
+                            let current = thread_state.activity.0.load(Ordering::Acquire);
+                            if current != last_activity {
+                                last_activity = current;
+                                stall_since = Some(now);
+                            } else {
+                                let since = *stall_since.get_or_insert(now);
+                                let elapsed = now.saturating_duration_since(since);
+                                if elapsed >= stall_timeout {
+                                    if let Some(fire) = on_wedge.take() {
+                                        fire(WedgeReason::CoordinatorStalled { elapsed });
+                                    }
+                                    break;
+                                }
+                            }
+                        } else {
+                            stall_since = None;
+                        }
+                    }
+                    let guard = thread_state
+                        .wake_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if thread_state.stopped.0.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = thread_state.wake.wait_timeout(guard, poll_interval);
+                }
+            })
+            .map_err(|e| invalid(format!("cannot start rank wedge watchdog: {e}")))?;
+        Ok(Self {
+            state,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for RankWedgeWatchdog {
+    fn drop(&mut self) {
+        self.state.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PeerExitGuard {
+    ring: Arc<DispatchRing>,
+    watchdog: Arc<WatchdogState>,
+}
 impl Drop for PeerExitGuard {
     fn drop(&mut self) {
-        self.0.mark_peer_exited();
+        self.ring.mark_peer_exited();
+        self.watchdog.wake();
     }
 }
 
@@ -553,7 +770,7 @@ enum Command {
 enum Reply {
     Initialized,
     Tuned(usize, Result<()>),
-    Started,
+    Started(Result<()>),
     Complete(FrameCompletion),
     Drained,
 }
@@ -615,6 +832,8 @@ pub(crate) struct ThreadedExecutor {
     local: GraphExecutor,
     peers: Vec<Peer>,
     ring: Arc<DispatchRing>,
+    watchdog_state: Arc<WatchdogState>,
+    watchdog: Option<RankWedgeWatchdog>,
     started: bool,
     next_epoch: u64,
     pending: VecDeque<InFlightFrame>,
@@ -651,10 +870,13 @@ impl ThreadedExecutor {
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = Self {
             local,
             peers: Vec::new(),
             ring,
+            watchdog_state,
+            watchdog: None,
             started: false,
             next_epoch: 1,
             pending: VecDeque::with_capacity(2),
@@ -665,10 +887,14 @@ impl ThreadedExecutor {
             let (sender, commands) = mpsc::channel();
             let (replies, receiver) = mpsc::channel();
             let peer_ring = result.ring.clone();
+            let peer_watchdog = result.watchdog_state.clone();
             let thread = thread::Builder::new()
                 .name(format!("flare-rank-{}", index + 1))
                 .spawn(move || {
-                    let _exit_guard = PeerExitGuard(peer_ring.clone());
+                    let _exit_guard = PeerExitGuard {
+                        ring: peer_ring.clone(),
+                        watchdog: peer_watchdog,
+                    };
                     let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
                         Ok(executor) => executor,
                         Err(error) => {
@@ -765,52 +991,13 @@ impl ThreadedExecutor {
                     return Err(error);
                 }
             }
-            for peer in &result.peers {
-                peer.send(Command::FinishStartup)?;
-            }
-            result.local.finish_startup()?;
-            for peer in &result.peers {
-                if !matches!(peer.receive()?, Reply::Started) {
-                    return Err(invalid("rank startup did not complete"));
-                }
-            }
-            Ok(())
+            finish_startup_handshake(&result.peers, || result.local.finish_startup())
         })();
         if let Err(error) = startup {
             // Every issued tuning command has a completed acknowledgement here.
-            result.ring.request_drain();
-            let sent: Vec<_> = result
-                .peers
-                .iter()
-                .map(|peer| peer.send(Command::Drain).is_ok())
-                .collect();
-            for (peer, sent) in result.peers.iter_mut().zip(sent) {
-                if sent {
-                    loop {
-                        match peer.receive() {
-                            Ok(Reply::Drained) => break,
-                            Ok(Reply::Started) => continue,
-                            reply => {
-                                eprintln!(
-                                    "startup rank cleanup was not confirmed: {:?}; terminating the CUDA process",
-                                    reply.err()
-                                );
-                                std::process::abort();
-                            }
-                        }
-                    }
-                }
-                if let Some(thread) = peer.thread.take() {
-                    match thread.join() {
-                        Ok(shutdown) if shutdown.drained => {}
-                        _ => {
-                            eprintln!(
-                                "startup rank thread did not confirm drain; terminating the CUDA process"
-                            );
-                            std::process::abort();
-                        }
-                    }
-                }
+            if let Err(cleanup_error) = cleanup_failed_startup(&result.ring, &mut result.peers) {
+                eprintln!("{cleanup_error}; terminating the CUDA process");
+                std::process::abort();
             }
             let shutdown = result.local.close();
             if !shutdown.drained {
@@ -823,6 +1010,22 @@ impl ThreadedExecutor {
             return Err(error);
         }
         result.started = true;
+        let ring_for_log = result.ring.clone();
+        result.watchdog = Some(RankWedgeWatchdog::spawn(
+            result.ring.clone(),
+            result.watchdog_state.clone(),
+            TIMEOUT + WATCHDOG_GRACE,
+            WATCHDOG_GRACE,
+            WATCHDOG_POLL,
+            move |reason| {
+                eprintln!(
+                    "tensor-parallel rank coordinator wedged ({reason:?}, peer_exited={}, drain_requested={}); terminating the CUDA process",
+                    ring_for_log.peer_exited(),
+                    ring_for_log.drain_requested(),
+                );
+                std::process::abort();
+            },
+        )?);
         Ok(result)
     }
     #[cfg(feature = "server")]
@@ -863,6 +1066,7 @@ impl ThreadedExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         self.next_fence()?;
         if self.ring.peer_exited() {
             let error = Self::surface_peer_error(&self.peers);
@@ -918,6 +1122,8 @@ impl ThreadedExecutor {
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
                 });
+                self.watchdog_state.record_progress();
+                wd_guard.keep_busy = true;
                 Ok(Some(submitted_fence))
             }
             Ok(None) => Ok(None),
@@ -931,14 +1137,20 @@ impl ThreadedExecutor {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        match self.poll_ranks() {
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let outcome = match self.poll_ranks() {
             Ok(None) => Ok(None),
-            Ok(Some(completion)) => Ok(Some(completion)),
+            Ok(Some(completion)) => {
+                self.watchdog_state.record_progress();
+                Ok(Some(completion))
+            }
             Err(error) => {
                 self.poison = Some(error.clone());
                 Err(error)
             }
-        }
+        };
+        wd_guard.keep_busy = !self.pending.is_empty();
+        outcome
     }
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
         if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
@@ -995,25 +1207,42 @@ impl ThreadedExecutor {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
         }
+        self.watchdog_state.begin_close();
         let result = (|| {
             while !self.pending.is_empty() {
                 self.poll()?;
                 thread::sleep(Duration::from_micros(50));
             }
+            self.watchdog_state.record_progress();
             if let Some(error) = &self.poison {
                 return Err(error.clone());
             }
-            close_peers(&self.ring, &mut self.peers, self.started, TIMEOUT)
+            close_peers(
+                &self.ring,
+                &mut self.peers,
+                self.started,
+                TIMEOUT,
+                Some(&self.watchdog_state),
+            )
         })();
         if result.is_err() {
+            self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
-            best_effort_drain_peers(&self.ring, &mut self.peers, self.started, TIMEOUT);
+            best_effort_drain_peers(
+                &self.ring,
+                &mut self.peers,
+                self.started,
+                TIMEOUT,
+                Some(&self.watchdog_state),
+            );
         }
+        self.watchdog_state.record_progress();
         let shutdown = match result {
             Ok(()) => self.local.close(),
             Err(error) => self.local.abandon(error),
         };
+        drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
@@ -1029,6 +1258,7 @@ fn close_peers(
     peers: &mut [Peer],
     started: bool,
     timeout: Duration,
+    watchdog: Option<&WatchdogState>,
 ) -> Result<()> {
     ring.request_drain();
     if !started {
@@ -1048,6 +1278,9 @@ fn close_peers(
             .unwrap()
             .join()
             .map_err(|_| invalid("rank thread panicked"))?;
+        if let Some(watchdog) = watchdog {
+            watchdog.record_progress();
+        }
         if !shutdown.drained {
             return Err(invalid("rank thread did not confirm drain"));
         }
@@ -1063,6 +1296,7 @@ fn best_effort_drain_peers(
     peers: &mut [Peer],
     started: bool,
     timeout: Duration,
+    watchdog: Option<&WatchdogState>,
 ) {
     ring.request_drain();
     if !started {
@@ -1072,28 +1306,51 @@ fn best_effort_drain_peers(
             }
         }
     }
-    for peer in peers.iter_mut() {
-        if peer.thread.is_none() {
-            continue;
-        }
-        let deadline = Instant::now() + timeout;
-        let mut exited = false;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            match receive(&peer.receiver, Some(remaining)) {
-                Ok(Ok(Reply::Drained))
-                | Ok(Err(_))
-                | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    exited = true;
-                    break;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut remaining_live = 0usize;
+        let mut made_progress = false;
+        for peer in peers.iter_mut() {
+            if peer.thread.is_none() {
+                continue;
+            }
+            let mut exited = false;
+            loop {
+                match peer.receiver.try_recv() {
+                    Ok(Ok(Reply::Drained)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(Ok(_)) | Ok(Err(_)) => {
+                        made_progress = true;
+                        continue;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
-                Ok(Ok(_)) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+            if exited {
+                if let Some(thread) = peer.thread.take() {
+                    let _ = thread.join();
+                }
+                if let Some(watchdog) = watchdog {
+                    watchdog.record_progress();
+                }
+                made_progress = true;
+            } else {
+                remaining_live += 1;
             }
         }
-        if exited {
-            if let Some(thread) = peer.thread.take() {
-                let _ = thread.join();
-            }
+        if remaining_live == 0 {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        if !made_progress {
+            thread::sleep(Duration::from_millis(1).min(remaining));
         }
     }
 }
@@ -1124,6 +1381,69 @@ fn drain_rank(
     Ok(())
 }
 
+/// Coordinator side of the `Command::FinishStartup` handshake across all peer ranks.
+fn finish_startup_handshake(
+    peers: &[Peer],
+    local_finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    for peer in peers {
+        peer.send(Command::FinishStartup)?;
+    }
+    let mut failure = local_finish().err();
+    for peer in peers {
+        match peer.receive()? {
+            Reply::Started(Ok(())) => {}
+            Reply::Started(Err(error)) => {
+                failure.get_or_insert(error);
+            }
+            _ => {
+                failure.get_or_insert_with(|| invalid("rank startup did not complete"));
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Drain and join every peer rank after a failed startup phase (`Tune` or `FinishStartup`).
+/// Peers that succeeded `FinishStartup` drain via `ring.request_drain()`; peers that stayed
+/// in `run_startup_phase` (including peers whose `finish_startup` returned `Err`) drain via
+/// `Command::Drain`.
+fn cleanup_failed_startup(ring: &DispatchRing, peers: &mut [Peer]) -> Result<()> {
+    ring.request_drain();
+    let sent: Vec<_> = peers
+        .iter()
+        .map(|peer| peer.send(Command::Drain).is_ok())
+        .collect();
+    for (peer, sent) in peers.iter_mut().zip(sent) {
+        if sent {
+            loop {
+                match peer.receive() {
+                    Ok(Reply::Drained) => break,
+                    Ok(Reply::Started(_)) => continue,
+                    reply => {
+                        return Err(invalid(format!(
+                            "startup rank cleanup was not confirmed: {:?}",
+                            reply.err()
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(thread) = peer.thread.take() {
+            match thread.join() {
+                Ok(shutdown) if shutdown.drained => {}
+                _ => {
+                    return Err(invalid("startup rank thread did not confirm drain"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Startup control loop executed by each peer rank before entering `DispatchRing` serving.
 /// Returns `Ok(true)` once `Command::FinishStartup` succeeds, or `Ok(false)` on drain/exit.
 fn run_startup_phase<E>(
@@ -1146,14 +1466,15 @@ fn run_startup_phase<E>(
                 let status = run_tuning(executor, index);
                 send(Reply::Tuned(index, status))?;
             }
-            Ok(Command::FinishStartup) => {
-                if let Err(error) = finish_startup(executor) {
-                    let _ = replies.send(Err(error));
-                    return Ok(false);
+            Ok(Command::FinishStartup) => match finish_startup(executor) {
+                Ok(()) => {
+                    send(Reply::Started(Ok(())))?;
+                    return Ok(true);
                 }
-                send(Reply::Started)?;
-                return Ok(true);
-            }
+                Err(error) => {
+                    send(Reply::Started(Err(error)))?;
+                }
+            },
             Ok(Command::Drain) => {
                 drain(executor, &send)?;
                 return Ok(false);
@@ -1454,15 +1775,24 @@ mod tests {
                     Shared::layout_fixture(
                         Index {
                             tables: vec![Table {
-                                planes: [256, 8].map(|row_bytes| Plane {
-                                    file: rank,
-                                    offset: rank as u64 * 4096,
-                                    nbytes: (100 + rank) * row_bytes,
-                                    row_bytes,
-                                }),
+                                planes: crate::engram::Planes::two(
+                                    Plane {
+                                        file: rank,
+                                        offset: rank as u64 * 4096,
+                                        nbytes: (100 + rank) * 256,
+                                        row_bytes: 256,
+                                    },
+                                    Plane {
+                                        file: rank,
+                                        offset: rank as u64 * 4096,
+                                        nbytes: (100 + rank) * 8,
+                                        row_bytes: 8,
+                                    },
+                                ),
+                                partition: partitioned.then_some(rank),
                                 heads: 24,
                                 weights: "weights".into(),
-                                scales: "scales".into(),
+                                scales: Some("scales".into()),
                                 hashes: "hashes".into(),
                                 event: "ready".into(),
                                 request: Some("requests".into()),
@@ -1587,15 +1917,24 @@ mod tests {
                         Shared::layout_fixture(
                             Index {
                                 tables: vec![Table {
-                                    planes: [256, 8].map(|row_bytes| Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * row_bytes,
-                                        row_bytes,
-                                    }),
+                                    planes: crate::engram::Planes::two(
+                                        Plane {
+                                            file: rank,
+                                            offset: rank as u64 * 4096,
+                                            nbytes: (100 + rank) * 256,
+                                            row_bytes: 256,
+                                        },
+                                        Plane {
+                                            file: rank,
+                                            offset: rank as u64 * 4096,
+                                            nbytes: (100 + rank) * 8,
+                                            row_bytes: 8,
+                                        },
+                                    ),
+                                    partition: partitioned.then_some(rank),
                                     heads: 24,
                                     weights: "weights".into(),
-                                    scales: "scales".into(),
+                                    scales: Some("scales".into()),
                                     hashes: "hashes".into(),
                                     event: "ready".into(),
                                     request: Some("requests".into()),
@@ -1798,7 +2137,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let peer_ring = ring.clone();
         let worker = thread::spawn(move || {
-            let _guard = PeerExitGuard(peer_ring.clone());
+            let _guard = PeerExitGuard {
+                ring: peer_ring.clone(),
+                watchdog: Arc::new(WatchdogState::new()),
+            };
             assert_eq!(peer_ring.wait_next(1), DispatchEvent::Step);
             peer_ring.mark_peer_ready(0, 1);
             assert_eq!(
@@ -1862,7 +2204,10 @@ mod tests {
             let launches = peer_launches.clone();
             let peer_err_tx = err_tx.clone();
             workers.push(thread::spawn(move || {
-                let _guard = PeerExitGuard(peer_ring.clone());
+                let _guard = PeerExitGuard {
+                ring: peer_ring.clone(),
+                watchdog: Arc::new(WatchdogState::new()),
+            };
                 let mut next_epoch = 1u64;
                 loop {
                     match peer_ring.wait_next(next_epoch) {
@@ -2999,8 +3344,12 @@ mod tests {
             let (replies, receiver) = mpsc::channel();
             let drained = drained_count.clone();
             let peer_ring = ring.clone();
+            let peer_watchdog = Arc::new(WatchdogState::new());
             let thread = thread::spawn(move || {
-                let _exit_guard = PeerExitGuard(peer_ring);
+                let _exit_guard = PeerExitGuard {
+                    ring: peer_ring,
+                    watchdog: peer_watchdog,
+                };
                 let mut state = ();
                 let entered = run_startup_phase(
                     &mut state,
@@ -3031,7 +3380,7 @@ mod tests {
             });
         }
         let started = Instant::now();
-        close_peers(&ring, &mut peers, false, Duration::from_secs(5)).unwrap();
+        close_peers(&ring, &mut peers, false, Duration::from_secs(5), None).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "pre-start close should wake peers immediately via Command::Drain"
@@ -3072,8 +3421,12 @@ mod tests {
         let (live_replies, live_receiver) = mpsc::channel();
         let drained = drained_count.clone();
         let peer_ring = ring.clone();
+        let peer_watchdog = Arc::new(WatchdogState::new());
         let live_thread = thread::spawn(move || {
-            let _exit_guard = PeerExitGuard(peer_ring);
+            let _exit_guard = PeerExitGuard {
+                ring: peer_ring,
+                watchdog: peer_watchdog,
+            };
             let mut state = ();
             let entered = run_startup_phase(
                 &mut state,
@@ -3114,8 +3467,8 @@ mod tests {
         }
 
         let started = Instant::now();
-        assert!(close_peers(&ring, &mut peers, false, Duration::from_secs(5)).is_err());
-        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_secs(5));
+        assert!(close_peers(&ring, &mut peers, false, Duration::from_secs(5), None).is_err());
+        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_secs(5), None);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "best-effort pre-start drain should wake surviving peers immediately"
@@ -3132,8 +3485,12 @@ mod tests {
             let (sender, commands) = mpsc::channel();
             let (replies, receiver) = mpsc::channel();
             let peer_ring = ring.clone();
+            let peer_watchdog = Arc::new(WatchdogState::new());
             let thread = thread::spawn(move || {
-                let _exit_guard = PeerExitGuard(peer_ring.clone());
+                let _exit_guard = PeerExitGuard {
+                    ring: peer_ring.clone(),
+                    watchdog: peer_watchdog,
+                };
                 let mut state = ();
                 let entered = run_startup_phase(
                     &mut state,
@@ -3168,13 +3525,94 @@ mod tests {
         for peer in &peers {
             assert!(matches!(
                 peer.receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
-                Reply::Started
+                Reply::Started(Ok(()))
             ));
         }
         let started = Instant::now();
-        close_peers(&ring, &mut peers, true, Duration::from_secs(5)).unwrap();
+        close_peers(&ring, &mut peers, true, Duration::from_secs(5), None).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(peers.iter().all(|peer| peer.thread.is_none()));
+    }
+
+    #[test]
+    fn finish_startup_peer_error_drains_mixed_peers_cleanly_without_abort() {
+        for (peer_fails, local_fails, expected_err) in [
+            ([true, false], false, "peer 0 finish_startup failed"),
+            ([true, true], false, "peer 0 finish_startup failed"),
+            ([false, true], false, "peer 1 finish_startup failed"),
+            ([true, false], true, "local finish_startup failed"),
+        ] {
+            let ring = Arc::new(DispatchRing::new(64, 4));
+            let drained_count = Arc::new(AtomicUsize::new(0));
+            let mut peers = Vec::new();
+            for (idx, fail_peer) in peer_fails.into_iter().enumerate() {
+                let (sender, commands) = mpsc::channel();
+                let (replies, receiver) = mpsc::channel();
+                let peer_ring = ring.clone();
+                let peer_watchdog = Arc::new(WatchdogState::new());
+                let drained = drained_count.clone();
+                let thread = thread::spawn(move || {
+                    let _exit_guard = PeerExitGuard {
+                        ring: peer_ring.clone(),
+                        watchdog: peer_watchdog,
+                    };
+                    let mut state = ();
+                    let entered = run_startup_phase(
+                        &mut state,
+                        &commands,
+                        &replies,
+                        |_, _| Ok(()),
+                        |_| {
+                            if fail_peer {
+                                Err(invalid(format!("peer {idx} finish_startup failed")))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |_, send| {
+                            drained.fetch_add(1, Ordering::SeqCst);
+                            send(Reply::Drained)
+                        },
+                    )
+                    .unwrap();
+                    if entered {
+                        assert_eq!(peer_ring.wait_next(1), DispatchEvent::Drain);
+                        drained.fetch_add(1, Ordering::SeqCst);
+                        replies.send(Ok(Reply::Drained)).unwrap();
+                    }
+                    Shutdown {
+                        drained: true,
+                        error: None,
+                    }
+                });
+                assert!(matches!(
+                    receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+                    Reply::Initialized
+                ));
+                peers.push(Peer {
+                    sender,
+                    receiver,
+                    thread: Some(thread),
+                });
+            }
+
+            let err = finish_startup_handshake(&peers, || {
+                if local_fails {
+                    Err(invalid("local finish_startup failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("failed FinishStartup must return error");
+            assert!(
+                err.to_string().contains(expected_err),
+                "unexpected error: {err}"
+            );
+            cleanup_failed_startup(&ring, &mut peers)
+                .expect("failed FinishStartup cleanup must drain all peers cleanly");
+            assert_eq!(drained_count.load(Ordering::SeqCst), 2);
+            assert!(peers.iter().all(|peer| peer.thread.is_none()));
+        }
     }
 
     #[test]
@@ -3611,6 +4049,295 @@ mod tests {
             assert!(ring.drain.0.load(Ordering::SeqCst));
             assert_eq!(next_epoch, 1);
         }
+    }
+
+    #[test]
+    fn watchdog_fires_when_peer_exits_and_coordinator_stays_wedged() {
+        let ring = Arc::new(DispatchRing::new(16, 2));
+        let state = Arc::new(WatchdogState::new());
+        let (tx, rx) = mpsc::channel();
+        let watchdog = RankWedgeWatchdog::spawn(
+            ring.clone(),
+            state.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = tx.send(reason);
+            },
+        )
+        .unwrap();
+
+        // Simulate peer hitting 120s timeout and dropping PeerExitGuard while rank zero is wedged.
+        {
+            let _guard = PeerExitGuard {
+                ring: ring.clone(),
+                watchdog: state.clone(),
+            };
+        }
+
+        let reason = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watchdog must detect wedged coordinator after peer exit");
+        assert!(
+            matches!(reason, WedgeReason::PeerExitedWithoutRecovery { .. }),
+            "unexpected wedge reason: {reason:?}"
+        );
+        drop(watchdog);
+    }
+
+    #[test]
+    fn watchdog_fires_when_busy_coordinator_stalls_without_progress() {
+        let ring = Arc::new(DispatchRing::new(16, 2));
+        let state = Arc::new(WatchdogState::new());
+        let (tx, rx) = mpsc::channel();
+        let watchdog = RankWedgeWatchdog::spawn(
+            ring,
+            state.clone(),
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = tx.send(reason);
+            },
+        )
+        .unwrap();
+
+        // Coordinator enters a blocking CUDA call (busy=true) and never advances activity.
+        let _call = WatchdogCallGuard::enter(&state, true);
+        let reason = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watchdog must detect stalled busy coordinator");
+        assert!(
+            matches!(reason, WedgeReason::CoordinatorStalled { .. }),
+            "unexpected wedge reason: {reason:?}"
+        );
+        drop(watchdog);
+    }
+
+    #[test]
+    fn watchdog_fires_when_close_stalls_and_stays_silent_when_idle_or_progressing() {
+        let ring = Arc::new(DispatchRing::new(16, 2));
+        let state = Arc::new(WatchdogState::new());
+        let (tx, rx) = mpsc::channel();
+        let watchdog = RankWedgeWatchdog::spawn(
+            ring,
+            state.clone(),
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = tx.send(reason);
+            },
+        )
+        .unwrap();
+
+        // Idle longer than stall_timeout must never fire.
+        thread::sleep(Duration::from_millis(65));
+        assert!(rx.try_recv().is_err(), "idle watchdog must not fire");
+
+        // Regular progress while busy must keep resetting the stall timer.
+        state.mark_busy();
+        for _ in 0..5 {
+            state.record_progress();
+            thread::sleep(Duration::from_millis(12));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "watchdog must not fire while progress advances"
+        );
+
+        // Multi-stage close() that keeps advancing progress past stall_timeout must stay silent.
+        state.begin_close();
+        for _ in 0..6 {
+            state.record_progress();
+            thread::sleep(Duration::from_millis(12));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "watchdog must not fire during progressing multi-stage close"
+        );
+
+        // Once close() stops making progress, CloseStalled must fire.
+        let reason = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watchdog must detect stalled close");
+        assert!(
+            matches!(reason, WedgeReason::CloseStalled { .. }),
+            "unexpected wedge reason: {reason:?}"
+        );
+        drop(watchdog);
+    }
+
+    #[test]
+    fn best_effort_drain_peers_joins_healthy_peers_even_when_earlier_peer_is_wedged() {
+        let ring = Arc::new(DispatchRing::new(16, 4));
+        let release_wedged = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Peer 0 stays wedged past the shared timeout and never sends Reply::Drained.
+        let (cmd_tx0, _cmd_rx0) = mpsc::channel::<Command>();
+        let (_rep_tx0, rep_rx0) = mpsc::channel::<Result<Reply>>();
+        let release0 = release_wedged.clone();
+        let t0 = thread::spawn(move || {
+            let (lock, cv) = &*release0;
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |done| !*done));
+            Shutdown {
+                drained: false,
+                error: Some(invalid("wedged")),
+            }
+        });
+
+        // Peer 1 already queued Reply::Drained before best_effort_drain_peers runs.
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel::<Command>();
+        let (rep_tx1, rep_rx1) = mpsc::channel::<Result<Reply>>();
+        rep_tx1.send(Ok(Reply::Drained)).unwrap();
+        let t1 = thread::spawn(move || Shutdown {
+            drained: true,
+            error: None,
+        });
+
+        // Peer 2 drains asynchronously after a short delay while peer 0 is wedged.
+        let (cmd_tx2, cmd_rx2) = mpsc::channel::<Command>();
+        let (rep_tx2, rep_rx2) = mpsc::channel::<Result<Reply>>();
+        let t2 = thread::spawn(move || {
+            let _ = cmd_rx2.recv_timeout(Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+            let _ = rep_tx2.send(Ok(Reply::Drained));
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        });
+
+        let mut peers = vec![
+            Peer {
+                sender: cmd_tx0,
+                receiver: rep_rx0,
+                thread: Some(t0),
+            },
+            Peer {
+                sender: cmd_tx1,
+                receiver: rep_rx1,
+                thread: Some(t1),
+            },
+            Peer {
+                sender: cmd_tx2,
+                receiver: rep_rx2,
+                thread: Some(t2),
+            },
+        ];
+
+        let watchdog = WatchdogState::new();
+        let started = Instant::now();
+        best_effort_drain_peers(
+            &ring,
+            &mut peers,
+            false,
+            Duration::from_millis(50),
+            Some(&watchdog),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            peers[0].thread.is_some(),
+            "wedged peer without confirmed exit must not be joined"
+        );
+        assert!(
+            peers[1].thread.is_none(),
+            "already-drained peer behind a wedged peer must be joined"
+        );
+        assert!(
+            peers[2].thread.is_none(),
+            "promptly draining peer behind a wedged peer must be joined"
+        );
+        assert!(
+            watchdog.activity.0.load(Ordering::Acquire) >= 2,
+            "joining drained peers must record watchdog progress"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shared drain timeout must stay bounded (elapsed={elapsed:?})"
+        );
+
+        // Clean up the synthetic wedged thread so test exit does not leak it.
+        {
+            let (lock, cv) = &*release_wedged;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn best_effort_drain_peers_does_not_block_joining_peer_that_sent_err_before_exiting() {
+        let ring = Arc::new(DispatchRing::new(16, 3));
+        let release_draining = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Peer 0 sends Err(...) (matching validate_submission failure) while still blocked
+        // draining outstanding frames and not yet exited.
+        let (cmd_tx0, _cmd_rx0) = mpsc::channel::<Command>();
+        let (rep_tx0, rep_rx0) = mpsc::channel::<Result<Reply>>();
+        rep_tx0
+            .send(Err(invalid("validation failed while frame in flight")))
+            .unwrap();
+        let release0 = release_draining.clone();
+        let t0 = thread::spawn(move || {
+            let _keep_sender_open = rep_tx0;
+            let (lock, cv) = &*release0;
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |done| !*done));
+            Shutdown {
+                drained: false,
+                error: Some(invalid("still draining")),
+            }
+        });
+
+        // Peer 1 drains cleanly while peer 0 stays blocked after sending Err(...).
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel::<Command>();
+        let (rep_tx1, rep_rx1) = mpsc::channel::<Result<Reply>>();
+        rep_tx1.send(Ok(Reply::Drained)).unwrap();
+        let t1 = thread::spawn(move || Shutdown {
+            drained: true,
+            error: None,
+        });
+
+        let mut peers = vec![
+            Peer {
+                sender: cmd_tx0,
+                receiver: rep_rx0,
+                thread: Some(t0),
+            },
+            Peer {
+                sender: cmd_tx1,
+                receiver: rep_rx1,
+                thread: Some(t1),
+            },
+        ];
+
+        let started = Instant::now();
+        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_millis(50), None);
+        let elapsed = started.elapsed();
+
+        assert!(
+            peers[0].thread.is_some(),
+            "peer that sent Err(...) but has not exited or disconnected must not block in join()"
+        );
+        assert!(
+            peers[1].thread.is_none(),
+            "healthy peer behind an Err-sending blocked peer must still be joined"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "best_effort_drain_peers must remain bounded by timeout (elapsed={elapsed:?})"
+        );
+
+        {
+            let (lock, cv) = &*release_draining;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = peers[0].thread.take().unwrap().join();
     }
 }
 

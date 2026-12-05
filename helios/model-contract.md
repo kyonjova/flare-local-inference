@@ -128,9 +128,10 @@ each active lane's resolved value rather than reading stale slot contents.
 Inactive rows of a `SUBMISSION_ROW` core-parameter binding receive `0.0`. Shared
 admission fills omitted names from declared defaults, clamps finite FP32 request
 values to declared inclusive ranges, accepts any finite FP32 value when `range`
-is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names or
-out-of-range numeric encodings. The six-column `SAMPLING_PARAMETERS` layout
-remains unchanged.
+is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names and values
+outside the finite FP32 range (non-finite numbers, magnitude above `f32::MAX`,
+or nonzero values underflowing to FP32 zero). The six-column
+`SAMPLING_PARAMETERS` layout remains unchanged.
 
 The execution transport owns frame index and submission sequence.
 
@@ -226,9 +227,11 @@ and target programs retain their declared RNG reservations.
 
 A program producing confidence declares `confidence_width`, equal to its actual
 D. `proposal_confidence` is contiguous FP32 storage with shape
-`[2, request_slots, draft_capacity]`; the capacity covers every declared output
-width. Frame index selects the completion frame, and submitted rows retain their
-lane order. There is no unframed confidence layout.
+`[2, request_capacity, draft_capacity]`, where
+`request_capacity = Execution.max_active.next_power_of_two()` and
+`draft_capacity` is in draft depth `1..=completion_token_capacity - 1` covering
+every declared output width. Frame index selects the completion frame, and
+submitted rows retain their lane order. There is no unframed confidence layout.
 
 The single terminal completion reports actual offers, accepted drafts, and
 emitted tokens. Helios validates each offer against its reserved lane ceiling

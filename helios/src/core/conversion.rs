@@ -756,27 +756,11 @@ enum SourceVerification {
 }
 
 fn rank_consumers(body: &wire::RankBody, out: &mut BTreeSet<Vec<u8>>) {
-    for initializer in &body.initializers {
-        if let Some(use_) = &initializer.source
-            && let Some(slice) = &use_.slice
-        {
+    body.visit_payload_uses(|use_| {
+        if let Some(slice) = use_.slice() {
             out.insert(slice.payload_id.clone());
         }
-    }
-    for module in &body.modules {
-        for global in &module.globals {
-            if let Some(use_) = &global.contents
-                && let Some(slice) = &use_.slice
-            {
-                out.insert(slice.payload_id.clone());
-            }
-        }
-    }
-    for resource in &body.resources {
-        if let Some(slice) = &resource.stored {
-            out.insert(slice.payload_id.clone());
-        }
-    }
+    });
 }
 
 fn recipes_bytes(
@@ -3689,22 +3673,20 @@ fn publish_rank(
     let mut body = rank.clone();
     body.resources.clear();
     let mut roles: BTreeMap<Vec<u8>, i32> = BTreeMap::new();
-    for initializer in &body.initializers {
-        if let Some(source) = &initializer.source
-            && let Some(slice) = &source.slice
-        {
-            roles.entry(slice.payload_id.clone()).or_insert(source.role);
-        }
-    }
-    for module in &body.modules {
-        for global in &module.globals {
-            if let Some(use_) = &global.contents
-                && let Some(slice) = &use_.slice
-            {
+    body.visit_payload_uses(|use_| match use_ {
+        schema::RankPayloadUse::Initializer(_, Some(use_))
+        | schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
+        | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
+        | schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
+            if let Some(slice) = &use_.slice {
                 roles.entry(slice.payload_id.clone()).or_insert(use_.role);
             }
         }
-    }
+        schema::RankPayloadUse::Initializer(_, None)
+        | schema::RankPayloadUse::ModuleGlobal(_, None)
+        | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+        | schema::RankPayloadUse::ExecutableResource(..) => {}
+    });
     let exception_ids: BTreeSet<PayloadId> = exceptions.iter().map(|payload| payload.id).collect();
     for id in recipe_sources {
         if exception_ids.contains(id) {
@@ -4032,6 +4014,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             ..Default::default()
         };
@@ -9708,5 +9692,245 @@ mod tests {
         )
         .unwrap();
         assert_eq!(authorized.ranks().len(), 1);
+    }
+
+    #[test]
+    fn pack_unpack_and_combine_preserve_external_extents_payloads() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+
+        let scratch = Scratch::new("external-extents-conversion");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let mut dir_bytes = Vec::with_capacity(24);
+        dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dir_bytes.extend_from_slice(&0u64.to_le_bytes());
+        dir_bytes.extend_from_slice(&4096u64.to_le_bytes());
+        let dir_id = PayloadId::of(&dir_bytes);
+        let seg_bytes = vec![0x5Au8; 4096];
+        let seg_id = PayloadId::of(&seg_bytes);
+
+        let publish_source = |name: &str, dep_id: &str, seed: u8, include_extents: bool| {
+            let root = scratch.join(name);
+            fs::create_dir_all(&root).unwrap();
+            let weight_bytes = vec![seed; 64];
+            let weight_id = PayloadId::of(&weight_bytes);
+            let weight_path = root.join("weights.bin");
+            let cubin_path = root.join("cubin.bin");
+            let graph_path = root.join("graph.bin");
+            fs::write(&weight_path, &weight_bytes).unwrap();
+            fs::write(&cubin_path, b"cubin").unwrap();
+            fs::write(&graph_path, b"graph").unwrap();
+            let mut payloads = vec![PublishPayload {
+                role: wire::PayloadRole::Weights,
+                relative: "weights/layer-0.safetensors".into(),
+                source: crate::core::export::pin_file(&weight_path, weight_bytes.len() as u64)
+                    .unwrap(),
+                id: weight_id,
+                tensor: None,
+            }];
+            let external_extents = if include_extents {
+                let dir_path = root.join("ext-dir.bin");
+                let seg_path = root.join("ext-seg.bin");
+                fs::write(&dir_path, &dir_bytes).unwrap();
+                fs::write(&seg_path, &seg_bytes).unwrap();
+                payloads.push(PublishPayload {
+                    role: wire::PayloadRole::Weights,
+                    relative: format!("deployments/{dep_id}/rank-0/extents-experts-dir.safetensors"),
+                    source: crate::core::export::pin_file(&dir_path, dir_bytes.len() as u64)
+                        .unwrap(),
+                    id: dir_id,
+                    tensor: None,
+                });
+                payloads.push(PublishPayload {
+                    role: wire::PayloadRole::Weights,
+                    relative: "weights/extents-experts-seg-0.safetensors".into(),
+                    source: crate::core::export::pin_file(&seg_path, seg_bytes.len() as u64)
+                        .unwrap(),
+                    id: seg_id,
+                    tensor: None,
+                });
+                vec![wire::ExternalExtentTable {
+                    channel: "experts".into(),
+                    directory: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: dir_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: dir_bytes.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                    segments: vec![wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: seg_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: seg_bytes.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }],
+                }]
+            } else {
+                vec![]
+            };
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: dep_id.into(),
+                context: Some(runtime::Context::default()),
+                allocations: vec![wire::Allocation {
+                    name: "weights".into(),
+                    nbytes: 64,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "weights".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: weight_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weight_bytes.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                modules: vec![wire::Module {
+                    name: "kernel".into(),
+                    cubin: 0,
+                    globals: vec![],
+                }],
+                functions: vec![wire::Function {
+                    module: "kernel".into(),
+                    symbol: "decode".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 1,
+                    node_count: 1,
+                    functions: vec![0],
+                    ..Default::default()
+                }],
+                external_extents,
+                ..Default::default()
+            };
+            let out_dir = scratch.join(&format!("{name}-core"));
+            fs::create_dir_all(&out_dir).unwrap();
+            let request = PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "example/extents-model".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(runtime::FrontendSettings::default()),
+                    sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://huggingface.co/example/extents-model".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: dep_id.into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(runtime::ServingContract::default()),
+                        ..Default::default()
+                    },
+                    ranks: vec![PublishRank {
+                        body: rank,
+                        payloads,
+                        resources: vec![
+                            PublishResource {
+                                kind: wire::ExecutableKind::Cubin,
+                                path: cubin_path,
+                                nbytes: 5,
+                            },
+                            PublishResource {
+                                kind: wire::ExecutableKind::Graph,
+                                path: graph_path,
+                                nbytes: 5,
+                            },
+                        ],
+                    }],
+                    payloads: vec![],
+                }],
+                core_id: [seed; 32],
+                public_key,
+                accepted: "example".into(),
+                no_weights: false,
+            };
+            crate::core::export::publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+            out_dir
+        };
+
+        let first = publish_source("src-a", "sm120-tp1-a", 11, true);
+        let second = publish_source("src-b", "sm120-tp1-b", 22, true);
+
+        // 1. Keyless pack and unpack must preserve external_extents locations and bytes.
+        let packed = scratch.join("packed.safetensors");
+        pack(&first, &packed).unwrap();
+        let unpacked = scratch.join("unpacked");
+        unpack(&packed, &unpacked).unwrap();
+        let unpacked_verified = Verified::open(&unpacked, None).unwrap();
+        let unpacked_files = unpacked_verified.payload_files().unwrap();
+        unpacked_files.verify().unwrap();
+        assert_eq!(unpacked_files.get(dir_id.as_bytes()).unwrap().len(), dir_bytes.len() as u64);
+        assert_eq!(unpacked_files.get(seg_id.as_bytes()).unwrap().len(), seg_bytes.len() as u64);
+
+        // 2. `combine` must copy external_extents payloads into PublishRank.payloads and pass validation.
+        let combined = scratch.join("combined");
+        combine(&CombineRequest {
+            sources: &[first.clone(), second.clone()],
+            output: &combined,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+
+        let metadata = Metadata::open(&combined).unwrap();
+        for deployment in 0..2 {
+            let verified = protect::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&publisher),
+                protect::Selection::Deployment {
+                    deployment,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let required = reader::required_payloads(&verified).unwrap();
+            assert!(required.contains(dir_id.as_bytes().as_slice()));
+            assert!(required.contains(seg_id.as_bytes().as_slice()));
+            let files = metadata
+                .payloads(verified.catalog(), required.iter().map(Vec::as_slice))
+                .unwrap();
+            files.verify().unwrap();
+            let mut got_dir = vec![0u8; dir_bytes.len()];
+            files.get(dir_id.as_bytes()).unwrap().read_at(0, &mut got_dir).unwrap();
+            assert_eq!(got_dir, dir_bytes);
+            let mut got_seg = vec![0u8; seg_bytes.len()];
+            files.get(seg_id.as_bytes()).unwrap().read_at(0, &mut got_seg).unwrap();
+            assert_eq!(got_seg, seg_bytes);
+        }
     }
 }

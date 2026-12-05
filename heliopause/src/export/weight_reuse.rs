@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use helios_core::core::{cache, protection, reader, schema::wire as pwire};
+use helios_core::core::{
+    cache, protection, reader,
+    schema::{RankPayloadUse, wire as pwire},
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -130,20 +133,24 @@ pub(crate) fn open_source(
             },
         )?;
         for rank in verified.ranks() {
-            for initializer in &rank.initializers {
-                let Some(source) = initializer
-                    .source
-                    .as_ref()
-                    .filter(|source| is_weight(source.role))
-                else {
-                    continue;
+            rank.try_visit_payload_uses(|use_| -> Result<()> {
+                let source = match use_ {
+                    RankPayloadUse::Initializer(_, source)
+                    | RankPayloadUse::ExternalExtentDirectory(_, source) => source,
+                    RankPayloadUse::ExternalExtentSegment(_, source) => Some(source),
+                    RankPayloadUse::ModuleGlobal(..) | RankPayloadUse::ExecutableResource(..) => {
+                        return Ok(());
+                    }
+                };
+                let Some(source) = source.filter(|source| is_weight(source.role)) else {
+                    return Ok(());
                 };
                 let slice = source
                     .slice
                     .as_ref()
-                    .ok_or_else(|| invalid("weight initializer has no payload slice"))?;
+                    .ok_or_else(|| invalid("weight payload use has no slice"))?;
                 if payloads.contains(&slice.payload_id) {
-                    continue;
+                    return Ok(());
                 }
                 let id = helios_core::core::PayloadId::from_bytes(
                     slice.payload_id.as_slice().try_into()?,
@@ -157,7 +164,8 @@ pub(crate) fn open_source(
                     )));
                 }
                 payloads.insert(slice.payload_id.clone());
-            }
+                Ok(())
+            })?;
         }
         if let Some(engram) = verified.deployment().and_then(|body| body.engram.as_ref()) {
             for source in engram_uses(engram) {

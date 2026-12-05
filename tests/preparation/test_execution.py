@@ -369,3 +369,38 @@ def test_native_round_metadata_retains_full_proposal_depth(width, depth):
     assert (graph.token_capacity, graph.draft_tokens, graph.confidence_width) == (width, depth, depth)
     with pytest.raises(ValueError, match="draft depth"):
         GraphSignature("speculative", 4, width, draft_tokens=(1 << 31) - 1)
+
+
+def test_async_transfer_channel_rejects_external_extents_alignment_above_container_alignment():
+    from ignition.preparation.execution import AsyncTransferChannel
+
+    # 4 KiB matches core container alignment.
+    channel = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=4096,
+        extent_directory="/tmp/ext.dir",
+        extent_segments=("/tmp/ext.seg",),
+    )
+    assert channel.alignment == 4096
+
+    # Alignment > 4 KiB is allowed when no external_extents files are attached.
+    no_extents = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=8192,
+    )
+    assert no_extents.alignment == 8192
+
+    # Alignment > 4 KiB with external_extents exceeds core container alignment.
+    with pytest.raises(ValueError, match="exceeds core container alignment 4096"):
+        AsyncTransferChannel(
+            name="experts",
+            device_pool="dev_pool",
+            control_buffer="ctrl",
+            alignment=8192,
+            extent_directory="/tmp/ext.dir",
+            extent_segments=("/tmp/ext.seg",),
+        )

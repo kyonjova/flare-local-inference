@@ -193,12 +193,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
-    #[cfg(windows)]
-    unsafe {
-        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {
@@ -520,35 +514,36 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
             push.transfer_streams,
         ),
         cli::OrbitCommand::Cores { cluster, json } => controller.cores(cluster.as_deref(), json),
-        cli::OrbitCommand::Run(run) => controller.run(
-            run.core.as_deref(),
-            run.cluster.as_deref(),
-            orbit::controller::RunOptions {
-                name: run.name.clone(),
-                persistent: run.persistent,
-                nodes: run.nodes.clone(),
-                dry_run: run.dry_run,
-                gpus: if matches
-                    .subcommand_matches("run")
-                    .unwrap()
-                    .value_source("gpus")
-                    != Some(clap::parser::ValueSource::CommandLine)
-                {
-                    Vec::new()
-                } else {
-                    run.serving.gpus.iter().map(|&g| g as u32).collect()
+        cli::OrbitCommand::Run(run) => {
+            let run_matches = matches.subcommand_matches("run").unwrap();
+            controller.run(
+                run.core.as_deref(),
+                run.cluster.as_deref(),
+                orbit::controller::RunOptions {
+                    name: run.name.clone(),
+                    persistent: run.persistent,
+                    nodes: run.nodes.clone(),
+                    dry_run: run.dry_run,
+                    gpus: if run_matches.value_source("gpus")
+                        != Some(clap::parser::ValueSource::CommandLine)
+                    {
+                        Vec::new()
+                    } else {
+                        run.serving.gpus.iter().map(|&g| g as u32).collect()
+                    },
+                    serving: run.rank_options(run_matches),
+                    config_memory_limit: run.config_memory_limit,
+                    rank_zero: run.rank_zero_options(),
+                    roce_ring: run.roce_ring,
+                    transfer_streams: run.transfer_streams,
+                    roce_chain: run.roce_chain,
+                    executable: run.executable.clone(),
+                    detach: run.detach,
+                    verify_weights: run.serving.verify_weights,
+                    run_args: run.run_args(),
                 },
-                serving: run.rank_options(matches.subcommand_matches("run").unwrap()),
-                rank_zero: run.rank_zero_options(),
-                roce_ring: run.roce_ring,
-                transfer_streams: run.transfer_streams,
-                roce_chain: run.roce_chain,
-                executable: run.executable.clone(),
-                detach: run.detach,
-                verify_weights: run.serving.verify_weights,
-                run_args: run.run_args(),
-            },
-        ),
+            )
+        }
     }
 }
 
@@ -743,6 +738,13 @@ fn serve_local(
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    unsafe {
+        // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
     }
     progress.finish_animation();
     let advertisement = advertised(server, advertise);

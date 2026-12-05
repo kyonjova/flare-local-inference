@@ -51,7 +51,7 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -82,7 +82,7 @@ pub(super) fn serving_contract(
     if !(1..=3).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
-    validate_core_parameters(contract)?;
+    validate_core_parameter_declarations(contract)?;
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -583,6 +583,8 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
                 node_count: size(v.node_count)?,
                 edge_count: size(v.edge_count)?,
                 functions: convert(v.functions, size)?,
+                min_compute_sms: v.min_compute_sms,
+                max_cluster_size: v.max_cluster_size,
             })
         })?,
         execution: value.execution,
@@ -1074,7 +1076,7 @@ mod tests {
         };
         let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
         assert_eq!(restored, contract);
-        validate_core_parameters(&restored).unwrap();
+        validate_core_parameter_declarations(&restored).unwrap();
         let binding: crate::model::contract::ValueBinding = serde_json::from_value(
             serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
         )
@@ -1088,7 +1090,7 @@ mod tests {
         let previous = wire::ModelContract::decode(b"\x08\x03".as_slice()).unwrap();
         assert_eq!(previous.version, 3);
         assert!(previous.core_parameters.is_empty());
-        validate_core_parameters(&previous).unwrap();
+        validate_core_parameter_declarations(&previous).unwrap();
 
         for invalid_contract in [
             wire::ModelContract {
@@ -1134,7 +1136,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(validate_core_parameters(&invalid_contract).is_err());
+            assert!(validate_core_parameter_declarations(&invalid_contract).is_err());
         }
     }
 
@@ -1505,6 +1507,8 @@ pub(super) fn payload_rank(
                 node_count: size(graph.node_count)?,
                 edge_count: size(graph.edge_count)?,
                 functions: convert(graph.functions.clone(), size)?,
+                min_compute_sms: graph.min_compute_sms,
+                max_cluster_size: graph.max_cluster_size,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1660,6 +1664,8 @@ mod payload_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             events: vec!["ready".into()],
             peers: vec![],
@@ -1898,6 +1904,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "tune".into(),
@@ -1906,6 +1914,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "worker_launch".into(),
@@ -1914,6 +1924,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "worker_launch_2".into(),
@@ -1922,6 +1934,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                 ],
                 reservations: vec![],
@@ -1994,5 +2008,68 @@ mod payload_tests {
                 "expected mutation {mutation} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn legacy_graph_wire_bytes_omitting_sm_bounds_decode_to_zero() {
+        use prost::Message;
+
+        // Legacy GraphIndex / payload::Graph wire bytes carrying only tags 1..=6 (omitting
+        // additive tags 7 `min_compute_sms` and 8 `max_cluster_size`).
+        let legacy_index = wire::GraphIndex {
+            name: "decode_b1".into(),
+            flags: 8,
+            resource: "graphs/decode_b1.bin".into(),
+            node_count: 3,
+            edge_count: 2,
+            functions: vec![0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        };
+        let encoded_index = legacy_index.encode_to_vec();
+        let decoded_index = wire::GraphIndex::decode(encoded_index.as_slice()).unwrap();
+        assert_eq!(decoded_index.min_compute_sms, 0);
+        assert_eq!(decoded_index.max_cluster_size, 0);
+
+        let legacy_payload_graph = payload::Graph {
+            name: "decode_b1".into(),
+            flags: 8,
+            resource: 0,
+            node_count: 3,
+            edge_count: 2,
+            functions: vec![0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        };
+        let encoded_payload = legacy_payload_graph.encode_to_vec();
+        let decoded_payload = payload::Graph::decode(encoded_payload.as_slice()).unwrap();
+        assert_eq!(decoded_payload.min_compute_sms, 0);
+        assert_eq!(decoded_payload.max_cluster_size, 0);
+
+        let placements = Placements::from([
+            (vec![1u8; 32], placement("weights-a", 100, 4096)),
+            (vec![2u8; 32], placement("weights-b", 200, 8192)),
+            (vec![3u8; 32], placement("graphs", 4096, 64)),
+            (vec![4u8; 32], placement("globals", 0, 32)),
+        ]);
+        let mut body = rank();
+        body.graphs = vec![decoded_payload];
+        let core = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core.graphs.len(), 1);
+        assert_eq!(core.graphs[0].min_compute_sms, 0);
+        assert_eq!(core.graphs[0].max_cluster_size, 0);
+
+        // Non-zero SM bounds round-trip through payload::Graph into Core.
+        let bounded = payload::Graph {
+            min_compute_sms: 64,
+            max_cluster_size: 16,
+            ..legacy_payload_graph
+        };
+        let encoded_bounded = bounded.encode_to_vec();
+        let decoded_bounded = payload::Graph::decode(encoded_bounded.as_slice()).unwrap();
+        body.graphs = vec![decoded_bounded];
+        let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
+        assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
     }
 }

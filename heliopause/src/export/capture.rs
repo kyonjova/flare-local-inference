@@ -461,6 +461,34 @@ fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usi
 
 const KERNEL_ATTRIBUTES: [c_int; 10] = [1, 2, 4, 5, 8, 9, 10, 11, 13, 14];
 
+fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
+    let Some(attribute) = kernel
+        .attributes
+        .iter()
+        .find(|attr| attr.id == helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+    else {
+        return Ok(0);
+    };
+    let Some(blob) = attribute.value.as_ref() else {
+        return Ok(0);
+    };
+    helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+        .map_err(|error| invalid(error.to_string()))
+}
+
+fn graph_sm_requirements(
+    nodes: &[wire::Node],
+    declared_min_compute_sms: u32,
+) -> ExportResult<(u32, u32)> {
+    let mut max_cluster_size = 0u32;
+    for node in nodes {
+        if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
+            max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+        }
+    }
+    Ok((declared_min_compute_sms, max_cluster_size))
+}
+
 #[derive(Debug)]
 struct RecordedKernel {
     function: usize,
@@ -2899,6 +2927,91 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
+fn validate_external_extents(
+    execution: &wire::Execution,
+    external_extents: &[super::ExternalExtentInput],
+) -> ExportResult<()> {
+    let container_align = helios_core::core::container::ALIGNMENT;
+    let min_align = u64::from(helios_core::async_transfer::MIN_ALIGNMENT);
+    let mut seen_channels = BTreeSet::new();
+    for ext in external_extents {
+        if !seen_channels.insert(ext.channel.clone()) {
+            return Err(invalid(format!(
+                "duplicate external_extents table for channel {:?}",
+                ext.channel
+            )));
+        }
+        let channel = execution
+            .async_transfers
+            .iter()
+            .find(|ch| ch.name == ext.channel)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "external_extents references unknown async transfer channel {:?}",
+                    ext.channel
+                ))
+            })?;
+        if ext.segments.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} requires at least one segment",
+                ext.channel
+            )));
+        }
+        let align = u64::from(channel.alignment);
+        if align < min_align || !align.is_power_of_two() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} must be a power of two >= {min_align}",
+                ext.channel
+            )));
+        }
+        if align > container_align {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} exceeds core container alignment {container_align}",
+                ext.channel
+            )));
+        }
+        let dir_bytes = fs::read(&ext.directory).map_err(|e| {
+            invalid(format!(
+                "read external extent directory {}: {e}",
+                ext.directory.display()
+            ))
+        })?;
+        if dir_bytes.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} directory {} is empty",
+                ext.channel,
+                ext.directory.display()
+            )));
+        }
+        let mut resolved_segments = Vec::with_capacity(ext.segments.len());
+        for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
+            let meta = fs::metadata(seg_path).map_err(|e| {
+                invalid(format!(
+                    "stat external extent segment {}: {e}",
+                    seg_path.display()
+                ))
+            })?;
+            let len = meta.len();
+            if len == 0 || len % align != 0 {
+                return Err(invalid(format!(
+                    "external extent segment {} length {len} must be a positive multiple of {align}",
+                    seg_path.display()
+                )));
+            }
+            // Payload containers guarantee `container::ALIGNMENT` (4 KiB) base alignment;
+            // validating at `container_align` exercises the real nonzero container offset.
+            resolved_segments.push((seg_idx as u32, container_align, len));
+        }
+        helios_core::async_transfer::decode_extent_directory(
+            &dir_bytes,
+            &resolved_segments,
+            channel.alignment,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_rank(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
@@ -3271,61 +3384,7 @@ pub(crate) fn capture_rank(
         let execution = super::binding::execution(execution, &allocations)?;
         reach.execution(&execution)?;
         if !request.external_extents.is_empty() {
-            let mut seen_channels = BTreeSet::new();
-            for ext in &request.external_extents {
-                if !seen_channels.insert(ext.channel.clone()) {
-                    return Err(invalid(format!(
-                        "duplicate external_extents table for channel {:?}",
-                        ext.channel
-                    )));
-                }
-                let channel = execution
-                    .async_transfers
-                    .iter()
-                    .find(|ch| ch.name == ext.channel)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "external_extents references unknown async transfer channel {:?}",
-                            ext.channel
-                        ))
-                    })?;
-                if ext.segments.is_empty() {
-                    return Err(invalid(format!(
-                        "external_extents channel {:?} requires at least one segment",
-                        ext.channel
-                    )));
-                }
-                let dir_bytes = fs::read(&ext.directory).map_err(|e| {
-                    invalid(format!(
-                        "read external extent directory {}: {e}",
-                        ext.directory.display()
-                    ))
-                })?;
-                let mut resolved_segments = Vec::with_capacity(ext.segments.len());
-                let align = u64::from(channel.alignment);
-                for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
-                    let meta = fs::metadata(seg_path).map_err(|e| {
-                        invalid(format!(
-                            "stat external extent segment {}: {e}",
-                            seg_path.display()
-                        ))
-                    })?;
-                    let len = meta.len();
-                    if len == 0 || len % align != 0 {
-                        return Err(invalid(format!(
-                            "external extent segment {} length {len} must be a positive multiple of {align}",
-                            seg_path.display()
-                        )));
-                    }
-                    resolved_segments.push((seg_idx as u32, 0u64, len));
-                }
-                helios_core::async_transfer::decode_extent_directory(
-                    &dir_bytes,
-                    &resolved_segments,
-                    channel.alignment,
-                )
-                .map_err(invalid)?;
-            }
+            validate_external_extents(&execution, &request.external_extents)?;
             output.external_extents = request.external_extents.clone();
         }
         output.index.ranks[0].execution = Some(execution);
@@ -3348,7 +3407,7 @@ pub(crate) fn capture_rank(
             &indices,
             &request.events,
         )?;
-        reach.graph(&nodes, &kernels)?;
+        reach.graph(&graph.name, &nodes, &kernels)?;
         let file = format!("graph-{index}.bin");
         let path = stage.path.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -3366,6 +3425,8 @@ pub(crate) fn capture_rank(
                 _ => None,
             })
             .collect();
+        let (min_compute_sms, max_cluster_size) =
+            graph_sm_requirements(&nodes, graph.min_compute_sms)?;
         output.index.ranks[0].graphs.push(wire::GraphIndex {
             name: graph.name.clone(),
             flags,
@@ -3373,6 +3434,8 @@ pub(crate) fn capture_rank(
             node_count: nodes.len() as u64,
             edge_count: edges.len() as u64,
             functions: functions.into_iter().collect(),
+            min_compute_sms,
+            max_cluster_size,
         });
         let source = file_source(path)?;
         graph_bytes += source.nbytes;
@@ -3383,6 +3446,9 @@ pub(crate) fn capture_rank(
         "{} graphs, {graph_bytes} bytes",
         request.graphs.len()
     ));
+    for line in reach.unresolved_report(&output.index.ranks[0].functions) {
+        eprintln!("export: rank {}: {line}", request.rank);
+    }
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
@@ -5493,6 +5559,110 @@ mod tests {
         let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
         assert_eq!(read, vec![(0, 0x4000)]);
         assert!(reused.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_external_extents_enforces_container_alignment_and_nonempty_directory()
+    -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg_path = dir.path().join("seg0.bin");
+        let dir_path = dir.path().join("dir.bin");
+        let empty_dir_path = dir.path().join("empty.bin");
+        std::fs::write(&seg_path, vec![0xAAu8; 8192])?;
+        let mut entry = Vec::with_capacity(24);
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes());
+        entry.extend_from_slice(&4096u64.to_le_bytes());
+        std::fs::write(&dir_path, &entry)?;
+        std::fs::write(&empty_dir_path, b"")?;
+
+        let make_exec = |alignment: u32| wire::Execution {
+            async_transfers: vec![wire::AsyncTransfer {
+                name: "experts".into(),
+                alignment,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: dir_path.clone(),
+            segments: vec![seg_path.clone()],
+        }];
+
+        // 4 KiB matches core container alignment and passes validation.
+        validate_external_extents(&make_exec(4096), &input)?;
+
+        // Any alignment above container::ALIGNMENT (4 KiB) would pass at base=0 yet fail at load.
+        let err = validate_external_extents(&make_exec(8192), &input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds core container alignment 4096"), "{err}");
+
+        // Invalid alignments below MIN_ALIGNMENT (including 0) fail cleanly without panicking.
+        for bad in [0, 512, 6144] {
+            assert!(
+                validate_external_extents(&make_exec(bad), &input).is_err(),
+                "alignment {bad} must be rejected"
+            );
+        }
+
+        // Empty directory cannot be wrapped as a non-empty safetensors payload.
+        let empty_input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: empty_dir_path,
+            segments: vec![seg_path],
+        }];
+        let err = validate_external_extents(&make_exec(4096), &empty_input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is empty"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn graph_sm_requirements_extracts_cluster_dimension_and_preserves_unspecified_zero() -> ExportResult<()>
+    {
+        let mut cluster_bytes = vec![0u8; 64];
+        cluster_bytes[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        cluster_bytes[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        cluster_bytes[8..12].copy_from_slice(&1u32.to_ne_bytes());
+
+        let nodes = vec![
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![8, 1, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![],
+                })),
+            },
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 1,
+                    grid: vec![8, 16, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![wire::Attribute {
+                        id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                        value: Some(wire::Blob {
+                            data: cluster_bytes,
+                            relocations: vec![],
+                        }),
+                    }],
+                })),
+            },
+        ];
+
+        assert_eq!(graph_sm_requirements(&nodes, 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
+        assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
         Ok(())
     }
 }

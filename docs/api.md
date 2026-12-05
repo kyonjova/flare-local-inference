@@ -330,9 +330,9 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `draft_rounds` | Request rounds that offered at least one draft | `flare_draft_request_rounds_total` |
 | `active` | Model slots with a live request | `flare_active_requests` |
 | `pending` | Requests waiting in the model scheduler | `flare_pending_requests` |
-| `completed` | Requests whose generation completed successfully | `flare_requests_completed_total` |
+| `completed` | Served HTTP and Decisions requests whose generation and output validation completed successfully; direct in-process `ModelRuntime::generate*` callers count model-generation completion | `flare_requests_completed_total` |
 | `reasoning_budget_cuts` | Requests whose reasoning was closed by their hard token budget | `flare_reasoning_budget_cuts_total` |
-| `failed` | Requests failed by admission, execution, grammar, or output processing | `flare_requests_failed_total` |
+| `failed` | Requests failed by admission, execution, grammar, or output processing, including output-decoding rejections and terminal event-budget overflow | `flare_requests_failed_total` |
 | `replay_gpu_ns` | Sum of maximum rank-local CUDA durations of completed graphs, including readiness waits | `flare_replay_gpu_nanoseconds_total` |
 | `replay_readiness_wait_ns` | Exposed embedding readiness delay measured across ranks, for both RAM and disk delivery | `flare_replay_readiness_wait_nanoseconds_total` |
 | `replay_readiness_samples` | Completed graphs with prepared readiness timing outputs; zero for cores without them | `flare_replay_readiness_samples_total` |
@@ -348,6 +348,13 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `host_bytes_out` | Bytes copied from GPU checkpoints to the host store | `flare_host_cache_bytes_out_total` |
 | `host_bytes_in` | Bytes copied from the host store into GPU pages and rows | `flare_host_cache_bytes_in_total` |
 | `learned_drafter` | Boolean: the model has a learned drafter | none |
+
+Prometheus also exports `flare_requests_cancelled_total`, which counts queued,
+active, or unread served HTTP and Decisions requests cancelled or disconnected
+before output validation completes, and direct in-process
+`ModelRuntime::generate*` requests cancelled before model generation completes.
+Each request increments at most one of `flare_requests_completed_total`,
+`flare_requests_cancelled_total`, or `flare_requests_failed_total`.
 
 GPU checkpoint retention exports `flare_checkpoint_captures_total{role}` with
 `anchor`, `message`, and `endpoint` roles, and
@@ -385,8 +392,15 @@ process's local disk tier, which other `flare_host_cache_` families label
 that the manager also stored as roots. A `Present` outcome and
 a disk-only store's local writes contribute zero. The gauge
 `flare_host_cache_parked_records` counts complete DRAM copies awaiting disk
-writes. `flare_host_cache_store_skipped_total` includes duplicates and
-retries; it is not a dropped-record counter. Local checkpoint pool capacity is
+writes. `flare_host_cache_store_skipped_total` includes duplicates, retries, and
+unprofitable disk-only rejections; it is not a dropped-record counter, and
+`flare_host_cache_store_reasons_total{reason}` breaks down synchronous non-queued
+store outcomes (`inflight`, `slabs`, `queue`, `budget`, `oversize`, `present`,
+`unprofitable`). Write-side profitability skips across tiers are exported by
+`flare_host_cache_spill_skipped_unprofitable_total{tier}` and
+`flare_host_cache_spill_skipped_unprofitable_bytes_total{tier}` (`tier="nvme"` or
+`"pool"`), counting skipped write bytes (packed stored bytes when already
+compressed in L1 DRAM, otherwise uncompressed tail-plus-row bytes). Local checkpoint pool capacity is
 reported by `flare_host_cache_slots_in_use`, `flare_host_cache_slots_total`
 (including automatic intake when local disk is enabled), and
 `flare_host_cache_intake_slots`. Used slots include pages, row pieces, and
@@ -402,7 +416,7 @@ local store's measured restore rate.
 
 When a loaded core declares `Execution.async_transfers` channels, `/metrics`
 also exports lock-free per-channel gauges and counters labeled by `channel` and
-`rank`: `flare_async_transfer_device_pool_bytes`,
+the global `rank` ID: `flare_async_transfer_device_pool_bytes`,
 `flare_async_transfer_host_pool_bytes`,
 `flare_async_transfer_submitted_cmds_total`,
 `flare_async_transfer_completed_cmds_total`,
@@ -644,6 +658,11 @@ JSON string literals remain part of the body. Strict function tool schemas
 `response_format` JSON schemas remain supported. DeepSeek
 DSML and XTML are parsed by their own parsers rather than this path.
 A missing `</parameter>` is closed by the next parameter or function boundary.
+Literal outer closing tool tags (`</tool_call>` or `<tool_call|>`) appearing
+inside open non-JSON argument values (`<arg_value>...</arg_value>`,
+`<parameter=...>...</parameter>`, or `<|"|>...<|"|>`) stay argument text while
+the parser scans linearly for the value terminator, preserving the 1 MiB tool
+buffer bound and strict validation.
 When a non-strict tagged call omits its closing wrapper tag at natural
 completion, each dialect accepts it only when its argument body is
 self-delimited with no trailing non-whitespace: GLM requires at least one closed
@@ -690,9 +709,14 @@ parsing. Tagged parameters, as in GLM, retain malformed JSON values as strings.
 DeepSeek retains the original text of a `string="false"` parameter that cannot
 be decoded inside the argument object. Invalid JSON in a whole argument document
 or a typed XTML value fails parsing. Required mode needs at least one declared
-tool, adds an instruction to call a tool to the prompt, and validates that
-generation produced at least one
-completed call to a declared tool. Sampling is unchanged; no calls are fabricated
+tool. Jinja-template and TMLv0 prompt encoders add a system instruction to call
+a tool to the prompt. The native DeepSeek V4 and V4.1 prompt encoders add none:
+in thinking mode they render required mode identically to `"auto"` so reasoning
+starts in `<think>`, and in non-thinking mode their template opens the DSML
+tool-call block at the end of the prompt so generation starts inside the
+tool-call envelope. In all modes, including DeepSeek thinking mode, completion
+validates that generation produced at least one completed call to a declared
+tool. Sampling is unchanged; no calls are fabricated
 and no retries are attempted. Missing calls, including output truncated before a
 complete call, produce HTTP 500 for buffered requests or a terminal error event
 for streams. A required-mode stream may deliver partial text before that error, but does not
@@ -779,14 +803,17 @@ An output limit or user stop omits a strict call that began but did not finish;
 EOS inside such a call produces an error. A required or named tool choice
 still fails if no qualifying call completed.
 An active strict function tool attaches a request grammar for the entire
-generation, including reasoning, prose, and tool calls. While generation is inside
-an open reasoning region declared by the output envelope, tokens are validated on
-the host without device masks so speculative widths and two-frame pipelining stay
-active; once reasoning closes (or if a token violates the grammar), the runtime
-transitions to device-masked decoding at MTP width one with one step in flight
-for any decode batch containing it. Outside open reasoning—including prose when
-`tool_choice: "auto"` produces only prose—device grammar enforcement applies
-from the start. See the [native replay loop](core-design.md#native-replay-loop).
+generation, including reasoning, prose, and tool calls. While generation is inside an open reasoning region declared by the output
+envelope, tokens are validated on the host without per-step vocabulary mask
+recomputation: non-speculative models keep one step in flight with an all-ones
+mask and toggle the synced mask in place when reasoning closes, while
+speculative models keep full speculative widths and two-frame pipelining active
+and transition via in-place toggle or terminal-checkpoint restore (falling back
+to rollback on burst overshoot or grammar rejection). Outside open
+reasoning—including prose when `tool_choice: "auto"` produces only prose—device
+grammar enforcement applies at MTP width one with one step in flight for any
+decode batch containing it. See the
+[native replay loop](core-design.md#native-replay-loop).
 Active strict tools on unsupported parsers, `strict: true` on custom or
 Messages tools, and invalid strict schemas return HTTP 400. Custom Lark
 answer grammars cannot be combined with active strict tools on DSML, Qwen
@@ -908,7 +935,11 @@ independently of the six-column sampling layout. Prefix-cache identity hashes
 every declared effective parameter in declaration order (length-prefixed name
 and canonical FP32 bits) into the prefix root, so requests with different
 resolved values cannot share checkpoints. For cores without declared core
-parameters, the prefix root hashes only the domain tag and core identity.
+parameters, the prefix root hashes only the domain tag and core identity. CPU
+tests cover the wire contract, request decoding, prefix-cache identity, and
+packing paths, and Kani harnesses cover declaration validation and resolution.
+Live GPU export and serving with a core that declares `core_parameters` remain
+pending qualification.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values
@@ -946,6 +977,23 @@ schema. Active tools and thinking stay available under an output constraint; ass
 custom stops cannot be combined with output constraints.
 For conversational JSON output, the schema and a JSON-only formatting instruction
 are included in the system prompt as well as enforced by token masks.
+
+JSON Schema output constraints (`response_format` with `type: "json_schema"` on
+Chat Completions and Completions, `text.format` on Responses, and
+`output_config.format` on Messages) validate every schema node against a closed
+keyword allowlist before grammar compilation. Accepted structural and constraint
+keywords are `$ref` (same-document `#` references only), `$defs`, `definitions`,
+`type`, `const`, `enum`, `anyOf`, `oneOf`, `allOf`, `properties`,
+`patternProperties`, `additionalProperties`, `required`, `minProperties`,
+`maxProperties`, `items`, `prefixItems`, `additionalItems`, `minItems`,
+`maxItems`, `minLength`, `maxLength`, `pattern`, `format`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, and `multipleOf`. Accepted metadata and
+annotation keywords are `$anchor`, `$schema`, `$id`, `id`, `$comment`, `title`,
+`description`, `default`, `readOnly`, `writeOnly`, `examples`,
+`contentMediaType`, and `contentEncoding`. Any other keyword (such as
+`deprecated`, `nullable`, `uniqueItems`, or compiler extensions like
+`x-guidance`), external `$ref` targets, and schemas exceeding 262,144 bytes,
+depth 64, or 8,192 nodes return HTTP 400.
 
 String stops (`stop`, or `stop_sequences` on Messages) accept at most four
 nonempty strings totaling at most 4096 UTF-8 bytes. Token stops
@@ -994,11 +1042,26 @@ also select effort: up to 5,000 map to low effort, up to 20,000 to high
 effort, and larger budgets to maximum effort; explicit `output_config.effort` wins.
 Messages budgets above the 32-bit output limit are accepted and never trigger a cut.
 Responses and Anthropic named effort settings
-(`reasoning.effort` and `output_config.effort`) accept named levels and map into
-the same neutral levels. They do not accept numeric scores. The frontend resolves
-those levels against the effort vocabulary accepted by the prepared template: for example Qwen uses
-`low/medium/xhigh`. Native DeepSeek V4 and V4.1 prompt encoders accept
-`low/high/xhigh/max` and default to thinking enabled and high effort.
+(`reasoning.effort` and `output_config.effort`) accept named levels (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and map into neutral effort
+levels; they do not accept numeric scores. On `POST /v1/chat/completions`,
+assistant messages accept prior reasoning text under `reasoning_content`,
+`thinking`, or `reasoning` (in that precedence order, rejecting non-string
+values with HTTP 400); non-assistant roles ignore `thinking` and `reasoning`.
+Chat Completions also accepts nested `reasoning.effort` (with the same named
+validation as Responses) when top-level `reasoning_effort` is absent or null,
+and normalizes top-level named `reasoning_effort` values `none` (sets
+`enable_thinking=false`), `minimal`, `low`, `medium`, `high`, and `max` against
+the prepared template or native encoder vocabulary while passing through
+`xhigh`, numeric scores, and `chat_template_kwargs` overrides directly. The
+frontend resolves neutral effort levels against the vocabulary accepted by the
+prepared encoder: for example Qwen uses `low/medium/xhigh` (so `high` resolves
+to `medium` and `max` to `xhigh`), GLM and Kimi templates use `low/high/max`
+(so `minimal` resolves to `low` and `medium` to `high`), and TMLv0 (`Inkling 2`)
+preserves its native `medium` (`0.7`) on Chat Completions while mapping
+Responses `reasoning.effort: "medium"` to `high` (`0.9`). Native DeepSeek V4
+and V4.1 prompt encoders accept `low/high/xhigh/max` and default to thinking
+enabled and high effort.
 DeepSeek V4 rejects numeric effort. DeepSeek V4.1 additionally accepts a JSON
 integer from **1 through 100** in the native `reasoning_effort` option, either
 at the request's top level or in `chat_template_kwargs`. Its named levels map

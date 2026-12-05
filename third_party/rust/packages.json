@@ -14,6 +14,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -36,6 +39,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -62,6 +68,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -84,6 +94,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -104,6 +117,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -129,6 +145,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -150,6 +170,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -173,6 +196,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -194,6 +220,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -217,6 +246,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -232,6 +264,9 @@
     "source_url": "https://crates.io/api/v1/crates/anstyle-wincon/3.0.11/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -258,6 +293,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -280,6 +319,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -300,6 +342,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -322,6 +367,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -343,6 +391,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -367,6 +418,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -389,6 +443,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -410,6 +467,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -430,6 +490,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -453,6 +516,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -474,6 +540,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -497,6 +566,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -518,6 +590,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -544,6 +619,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -565,6 +644,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -588,6 +670,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -610,6 +695,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -630,6 +718,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -653,6 +744,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -673,6 +767,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -695,6 +792,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -719,6 +819,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -742,6 +845,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -763,6 +869,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -788,6 +897,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -808,6 +921,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -831,6 +947,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -851,6 +970,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -877,6 +999,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -898,6 +1024,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -921,6 +1050,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -942,6 +1074,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -965,6 +1100,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -986,6 +1124,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -1009,6 +1150,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1031,6 +1175,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1051,6 +1198,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1073,6 +1223,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1093,6 +1246,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1115,6 +1271,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1136,6 +1295,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1178,6 +1340,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1199,6 +1364,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1222,6 +1390,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1243,6 +1414,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1266,6 +1440,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1288,6 +1465,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1302,6 +1482,9 @@
     "source_url": "https://crates.io/api/v1/crates/crossterm_winapi/0.9.1/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1323,6 +1506,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1346,6 +1532,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1368,6 +1557,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -1388,6 +1580,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -1410,6 +1605,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -1430,6 +1628,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1453,6 +1654,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1473,6 +1677,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1496,6 +1703,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1516,6 +1726,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1538,6 +1751,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1559,6 +1775,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -1579,6 +1798,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1602,6 +1824,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1623,6 +1848,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -1646,6 +1874,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -1668,6 +1899,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1688,6 +1922,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1711,6 +1948,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1732,6 +1972,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1755,6 +1998,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -1776,6 +2022,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -1802,6 +2051,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -1824,6 +2077,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1838,6 +2094,9 @@
     "source_url": "https://crates.io/api/v1/crates/encode_unicode/1.0.0/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1860,6 +2119,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1886,6 +2148,10 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "build",
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build",
         "runtime"
       ]
@@ -1931,6 +2197,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1952,6 +2221,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -1972,6 +2244,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -1997,6 +2272,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -2018,6 +2297,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2041,6 +2323,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -2062,6 +2347,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -2085,6 +2373,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2107,6 +2398,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2128,6 +2422,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2148,6 +2445,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2172,6 +2472,10 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "build",
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build",
         "runtime"
       ]
@@ -2199,6 +2503,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -2223,6 +2531,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -2243,6 +2555,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2266,6 +2581,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2287,6 +2605,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2310,6 +2631,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2331,6 +2655,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2354,6 +2681,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -2375,6 +2705,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2398,6 +2731,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2419,6 +2755,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2442,6 +2781,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2464,6 +2806,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2484,6 +2829,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2506,6 +2854,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2532,6 +2883,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -2553,6 +2908,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2576,6 +2934,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2598,6 +2959,10 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "build",
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build",
         "runtime"
       ]
@@ -2625,6 +2990,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -2646,6 +3015,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -2669,6 +3041,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2690,6 +3065,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2710,6 +3088,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2733,6 +3114,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2754,6 +3138,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2774,6 +3161,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2797,6 +3187,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2819,6 +3212,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2839,6 +3235,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2862,6 +3261,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2882,6 +3284,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2904,6 +3309,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2924,6 +3332,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2946,6 +3357,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -2966,6 +3380,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -2988,6 +3405,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3008,6 +3428,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3030,6 +3453,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -3050,6 +3476,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3073,6 +3502,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3095,6 +3527,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3116,6 +3551,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3142,6 +3580,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -3164,6 +3606,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3184,6 +3629,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3206,6 +3654,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -3227,6 +3678,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -3268,6 +3722,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3293,6 +3750,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -3314,6 +3775,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3337,6 +3801,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3358,6 +3825,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -3381,6 +3851,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3401,6 +3874,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3423,6 +3899,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3444,6 +3923,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3464,6 +3946,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3489,6 +3974,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3510,6 +3998,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3576,6 +4067,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3596,6 +4090,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -3619,6 +4116,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3639,6 +4139,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3665,6 +4168,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -3687,6 +4194,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3707,6 +4217,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3731,6 +4244,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -3754,6 +4270,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3775,6 +4294,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3801,6 +4323,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -3822,6 +4348,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3845,6 +4374,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3866,6 +4398,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3889,6 +4424,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3914,6 +4452,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3938,6 +4479,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -3958,6 +4502,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -3981,6 +4528,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4003,6 +4553,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4023,6 +4576,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4045,6 +4601,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4069,6 +4628,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4089,6 +4651,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4112,6 +4677,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4134,6 +4702,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4154,6 +4725,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4180,6 +4754,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -4201,6 +4779,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4224,6 +4805,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4245,6 +4829,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4268,6 +4855,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4289,6 +4879,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4314,6 +4907,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -4329,6 +4926,9 @@
     "source_url": "https://crates.io/api/v1/crates/once_cell_polyfill/1.70.2/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4352,6 +4952,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4372,6 +4975,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4395,6 +5001,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4416,6 +5025,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4436,6 +5048,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4459,6 +5074,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4480,6 +5098,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4503,6 +5124,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4525,6 +5149,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4546,6 +5173,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4570,6 +5200,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4591,6 +5224,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4614,6 +5250,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4635,6 +5274,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4658,6 +5300,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4679,6 +5324,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4702,6 +5350,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4722,6 +5373,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4745,6 +5399,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -4767,6 +5424,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4788,6 +5448,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4814,6 +5477,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -4834,6 +5501,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4856,6 +5526,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4876,6 +5549,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -4898,6 +5574,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4919,6 +5598,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4939,6 +5621,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -4962,6 +5647,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -4983,6 +5671,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5007,6 +5698,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5029,6 +5723,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5053,6 +5750,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5073,6 +5773,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5096,6 +5799,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5117,6 +5823,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5140,6 +5849,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5161,6 +5873,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -5184,6 +5899,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5204,6 +5922,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5227,6 +5948,10 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "build",
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build",
         "runtime"
       ]
@@ -5254,6 +5979,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -5279,6 +6008,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -5301,6 +6034,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5372,6 +6108,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5395,6 +6134,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5417,6 +6159,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5437,6 +6182,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -5460,6 +6208,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5482,6 +6233,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5503,6 +6257,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5529,6 +6286,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -5550,6 +6311,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -5573,6 +6337,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5594,6 +6361,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5617,6 +6387,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5638,6 +6411,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5661,6 +6437,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5681,6 +6460,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -5761,6 +6543,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5781,6 +6566,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5804,6 +6592,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5824,6 +6615,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5847,6 +6641,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5867,6 +6664,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5890,6 +6690,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5912,6 +6715,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5932,6 +6738,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -5954,6 +6763,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -5975,6 +6787,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6001,6 +6816,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -6021,6 +6840,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6043,6 +6865,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6063,6 +6888,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6085,6 +6913,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6106,6 +6937,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6126,6 +6960,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6149,6 +6986,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6171,6 +7011,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6191,6 +7034,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6216,6 +7062,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -6237,6 +7087,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6260,6 +7113,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6281,6 +7137,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6304,6 +7163,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6325,6 +7187,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6351,6 +7216,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -6372,6 +7241,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6395,6 +7267,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6415,6 +7290,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6437,6 +7315,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6458,6 +7339,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6478,6 +7362,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6501,6 +7388,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6521,6 +7411,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6543,6 +7436,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6563,6 +7459,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6586,6 +7485,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6607,6 +7509,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6630,6 +7535,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6652,6 +7560,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6672,6 +7583,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6694,6 +7608,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6714,6 +7631,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -6736,6 +7656,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6756,6 +7679,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6778,6 +7704,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6798,6 +7727,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6820,6 +7752,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6840,6 +7775,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6863,6 +7801,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6884,6 +7825,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6904,6 +7848,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6929,6 +7876,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -6949,6 +7899,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -6973,6 +7926,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -6995,6 +7951,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7015,6 +7974,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -7039,6 +8001,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7061,6 +8026,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7085,6 +8053,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7107,6 +8078,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7131,6 +8105,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7154,6 +8131,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7176,6 +8156,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7197,6 +8180,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7217,6 +8203,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7242,6 +8231,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7263,6 +8255,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7286,6 +8281,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7308,6 +8306,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7329,6 +8330,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7353,6 +8357,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7374,6 +8381,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7397,6 +8407,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7417,6 +8430,9 @@
         "build"
       ],
       "x86_64-pc-windows-msvc": [
+        "build"
+      ],
+      "aarch64-pc-windows-msvc": [
         "build"
       ]
     },
@@ -7440,6 +8456,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7460,6 +8479,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7482,6 +8504,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7502,6 +8527,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7524,6 +8552,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7539,6 +8570,9 @@
     "source_url": "https://crates.io/api/v1/crates/winapi/0.3.9/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7557,11 +8591,31 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
       "windows-link-0.2.1/license-apache-2.0",
       "windows-link-0.2.1/license-mit"
+    ]
+  },
+  {
+    "name": "windows-sys",
+    "version": "0.52.0",
+    "license": "MIT OR Apache-2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/windows-sys/0.52.0/download",
+    "targets": {
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "windows-sys-0.52.0/license-apache-2.0",
+      "windows-sys-0.52.0/license-mit"
     ]
   },
   {
@@ -7572,6 +8626,9 @@
     "source_url": "https://crates.io/api/v1/crates/windows-sys/0.59.0/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7588,6 +8645,9 @@
     "source_url": "https://crates.io/api/v1/crates/windows-sys/0.60.2/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7606,6 +8666,10 @@
       "x86_64-pc-windows-msvc": [
         "build",
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build",
+        "runtime"
       ]
     },
     "license_files": [
@@ -7621,6 +8685,9 @@
     "source_url": "https://crates.io/api/v1/crates/windows-targets/0.52.6/download",
     "targets": {
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7638,11 +8705,46 @@
     "targets": {
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
       "windows-targets-0.53.5/license-apache-2.0",
       "windows-targets-0.53.5/license-mit"
+    ]
+  },
+  {
+    "name": "windows_aarch64_msvc",
+    "version": "0.52.6",
+    "license": "MIT OR Apache-2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/windows_aarch64_msvc/0.52.6/download",
+    "targets": {
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "windows_aarch64_msvc-0.52.6/license-apache-2.0",
+      "windows_aarch64_msvc-0.52.6/license-mit"
+    ]
+  },
+  {
+    "name": "windows_aarch64_msvc",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/windows_aarch64_msvc/0.53.1/download",
+    "targets": {
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "windows_aarch64_msvc-0.53.1/license-apache-2.0",
+      "windows_aarch64_msvc-0.53.1/license-mit"
     ]
   },
   {
@@ -7692,6 +8794,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7712,6 +8817,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7734,6 +8842,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7754,6 +8865,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7776,6 +8890,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -7796,6 +8913,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7820,6 +8940,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7841,6 +8964,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -7861,6 +8987,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7884,6 +9013,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7904,6 +9036,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7926,6 +9061,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "build"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "build"
       ]
     },
     "license_files": [
@@ -7946,6 +9084,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -7968,6 +9109,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -7988,6 +9132,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },
@@ -8010,6 +9157,9 @@
       ],
       "x86_64-pc-windows-msvc": [
         "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
       ]
     },
     "license_files": [
@@ -8030,6 +9180,9 @@
         "runtime"
       ],
       "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
         "runtime"
       ]
     },

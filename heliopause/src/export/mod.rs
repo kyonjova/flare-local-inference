@@ -114,6 +114,8 @@ pub(crate) struct GraphHandle {
     pub instantiate_flags: Option<u64>,
     #[serde(default)]
     pub recorded: usize,
+    #[serde(default)]
+    pub min_compute_sms: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -388,4 +390,142 @@ pub(crate) struct RankOutput {
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,
+}
+
+/// One file-backed source path referenced by a captured [`RankOutput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RankSourcePath<'a> {
+    PayloadPart {
+        path: &'a PathBuf,
+        offset: u64,
+        nbytes: u64,
+    },
+    ExternalExtentDirectory {
+        channel: &'a str,
+        path: &'a PathBuf,
+    },
+    ExternalExtentSegment {
+        channel: &'a str,
+        segment_index: usize,
+        path: &'a PathBuf,
+    },
+}
+
+impl<'a> RankSourcePath<'a> {
+    pub(crate) fn path(self) -> &'a PathBuf {
+        match self {
+            Self::PayloadPart { path, .. }
+            | Self::ExternalExtentDirectory { path, .. }
+            | Self::ExternalExtentSegment { path, .. } => path,
+        }
+    }
+}
+
+impl RankOutput {
+    /// Visits every source file path referenced by this rank output.
+    pub(crate) fn visit_source_paths(&self, mut visit: impl FnMut(RankSourcePath<'_>)) {
+        let _ = self.try_visit_source_paths::<std::convert::Infallible>(|path| {
+            visit(path);
+            Ok(())
+        });
+    }
+
+    /// Fallibly visits every source file path referenced by this rank output.
+    ///
+    /// Destructuring every field of `RankOutput`, `FilePart`, `FileSource`, and
+    /// `ExternalExtentInput` without `..` ensures new path-bearing fields fail to compile
+    /// until handled across rank transfer and export preflight.
+    pub(crate) fn try_visit_source_paths<E>(
+        &self,
+        mut visit: impl FnMut(RankSourcePath<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Self {
+            index: _,
+            payload,
+            allocations: _,
+            module_globals: _,
+            external: _,
+            staging: _,
+            weight_payload: _,
+            hardware: _,
+            external_extents,
+            payload_leases: _,
+        } = self;
+
+        for part in payload {
+            let FilePart {
+                offset: _,
+                source:
+                    FileSource {
+                        path,
+                        offset,
+                        nbytes,
+                    },
+            } = part;
+            visit(RankSourcePath::PayloadPart {
+                path,
+                offset: *offset,
+                nbytes: *nbytes,
+            })?;
+        }
+        for ext in external_extents {
+            let ExternalExtentInput {
+                channel,
+                directory,
+                segments,
+            } = ext;
+            visit(RankSourcePath::ExternalExtentDirectory {
+                channel,
+                path: directory,
+            })?;
+            for (segment_index, path) in segments.iter().enumerate() {
+                visit(RankSourcePath::ExternalExtentSegment {
+                    channel,
+                    segment_index,
+                    path,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits mutable references to every source file path referenced by this rank output.
+    pub(crate) fn visit_source_paths_mut(&mut self, mut visit: impl FnMut(&mut PathBuf)) {
+        let Self {
+            index: _,
+            payload,
+            allocations: _,
+            module_globals: _,
+            external: _,
+            staging: _,
+            weight_payload: _,
+            hardware: _,
+            external_extents,
+            payload_leases: _,
+        } = self;
+
+        for part in payload {
+            let FilePart {
+                offset: _,
+                source:
+                    FileSource {
+                        path,
+                        offset: _,
+                        nbytes: _,
+                    },
+            } = part;
+            visit(path);
+        }
+        for ext in external_extents {
+            let ExternalExtentInput {
+                channel: _,
+                directory,
+                segments,
+            } = ext;
+            visit(directory);
+            for path in segments {
+                visit(path);
+            }
+        }
+    }
 }
