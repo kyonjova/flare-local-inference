@@ -702,6 +702,16 @@ directory. The disk store's startup scan reads each file's header, validates the
 version, identity, fingerprint, and name, derives row presence from the size,
 seeds the access order from the modification time, deletes temporary files,
 and deletes any node whose parent is missing together with its descendants.
+An unreadable `.ckpt` entry fails the scan before deleting temporary or invalid files.
+On Unix, each namespace directory maintains a best-effort, CRC32-framed `.catalog`
+sidecar (capped at 512 MiB per namespace outside the checkpoint disk budget, with
+atomic rewrites through `.catalog.tmp`) caching trimmed `.ckpt` headers keyed by
+file name and POSIX inode metadata (`dev`, `ino`, `size`, `mtime`, `ctime`, `mode`,
+`uid`, `gid`). Entries whose stamp matches and are readable by the owning user skip
+opening the `.ckpt` file at startup; any missing, modified, replaced, foreign-owned,
+or unreadable entry falls back to reading the `.ckpt` header from disk. Because a
+catalog hit does not read the `.ckpt` data blocks at boot, silent media errors with
+unchanged inode metadata are detected on subsequent read rather than during startup.
 Leaf-first eviction never unlinks a parent before its children, so orphans
 arise only from interrupted operations or external changes.
 
@@ -1219,8 +1229,11 @@ the required input. Concurrent lookups share disk work, and bounded source
 locks prevent repeated decoding of a retained source during concurrent
 frontend preparation.
 
-Startup fails if scanning or cleanup cannot establish the owned files' disk
-usage. If a failed write leaves a temporary file that cannot be removed, its
+Startup fails before removing temporary, corrupt, or over-budget `.input` files
+if scanning cannot establish the owned files' disk usage, and also fails if
+removing any of those files fails. Otherwise, `.input` recovery admits valid
+files in lexicographic path order up to the record count and disk budget
+limits. If a failed write leaves a temporary file that cannot be removed, its
 reservation remains charged and input disk writes stop until restart.
 
 Both record kinds share disk reservations. Pressure can reclaim either
@@ -1310,7 +1323,8 @@ Rank event framing and aggregation preserve filesystem-space pressure so a
 failed copy can defer until progress after every rank drains. When ranks fail
 a restore for different reasons, a record-read failure on any rank wins, so the
 unreadable record stops being offered.
-Event result codes require every rank to run the same build.
+Event result codes and the optional trailing `excluded_wait` nanosecond field on
+successful `Fetched` event frames require every rank to run the same build.
 
 ### 2.15 Sharing through a pool
 
@@ -1592,18 +1606,21 @@ local disks, the manager can restore records it retained before shutdown.
 
 With only a pool configured and all ranks in one process, Flare registers a
 CPU-readable capture buffer. Its slot count is the larger of automatic intake
-and the largest GPU page capacity plus one row's slots, bounded by the host
-budget. All slots are available for capture. For GLM-5.3-Flash NVFP4 at TP4
-with 32 concurrent requests, automatic intake sets it to 11.0 GiB (1,664 slots);
-the full-chain floor is 7.1 GiB. Helios limits GPU page capacity so the buffer
-fits the host budget. If even the minimum page capacity plus one row does not
-fit, startup fails with `host budget cannot hold a full pool capture`. Configure `--prefix-cache-memory` to choose
-the host memory explicitly. While the manager can accept
-records, each poll selects completed leaves for retirement, with up to four
-selected at once. If a capture has no resident ancestor, it copies the full
-GPU chain and offers its ancestors for linking at the manager. While the manager
-is unavailable, the buffer retains records under the normal DRAM eviction policy.
-With separate rank processes, a pool without a local disk tier only restores.
+and one full single-sequence capture chain
+(`min(GPU page capacity, ceil(max_sequence_tokens / page_tokens))` plus one
+row's slots), bounded by the host budget. All slots are available for capture.
+For GLM-5.3-Flash NVFP4 at TP4 with 32 concurrent requests, automatic intake
+sets it to 11.0 GiB (1,664 slots); the full-chain floor is 7.1 GiB. Helios
+limits GPU page capacity so one sequence chain plus one row fits the host
+budget. If even the capped minimum page capacity plus one row does not fit,
+startup fails with `host budget cannot hold a full pool capture`. Configure
+`--prefix-cache-memory` to choose the host memory explicitly. While the manager
+can accept records, each poll selects completed leaves for retirement, with up
+to four selected at once. If a capture has no resident ancestor, it copies the
+full GPU chain and offers its ancestors for linking at the manager. While the
+manager is unavailable, the buffer retains records under the normal DRAM
+eviction policy. With separate rank processes, a pool without a local disk tier
+only restores.
 
 When DRAM feeds the pool directly, the shutdown drain continues copying,
 checksumming and retiring records that have not yet completed pool handover at
@@ -1837,6 +1854,59 @@ mid-stream slowdowns, and bursts whose leader fails still push `inbound_rate`
 down and allow upward recovery when throughput improves. `CompositeStore`
 maintains an end-to-end `disk_inbound_rate` over `read_into` and
 `read_into_packed` completions.
+
+Across all host offload tiers (`MemoryStore`, `CompositeStore`, standalone
+`DiskStore`, and `PooledStore`), online restore admission pricing
+(`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`,
+`MemoryStore::lookup`, `CompositeStore::hit`, `DiskStore::hit`,
+`PooledStore::lookup_for`, `worth_restore`, and `RestoreWait::defer`) retains
+wall-clock submission-to-completion time so admission and wait budgeting reflect
+actual runtime contention. Write-side spill profitability decouples hardware
+transfer capability from transient execution-gate and copier queue delays:
+
+- `Transfers` reports `Reply::active_elapsed` on successful transfers as the
+  slowest participating rank's execution duration from worker dequeue to reply
+  (including per-rank codec work and stream synchronization, excluding worker
+  channel queue wait, `CopyEngineGate` wait behind peer-access GPU graphs, and
+  host poll delay).
+- `MemoryStore` maintains an internal active inbound rate from
+  `Reply::active_elapsed`, which `CompositeStore` uses alongside
+  `disk_inbound_rate` when pricing NVMe spill profitability for records that fit
+  DRAM (`spill_eligible_nvme` and the DRAM-fitting branch of
+  `store_excluding_reclaiming_dram_only`).
+- `DiskStore` (`Staged` and multi-host `Sharded`) and `PooledStore` track the
+  non-overlapping wall union of in-flight copier jobs minus their reported
+  `active_elapsed` sum (`excluded_wait`). In multi-host `Sharded`, rank zero
+  records each rank's active duration from job start
+  (`elapsed - rank_excluded_wait`) and reports collective wait as total elapsed
+  minus the slowest rank's active duration whenever any rank reported nonzero
+  wait, so an uncontended fast rank does not discard another rank's gate wait
+  while a genuinely slow peer disk is never masked. `DiskStore` uses the
+  resulting active inbound rate when pricing standalone NVMe spills and oversize
+  composite records that bypass DRAM; `PooledStore` uses per-level active rates
+  when computing `pool_spill_policy` for downstream tiers. In multi-process
+  pooled deployments, `RankAgent` tracks inbound copier wait per shared-memory
+  window (`Msg::WindowDone`) and per transfer (`Msg::Done`) on the rank link.
+  The trailing `excluded_wait` nanosecond field on `Msg::WindowDone` and
+  `Msg::Done` requires every rank process to run the same build; mixed-build
+  peers fail frame decoding and close the rank link. For lockstep
+  shared-memory ranks, rank zero computes a
+  copier-busy-time wait estimate by summing
+  `episode_wall.saturating_sub(episode_active)` across contiguous busy episodes
+  while at least one shared window is in flight (where `episode_active` sums
+  each window's bottleneck active duration in that episode), capped by reported
+  copier waits, so slow decode or unattributed copier delay on any
+  shared rank (including alternating slow ranks across windows) is not masked.
+  For independent data-channel peers, rank zero combines each rank's
+  transfer-level `elapsed - excluded_wait` from claim grant (matching multi-host
+  `Sharded`), preserving a peer's gate wait when another rank is fast without
+  masking an uncontended slow peer. As in single-process `CopierWaitTracker`
+  restores, copier wait that overlaps independent upstream source, storage, or
+  network readiness latency across pipelined windows (in either shared-memory
+  or data-channel mode) cannot be separated on the requester side and remains
+  part of the estimated excluded wait. Genuine storage, decode, or uncontended
+  network slowdowns remain inside active time and continue to skip
+  unprofitable spills.
 
 The `Direct` transport design adds two measurements when it is implemented:
 inbound latency against the staged transport on the same prefixes, and fabric

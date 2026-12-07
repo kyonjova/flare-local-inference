@@ -193,9 +193,9 @@ The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
 it does not execute the CUDA calls around that marker. Peer completion insertion
 requires the peer's oldest missing fence and matching graph. Rank-zero insertion
-finds a frame by fence, and duplicate insertion replaces the stored completion
-before returning an error. CUDA's local completion ordering and identity remain
-external to these helper checks.
+finds a frame by fence, and duplicate insertion returns an error without
+overwriting the stored completion. CUDA's local completion ordering and
+identity remain external to these helper checks.
 
 Queue removal happens before completion agreement and timing merging. The model's
 removed fence represents bookkeeping removal, not successful publication to the
@@ -355,33 +355,38 @@ and scheduler cancellation require their separate contracts and execution tests.
 `AsyncTransfer.tla` checks bounded asynchronous extent-transfer scheduling and
 drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
 `FAILED_DRAIN`) with `MaxTotalIo = 2`, `MaxBgIo = 1`, `MaxTotalDma = 2`,
-`MaxBgDma = 1`, `BounceSlots = 1`, `MaxEpoch = 2`, and `MaxQueue = 2`.
-Invariants enforce no memory release while any storage I/O or Copy Engine DMA is
-in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
+`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 1`, `MaxEpoch = 2`, and
+`MaxQueue = 2`.
+Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
+is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
 (`FailedDrainRetainsResources`), zero in-flight work when stopped
-(`StoppedHasZeroInflight`), bounded total and background hardware concurrency
-(`BoundedHardwareDepth`), exact conservation of internal bounce slots across
-in-flight I/O, queued follow-on DMA, and in-flight DMA (`BounceSlotConservation`),
-drained queues once shutdown begins (`DrainingHasEmptyQueues`), retained
-in-flight and bounce ownership after partial CUDA DMA submission faults until
-confirmed hardware drain (`FaultedDmaRetainsOwnership`), bounded unflushed
-storage SQE counts (`UnflushedIoBounded`), and suppression of host error-sentinel
-writes for faulted DMAs whose completion slot was already signaled by hardware
+(`StoppedHasZeroInflight`), bounded total, background, and D2H hardware
+concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
+slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
+(`BounceSlotConservation`), drained queues once shutdown begins
+(`DrainingHasEmptyQueues`), retained in-flight and bounce ownership after
+partial CUDA H2D or D2H submission faults until confirmed hardware drain
+(`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE counts
+(`UnflushedIoBounded`), and suppression of host error-sentinel writes for
+faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 (`HwSignaledFaultedSafe`).
 
 `async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model`
 drives production `TransferScheduler` transitions (`start`, `enqueue`,
 `cancel_epoch`, `dispatch_io`, `mark_io_flushed`, `complete_io`, `dispatch_dma`,
-`complete_dma`, `mark_dma_faulted`, `begin_drain`, `finish_drain`, `fail_drain`)
+`complete_dma`, `mark_dma_faulted`, `dispatch_d2h`, `complete_d2h`,
+`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `fail_drain`)
 across priority preemption, epoch cancellation, partial and full SQE flushes,
-unflushed-completion rejection, fused bounce-staged transfers, partial-DMA fault
-retention, hardware-signaled vs. host-signaled faulted DMA notices, and confirmed
-vs. failed drain. Its 16-integer projection carries the phase, active epoch,
-queued I/O and DMA counts, demand/background in-flight I/O and DMA counts,
-bounce-slot partition, release predicate, faulted in-flight DMA count, unflushed
-I/O count, and hardware-signaled faulted DMA count. Linux `io_uring` submission,
-CUDA Copy Engine ordering, `cuStreamWriteValue64` completion signaling, and
-pinned host memory registration require their separate CUDA integration tests.
+unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
+D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
+and confirmed vs. failed drain. Its 20-integer projection carries the phase,
+active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
+DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
+count, unflushed I/O count, hardware-signaled faulted DMA count, and queued,
+in-flight, faulted, and hardware-signaled faulted D2H counts. Linux `io_uring`
+submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
+signaling, and pinned host memory registration require their separate CUDA
+integration tests.
 
 ## Assumptions and limits
 
@@ -488,15 +493,45 @@ both acceptance and rejection, including overflow and exact boundaries. Each
 vector allocates one element before selecting its empty/single-element length;
 allocation sites are independent of the geometry cases.
 
-Four harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
-against independent `u128` arithmetic oracles over arbitrary inputs:
+Six harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
+and `async_transfer/worker.rs` against independent `u128` arithmetic oracles over
+arbitrary inputs:
 `control_layout_matches_u128_oracle` (`validate_control_layout`),
 `extent_entry_matches_u128_oracle` (`validate_extent_entry`),
 `resolve_pool_bytes_is_aligned_and_bounded` (`resolve_pool_bytes`, including
-alignment maximality), and
+alignment maximality),
 `validate_command_guarantees_bounds_and_alignment_for_all_inputs`
 (`validate_command` across all opcodes, priorities, completion slots, bounce
-sentinels, and two-entry extent slices).
+sentinels, and two-entry extent slices),
+`bounce_pool_geometry_never_exceeds_reserved_bound`
+(`bounce_pool_geometry_for_host` at `u64::MAX` host RAM), and
+`bounce_pool_geometry_for_host_never_exceeds_reserved_bound`
+(`bounce_pool_geometry_for_host` and `max_bounce_pool_bytes_for_host` across all
+`u64` extents, `u32` alignments, and `u64` host RAM sizes, including the 16 GiB
+threshold).
+
+Nine harnesses in `core/schema.rs` (`core::schema::kani_proofs`) verify checked
+sizing, 2D/3D strided-initializer arithmetic, and periodic cluster disjointness:
+
+- Full `u64` oracles: `align_up_product_matches_u128_oracle` (`align_up_product`),
+  `strided_source_matches_u128_oracle` (`validate_strided_source`),
+  `checked_strided_span_matches_u128_oracle` (`checked_strided_span`), and
+  `strided_field_matches_u128_oracle` (`validate_strided_field`).
+- 3D strided field oracles: `strided_field_3d_matches_u128_oracle` checks
+  `validate_strided_field_3d` over all `u16` counts, offsets, strides, widths,
+  and extents; `strided_field_3d_u64_bounds_match_u128_oracle` checks
+  unconstrained `u64` offsets, strides, widths, and extents for repeat counts
+  zero through four.
+- Periodic cluster collapse (`collapse_periodic_cluster`, unwind bound 4):
+  `periodic_cluster_collapse_sound` proves pairwise byte disjointness across all
+  collapsed members and repeats plus envelope containment over sorted 1..=3
+  member slices with `u16` offsets/lengths/strides, `u32` limits, and repeat
+  counts zero through three; `periodic_cluster_collapse_u64_invariants` proves
+  overflow safety, intra-period phase ordering, period containment, and exact
+  `u128` span equality across unconstrained `u64` offsets, lengths, repeat
+  counts, strides, and optional limits; and
+  `periodic_cluster_collapse_accepts_interleaved_members` checks positive
+  acceptance of a three-way interleaved cluster.
 
 Run the accompanying manifest-lookup and diagnostic test:
 

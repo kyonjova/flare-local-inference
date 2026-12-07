@@ -81,7 +81,7 @@ ignition edit CORE --output PATH [flags]      edit frontend metadata without pre
 ignition keygen --directory DIR --name NAME --namespace NAMESPACE  create a production signing key
 ignition key-password --signing-key PATH        change a signing key's passphrase
 ignition sign CORE --output PATH [flags]        sign a development core for production
-ignition combine CORE... --output PATH [flags]  combine signed cores' deployments into one core
+ignition relocate-weights CORE --weight-repo [ORG/NAME]@COMMIT --output PATH [flags]  keylessly point weights at another Hub commit or repository
 ```
 
 Every command has exactly one name. `MODEL` is a recipe alias, a Hugging Face
@@ -130,7 +130,7 @@ flare-cli/target/release/flare run CORE --gpus 0
 ```
 flare run [CORE] [flags]               serve locally, join a rank, or launch peer agents
 flare download REPOSITORY [flags]         download a prepared core
-flare inspect CORE|MODEL[@VERSION] [--tensor-parallel N] [--rank N] [--unverified] [--memory-map] [--graphs] [--frontend] [--all] [--json | --plain]
+flare inspect CORE|MODEL[@VERSION] [--tensor-parallel N] [--deployment ID] [--rank N] [--unverified] [--memory-map] [--graphs] [--frontend] [--all] [--json | --plain]
 flare doctor [--gpus N[,N...]] [--json | --plain]  check Linux PCIe TP>1 settings and DGX Spark CX7 readiness
 flare agent [--listen IP:PORT]            run this host's rank agent
 flare agent install [--join-code CODE | --accept-first] [--listen IP:PORT]
@@ -162,6 +162,12 @@ multi-host core. Each peer can run `flare run --rank N --rendezvous HOST:PORT`
 without a local core: serving bootstrap receives its required ranges over
 CX7, verifies the core and publisher trust, then joins capacity agreement.
 A supplied local peer core must have the same export identity as rank zero.
+
+`--prestaged` lets manually launched ranks use independently staged local cores,
+including on rank zero, without sibling-rank payloads or file distribution.
+Every rank must select this mode; normal signature and publisher checks apply.
+See [prestaged cores](multi-host.md#prestaged-cores) for requirements, examples,
+and `--stage-only` verification.
 
 `flare run CORE --hosts PEER1,PEER2,...` runs rank zero locally and starts
 explicitly ordered peer agents. `--hosts` excludes rank zero. Pair the peers
@@ -424,16 +430,20 @@ directory entry in the shared model cache. Listener flags apply only to
 | `--verbose` | Per-phase detail on stderr | off |
 | `--config PATH` | Configuration file | `~/.config/flare/config.toml` |
 | `--image-concurrency N` | Maximum active image requests, 1 through the concurrency limit; vision recipes declaring `VisionParameters` only | The smaller of 4 and `--max-concurrency` |
-| `--no-weights` | Export only when exact stored-data blobs are cached. `export` only. | Off |
-| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts. `export` only. | Off |
+| `--no-weights` | Export only when exact stored-data blobs are cached; rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
+| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts and is rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
 | `--publisher-key PATH` | Public publisher profile authenticating the cached weight source; repeatable. `export` only. | Embedded profiles and the local development profile |
 | `--repo-id NAMESPACE/REPOSITORY` | Hugging Face target printed with the exported entry path. Export validates the identifier; the value is not stored in the entry and does not change its cache location. `export` only. | Recipe `export_repository` when declared; otherwise no target is printed |
+| `--tp N[,N...]` | Comma-separated tensor-parallel sizes exported into one signed core sharing canonical LCM weight shards. `export` only. | Single deployment sized by `--gpus` |
+| `--fail-on-divergence` | Fail unified multi-TP export if any shared or partitioned view produces distinct SHA-256 bytes across deployments. `export` only. | Off (diverged views route per-TP) |
 | `--official-source URL` | Published repository URL under the configured publisher namespace | `[publishing] official_source` |
 
 Normal export reuses matching cached weight payloads automatically after hashing
 the live prepared weights. `--no-weights` retains that hashing and rejects cache
 misses. `--reuse-weights` instead takes the prepared weight bytes from the model's
-cached default version. The two flags are mutually exclusive. Weight loading,
+cached default version. The two flags are mutually exclusive, and neither may be
+combined with unified multi-deployment (`--tp` or recipe-declared multi-variant)
+export. Weight loading,
 tuning, compilation, and capture still run; graphs and initial state are exported
 from that preparation.
 
@@ -476,7 +486,7 @@ precedence.
 | `--prompt-logprobs` | Capture separate scored prefill graphs for raw prompt token logprobs. Available on recipes declaring `PromptLogprobsParameters`. See [the logprob contract](logprobs-design.md#prompt-scoring). Command line only. | Disabled |
 | `--speculative-method METHOD` | Select the recipe's learned proposal method from the choices declared on `SpeculationParameters.supported_methods`. Command line only. Recorded in `PreparationManifest`; native serving replays the exported graphs. | Recipe declaration |
 | `--no-mtp` | Disable multi-token speculation: load no draft model, keep no verification rows, and decode one token per step. Available on recipes declaring `SpeculationParameters`. | Speculation on |
-| `--mtp-only` | Omit MTP-disabled prefill, decode, maintenance, and mixed graphs during preparation. Retain width-one speculative rounds and vision graphs. Requires positive draft depth; rejects `--no-mtp`. The core cannot load with native `--mtp-draft-tokens 0`. | Capture both execution modes |
+| `--include-no-mtp` | Also capture MTP-disabled prefill, decode, maintenance, and mixed graphs alongside speculative graphs so `flare run --mtp-draft-tokens 0` can disable speculation at runtime. Requires positive draft depth; rejects `--no-mtp`. | Omit MTP-disabled graphs (MTP-only) |
 | `--mtp-draft-tokens N` | Most draft tokens verified in one round; see `MODEL --help` for its limit. Verification capacities cover counts from 0 through `N` within the speculative token capacity. Each complete speculative program records its actual proposal depth independently of target width and aggregate rows. Prefix selection uses measured complete-program cost and completed acceptance or confidence. Zero retains draft state with width-one execution; `--no-mtp` excludes draft weights and state. | Recipe declaration |
 | `--speculative-token-capacity N` | Maximum physical target-token rows in wider speculative graphs; width one covers every request bucket. Applies to every recipe declaring `SpeculationParameters`. Command line only. | Recipe declaration (or derived from concurrency and draft depth when omitted) |
 | `--speculative-graph-budget N` | Maximum packed round graphs to capture, independently of physical target-token rows. Excludes mandatory width-one and ordinary graphs; requires packed learned speculation at positive draft depth. Must cover both physical-row endpoints for every eligible request bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 with 128 target rows, or 20 at concurrency 64). Command line only. | Recipe declaration (64 for packed recipes) |
@@ -547,9 +557,9 @@ are mutually exclusive and require a packed adaptive catalog.
 A catalog containing only combined packed rounds and width-one continuations
 allows a runtime row budget below the selected padded batch capacity. Batches
 without a retained combined round use their width-one graphs. For the default DeepSeek V4.1 catalog (concurrency 32, 128 target rows, and 64
-packed graphs across the nine request buckets 1, 2, 4, 6, 8, 12, 16, 24, and 32),
+packed graphs across the seven request buckets 1, 2, 4, 6, 8, 16, and 32),
 a maximum budget of eight retains every captured combined capacity at or below
-eight across batches 1, 2, 4, and 6, while batches 8, 12, 16, 24, and 32 retain
+eight across batches 1, 2, 4, and 6, while batches 8, 16, and 32 retain
 width-one execution. An exact budget of four retains batches 1 and 2 at four
 rows each, while batches 4 through 32 retain width-one execution. At least one
 combined round must remain, and an uncaptured exact capacity fails selection.
@@ -759,8 +769,8 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
-| `--pool-vram-memory LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
-| `--pool-ram-memory LIMIT` | Per-rank ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers`: nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
+| `--pool-vram LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
+| `--pool-ram LIMIT` | Per-host ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers` (divided evenly across local discrete ranks): nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
@@ -984,6 +994,7 @@ Both commands accept these download options:
 | `--token-file PATH` | File containing a Hub access token (must exist and be non-empty when passed) | `HF_TOKEN`, then `$HF_TOKEN_PATH` / `$HF_HOME/token` / `~/.cache/huggingface/token` when present, otherwise unauthenticated |
 | `--offline` | Resolve prepared cores only from the Flare model cache and skip the remote publisher identity check; make no network requests. Accepted with a local core path | Off |
 | `--tensor-parallel N[,N...]` | Tensor-parallel deployments of the repository's core to install | The selected GPU count, or the core's sole deployment when neither `--tensor-parallel` nor `--gpus` is given |
+| `--rank N` | Fetch only rank `N`'s payload closure for a single `--tensor-parallel` deployment (payload-format cores only; rejected when multiple `--tensor-parallel` sizes are selected or `N >= tensor_parallel`). Single-rank downloads do not update the default `refs/<model>` selection | All ranks of the selected deployment |
 | `--core-cache PATH` | Flare prepared-model cache directory | `paths.core_cache`, otherwise `~/.cache/flare/cores` |
 
 Online acquisition uses the shared Hugging Face transport tree described under
@@ -992,9 +1003,10 @@ deployments in the Flare model cache. Repository snapshots are hardlinks into th
 shared blob store, so resolved core files are directly readable and identical
 bytes are stored once. The returned core is a leased Flare cache entry.
 
-For payload-format cores with an unknown signing key, `flare run` and
+For payload-format or legacy cores with an unknown signing key, `flare run` and
 `flare download` fetch `publisher.json` from the resolved repository commit and
-verify the signed catalog before requesting import. The terminal disclosure shows
+verify the signed metadata (payload-core catalog or legacy signed envelope)
+before downloading companion files and requesting import. The terminal disclosure shows
 the fingerprint, namespace, profile URL, publisher identity status, and license.
 Type the exact namespace to import the public profile and resume acquisition. Empty or mismatched
 input cancels import. Unattended acquisition requires an explicit public profile
@@ -1018,7 +1030,7 @@ repository share disk storage. Concurrent Flare downloads serialize the content
 lookup and transfer on the content's lock file to preserve that sharing.
 
 Dependency files with distinct content identities download concurrently across up
-to eight file workers, ordered largest first, and paths that share one planned
+to eight file workers (four on hosts with less than 16 GiB of total RAM), ordered largest first, and paths that share one planned
 ETag link to the completed blob without redundant transfers. Transfers negotiate
 HTTP/2 over TLS (falling back to HTTP/1.1 when the server does not offer `h2`),
 striped across 32 independent connection pools. Transfers resume a
@@ -1291,17 +1303,16 @@ See [core snapshots](#core-snapshots).
 model preparation or GPU access. See [production signing](signing.md) for key
 custody, commands, and core promotion.
 
-`ignition combine CORE... --output DIR` writes one signed directory-form core
-that keeps every deployment of the listed payload-format cores, such as the
-tensor-parallel sizes of one model. It signs with `--signing-key`,
-`--namespace`, and `--official-source`, each defaulting to its `[publishing]`
-value; all three are required, and the local development key is not used. The
-sources must already be signed under that namespace, so development cores are
-promoted with `ignition sign` first. `--publisher-keys PATH` adds public profiles
-that authenticate the sources and is repeatable. Sources must agree on model,
-hardware, and publisher identity, frontend settings, sampling defaults, and
-preparation inputs other than tensor-parallel size and capacities. Combining
-needs no model preparation or GPU access, and `--output` must not exist.
+`ignition relocate-weights CORE --weight-repo [ORG/NAME]@COMMIT --output DIR [--prefix PREFIX]`
+rewrites only unsigned `flare.locations` in a directory-form payload core so
+companion files under `PREFIX` (default `weights/`) reference a pinned 40-character
+lowercase commit SHA in the same repository (`@COMMIT`) or another Hugging Face
+repository (`ORG/NAME@COMMIT`). Signed `CoreBody`, `DeploymentBody`, and `RankBody`
+bytes and Ed25519 signatures remain unchanged, no signing key is required, and
+relocated companion files are omitted from `DIR`. On acquisition, Flare downloads
+referenced companions from the target repository and commit, verifies every byte
+against its signed `PayloadDescriptor.id` SHA-256, and clears the external hint in
+the installed offline cache entry.
 
 With no publishing identity configured, Ignition creates and reuses
 `development-signing-key.pem` beside its configuration file, with owner-only
@@ -1417,7 +1428,7 @@ max_concurrency = 4
 [memory]
 reserve = "0"                     # GPU memory left for processes started later.
 # pool_vram = ""                  # Per-GPU ceiling for Capacity::DEVICE_POOL allocations (0, 12G, -8G, 0.25).
-# pool_ram = ""                   # Per-rank ceiling for pinned AsyncTransfer host pools (0, 32G, -16G, 0.5).
+# pool_ram = ""                   # Per-host ceiling for pinned AsyncTransfer host pools, divided across local discrete ranks (0, 32G, -16G, 0.5).
 
 [prefix_cache]
 memory = ""                      # Warm checkpoints and CPU inputs; empty or 0: no warm tier. Intake is additional.
@@ -1630,6 +1641,11 @@ absolute paths and paths prefixed with `./` or `../` are always treated as paths
 Print a compact model summary: identity and publisher verification, architecture,
 served names, context and execution capacities, cache history kinds, speculation,
 sampling defaults and request ranges, and per-rank fixed memory and graph counts.
+When any selected rank declares runtime-sized device pools, asynchronous transfer
+channels, external extent tables, startup tuning graphs, or persistent worker
+graphs, the summary also prints a `Dynamic pools & transfers` section describing
+them (labeled `(per rank)` when all selected ranks match, or per rank when they
+differ).
 
 The command verifies the signed index using embedded publisher profiles, profiles
 provided with `--publisher-keys` (development cores default to
@@ -1640,12 +1656,16 @@ weights, decodes no executables, initializes no GPU, and requests no license
 acceptance. Verification uses no network access. `--rank N` selects one rank of a
 multi-host core, including a copy holding only that rank's payloads.
 
-A payload core may contain several tensor-parallel deployments.
-`--tensor-parallel N` selects one by its authenticated prepared size. With no
-selector, a single-deployment core selects its one deployment and a core with
-several deployments fails with the available sizes. An absent size lists the
-available sizes; a duplicated size fails rather than choosing one. `--rank`
-selects a rank within the chosen deployment.
+A payload core may contain several deployments, including multiple deployments
+with the same tensor-parallel size and distinct structural capabilities (such as
+fixed residency alongside a runtime-sized `DEVICE_POOL` / `ExternalExtentTable`
+deployment). `--deployment ID` selects one deployment directly by its signed
+`deployment_id`, and `--tensor-parallel N` selects by prepared rank count when
+unique for that size. With no selector, a single-deployment core selects its one
+deployment and a multi-deployment core fails listing the available deployment IDs
+and sizes. `--rank` selects a rank within the chosen deployment.
+`flare run` does not accept `--deployment`; it chooses among same-TP deployments
+automatically from hardware memory and serving flags.
 
 Detail flags are additive:
 
@@ -1658,9 +1678,12 @@ Detail flags are additive:
 
 `--json` changes the format of the selected sections. With no detail flags it
 prints the summary, excluding graph catalogs, allocation maps, frontend details,
-and the full contract. Byte counts and addresses remain exact integers; absent
-optional values remain null, and explicit zeroes are preserved. Cores contain
-prepared serving metadata rather than the checkpoint's raw model configuration.
+and the full contract. Each rank entry always includes `device_pools`,
+`async_transfers`, `tuning_graphs`, and `persistent_workers` arrays (plus
+`external_extents` for payload-format cores), empty when unused. Byte counts and
+addresses remain exact integers; absent optional values remain null, and explicit
+zeroes are preserved. Cores contain prepared serving metadata rather than the
+checkpoint's raw model configuration.
 
 Text uses aligned values and tables inside light single-line boxes, with cyan
 section labels and muted field labels on a terminal. A compact five-line outlined
@@ -1681,7 +1704,11 @@ publisher key, verifying signatures, or opening companion files. Output explicit
 labels this mode unverified. It accepts the same section flags, JSON output, rank
 selection, and tensor-parallel selection. The latter filters the decoded catalog
 to the selected deployment and reports `selected_tensor_parallel` and the filtered
-`rank_count`; a missing or duplicated size is an error. `--publisher-keys` and
+`rank_count`; a missing or duplicated size is an error. For payload-format cores,
+`--unverified` plain text also prints per-rank `Dynamic pools & transfers`
+sections when a rank declares device pools, asynchronous transfers, external
+extents, tuning graphs, or persistent workers, and `--unverified --json` includes
+those per-rank arrays unconditionally. `--publisher-keys` and
 `--trust-store` cannot be combined with it. Inspection accepts payload format version 2, including compressed executable
 resources, and logical-resource containers whose signed `ProtectedIndex`
 envelope has format 4 or 6.
@@ -1829,12 +1856,42 @@ local sources use absolute checkpoint directories and the revision `local`.
 3. Anything else is an alias.
 
 Any other directory or repository is served by the recipe whose architecture
-its `config.json` names. For a repository, Flare reads `config.json` and the
-safetensors index from the hub without downloading tensors; without
-`@revision` it uses the repository's current commit and reports it. The
-estimate sizes weights from that index and the recipe's placement. The
-recipe's canonical model name remains the serving alias. An
-architecture no recipe supports, or an alias no recipe declares, is a usage
+its `config.json` names. When active recipes declare overlay checkpoints—packaging
+sidecar files alongside carrier safetensors via `CheckpointOverlay`—local
+directories check declared overlay manifests after MXFP4-CSF `manifest.json`
+containers (which take precedence). For remote repositories, declared overlay
+repositories at non-pinned revisions check their declared overlay manifest
+filenames first and match parsed manifests against every declared overlay
+sharing that filename; undeclared repositories read root `config.json` and
+`model.safetensors.index.json` first and check declared overlay manifests only
+when root metadata is absent, matches an architecture whose recipes declare
+overlays, or names an architecture no plain recipe supports, so supported plain
+architectures perform no extra Hub requests. Missing repositories or revisions fail immediately without additional
+overlay probes, and when an unpinned or mutable Hub revision resolves its first
+downloaded metadata file to a 40-hex snapshot commit hash, subsequent metadata
+downloads in the same resolution pin to that commit so manifest and carrier
+metadata always come from one commit. A directory or repository matching a
+declared overlay manifest (`overlay.manifest` with `schema == overlay.schema`
+and a nonempty `files` list of canonical relative paths with positive byte
+sizes) reads `config.json` and the carrier safetensors index from
+`overlay.assets_subdir` (or the checkpoint root when empty), sizes stored bytes
+as carrier payload plus manifest-declared `files` bytes, passes that carrier
+metadata directory (`overlay.assets_subdir` when nonempty, matching MXFP4-CSF's
+`metadata/`, not the overlay root holding `overlay.manifest`) to
+`Recipe.inspect_replacement(metadata_dir, replacement)`, and matches checkpoints
+declaring that overlay. Matching multiple overlay specifications with
+conflicting `assets_subdir` values, omitting `files`, or declaring a matching
+overlay schema without carrier metadata under `assets_subdir` is a usage error.
+Pre-download verification of a remote overlay checkpoint checks any present
+overlay manifest and carrier index metadata without requiring not-yet-downloaded
+shards or sidecars; local directories, overlay cache checks, and post-download
+verification require every required file, every manifest-declared file at its
+declared byte size, and every non-empty carrier shard. For a repository, Flare
+reads the metadata files from the hub without downloading tensors; without
+`@revision` it uses the repository's current commit and reports it. The estimate
+sizes weights from that index (plus manifest-declared overlay files) and the
+recipe's placement. The recipe's canonical model name remains the serving alias.
+An architecture no recipe supports, or an alias no recipe declares, is a usage
 error listing the supported aliases; a repository the hub cannot provide is a
 fetch error.
 
@@ -1874,6 +1931,18 @@ Every recipe declares:
   the draft model's share of weights and pages, and its costs with speculation
   disabled;
 - image limits;
+- per checkpoint, optionally, a declarative `CheckpointOverlay(manifest, schema,
+  assets_subdir, required_files)` when the checkpoint packages sidecar payloads
+  at the root beside carrier safetensors and frontend assets; every overlay
+  manifest declares a nonempty `files` list of canonical relative paths and
+  positive byte sizes so core Ignition validates the manifest schema, required
+  root-relative paths, declared file sizes, and carrier safetensors shards,
+  passes the checkpoint root to preparation so recipes can load sidecars,
+  provides `read_overlay_manifest` for speculative probing, and exposes
+  fail-closed carrier/frontend asset lookup through
+  `ResolvedModel.assets(hub_cache)`, `checkpoint_assets_root`, and
+  `prepare_frontend(..., overlay=...)` while keeping format-specific manifest
+  validation in the recipe;
 - per checkpoint, optionally, the bytes of weights one decode step reads for
   one request across every rank, dense weights plus the experts one token
   activates at their stored precision, which the serving contract records as
@@ -1886,7 +1955,19 @@ cannot honor the settings reports a capacity error in the section 6 form.
 ### Experimental RoCE ring configuration
 
 `ignition export` and `ignition debug-serve` accept `--roce-ring` or `--roce-chain` with `--ranks N`;
-`flare run` and `flare orbit run` accept it with a multi-host core. Rank
+`flare run`, `flare orbit run`, and `flare orbit push` accept `--roce-ring` or `--roce-chain`
+(mutually exclusive) with an optional `--roce-proxy` modifier for multi-host cores; `flare run`
+also accepts `--roce-hairpin` (mutually exclusive with `--roce-proxy`) as the explicit form of
+the hardware-hairpin default so Orbit agents can fail fast against pre-hairpin executables. Both
+`--roce-ring` and `--roce-chain` default to hardware-hairpin routing (`Shape::HairpinRing` /
+`Shape::HairpinChain`), opening direct all-to-all RoCEv2 queue pairs over a switchless physical
+ring or open chain configured with ConnectX-7 NIC-level hardware hairpin (`skip_sw` `in_hw`),
+without native CPU proxy relaying, while keeping neighbor-relayed TCP paths for core distribution.
+Hardware-hairpin serving accepts 2..4 ranks; Orbit and `flare run --hosts` reject 5..16-rank
+hairpin serving groups before saving or staging them, while retaining 5..16-rank CPU-proxy serving
+and TCP-only staging. Combining `--roce-ring` or `--roce-chain` with `--roce-proxy` selects the
+host CPU proxy relay (`Shape::Ring` / `Shape::Chain`) for rings or chains without NIC hardware
+hairpin configured. Rank
 order defines the ring, including the cluster's node order when agents launch
 ranks. The transport accepts 2..16
 ranks, while recipe validation retains each model's supported TP sizes. This

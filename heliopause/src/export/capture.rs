@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
@@ -1425,6 +1426,36 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn strided_initializer_destination_ranges(
+    strided_initializers: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    for init in strided_initializers {
+        if init.record_count == 0 {
+            return Err(invalid("strided_initializers record_count must be positive"));
+        }
+        for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided_initializers field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided_initializers field inner span overflow"))?;
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(inner_dst_span))
+                .ok_or_else(|| invalid("strided_initializers field span overflow"))?;
+            ranges.push((field.address, span));
+        }
+    }
+    Ok(ranges)
+}
+
 fn prepare_allocations(
     cuda: &Cuda,
     request: &CaptureRequest,
@@ -1512,7 +1543,11 @@ fn prepare_allocations(
             }
         })
         .collect();
-    let zero = storage_ranges(&request.zero_ranges)?;
+    let mut zero_inputs = request.zero_ranges.clone();
+    zero_inputs.extend(strided_initializer_destination_ranges(
+        &request.strided_initializers,
+    )?);
+    let zero = storage_ranges(&zero_inputs)?;
     for allocation in &mut allocations {
         without_zero_ranges(allocation, &zero);
     }
@@ -1918,7 +1953,8 @@ fn pass_one_skip_numeric(
     // Declared captures with a cache persist only semantic objects; the scan
     // validates reachability outside numeric ranges and records sparse spans,
     // while owner bytes are downloaded once through the live downloader later.
-    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
+    let cache_scan = request.weight_payload.is_some()
+        && (request.options.cache.is_some() || request.options.lcm_atom_dir.is_some());
     let skip_numeric = if cache_scan {
         merge_ranges(request.numeric.clone())
     } else {
@@ -2213,7 +2249,9 @@ fn resolve_weight_payload(
     let Some(declaration) = request.weight_payload.clone() else {
         return Ok(None);
     };
-    let declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let mut declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let strided_ranges = strided_initializer_destination_ranges(&request.strided_initializers)?;
+    weight_payload::exclude_covered_views(&mut declaration.views, &strided_ranges)?;
     let allocations = weight_allocations(all_allocations);
     if allocations.is_empty() {
         return Err(invalid(
@@ -2234,8 +2272,12 @@ fn resolve_weight_payload(
         })
         .collect();
     let retained_allocations = weight_allocations(&output.allocations);
-    let retained = retained_allocations.iter().map(|a| a.name.as_str()).collect();
+    let retained_names: BTreeSet<&str> = retained_allocations
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
     let mut zero_ranges = request.zero_ranges.clone();
+    zero_ranges.extend_from_slice(&strided_ranges);
     for allocation in &output.allocations {
         if allocation.initialize == "zero"
             && allocation.memory != "peer"
@@ -2246,10 +2288,12 @@ fn resolve_weight_payload(
             zero_ranges.push((allocation.address, allocation.nbytes));
         }
     }
-    let catalog = weight_payload::extract_retained(
-        &declaration.into_request(allocations, zero_ranges),
-        &retained,
-    )?;
+    let weight_request = declaration.into_request(allocations, zero_ranges);
+    let catalog = weight_payload::extract_retained(&weight_request, &retained_names)?;
+    if request.options.lcm_atom_dir.is_some() && request.options.reuse_weights.is_some() {
+        return Err(invalid("lcm_atom_dir cannot be combined with reuse_weights"));
+    }
+    let lcm_atom_dir = request.options.lcm_atom_dir.clone();
     let root = match request.options.cache.as_ref() {
         Some(cache) => Some(helios_core::core::cache::Root::open(cache)?),
         None => None,
@@ -2271,11 +2315,12 @@ fn resolve_weight_payload(
     let reused = request.options.reuse_weights.as_ref().map(|source| source.groups(
         request, output, &catalog, &WeightPayloadSources { views: views.clone(), ..Default::default() },
     )).transpose()?;
+    let skip_groups = reused.is_some() || lcm_atom_dir.is_some();
     let mut payloads: Vec<(bool, String, weight_payload::StorageClass, &[weight_payload::PayloadSpan])> =
         catalog
             .groups
             .iter()
-            .filter(|_| reused.is_none())
+            .filter(|_| !skip_groups)
             .map(|group| (true, group.name.clone(), group.storage, group.spans.as_slice()))
             .chain(std::iter::once((
                 false,
@@ -2339,6 +2384,10 @@ fn resolve_weight_payload(
             ));
             continue;
         }
+        let mut download = device_reader
+            .as_deref_mut()
+            .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+            .transpose()?;
         let file = format!("weight-{}.bin", resolved.len());
         let path = stage.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -2346,8 +2395,9 @@ fn resolve_weight_payload(
         let mut mapped = Vec::new();
         weight_payload::for_each_owner_block(
             spans,
-            &mut |allocation, destination, buffer| {
-                reader.read_into(allocation, destination, buffer)
+            &mut |allocation, destination, buffer| match download.as_mut() {
+                Some(download) => download.read_into(allocation, destination, buffer),
+                None => reader.read_into(allocation, destination, buffer),
             },
             &mut |span, offset, block| {
                 writer.write_all(block)?;
@@ -2408,6 +2458,45 @@ fn resolve_weight_payload(
         ));
     }
 
+    let lcm_atoms = if let Some(atom_dir) = lcm_atom_dir.as_deref() {
+        super::lcm_atoms::extract_atoms(
+            atom_dir,
+            &weight_request.views,
+            &weight_request.allocations,
+            &retained_names,
+            &mut |allocation_name, destination, buffer| match device_reader.as_deref_mut() {
+                Some(downloader) => {
+                    let allocation = device_allocations
+                        .iter()
+                        .find(|a| a.name == allocation_name)
+                        .ok_or_else(|| invalid("LCM atom read requires a retained allocation"))?;
+                    let whole = [(0, allocation.nbytes)];
+                    let ranges = if allocation.initialize == "zero" {
+                        &[][..]
+                    } else {
+                        allocation.snapshot_spans.as_deref().unwrap_or(&whole)
+                    };
+                    copy_recorded_ranges(
+                        ranges,
+                        allocation.nbytes,
+                        destination,
+                        buffer,
+                        |offset, output| {
+                            downloader.read(
+                                allocation.address + offset,
+                                &allocation.memory,
+                                output,
+                            )
+                        },
+                    )
+                }
+                None => reader.read_into(allocation_name, destination, buffer),
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+
     let mut groups = Vec::new();
     let mut initial_state = None;
     for (is_weight, name, storage, spans, payload_id, nbytes) in resolved {
@@ -2444,10 +2533,16 @@ fn resolve_weight_payload(
         })
         .unwrap_or(remote_cached);
     let sources = WeightPayloadSources {
-        cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
+        cached,
+        engram: output
+            .weight_payload
+            .as_ref()
+            .and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
         initial_state,
         views,
+        lcm_atom_dir,
+        lcm_atoms,
     };
     Ok(Some(sources))
 }
@@ -2927,6 +3022,119 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
+fn resolve_strided_initializers(
+    allocations: &[Allocation],
+    inputs: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<super::ResolvedStridedInitializer>> {
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for init in inputs {
+        let file_nbytes = fs::metadata(&init.source_path)
+            .map_err(|e| {
+                invalid(format!(
+                    "strided initializer source {}: {e}",
+                    init.source_path.display()
+                ))
+            })?
+            .len();
+        let avail = file_nbytes.checked_sub(init.source_offset).ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source_offset {} exceeds file length {file_nbytes}",
+                init.source_offset
+            ))
+        })?;
+        helios_core::core::schema::validate_strided_source(
+            init.record_stride,
+            init.record_count,
+            avail,
+        )
+        .ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source {} geometry exceeds file length {file_nbytes}",
+                init.source_path.display()
+            ))
+        })?;
+        if init.fields.is_empty() {
+            return Err(invalid("strided initializer requires at least one field"));
+        }
+        if let Some(name) = init.payload_name.as_deref().filter(|s| !s.is_empty()) {
+            super::core::safe_relative_stem(name)?;
+        }
+        let mut fields = Vec::with_capacity(init.fields.len());
+        for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(inner_dst_span))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
+            let owner = allocations
+                .iter()
+                .find(|a| {
+                    field.address >= a.address
+                        && field
+                            .address
+                            .checked_add(span)
+                            .is_some_and(|end| end <= a.address + a.nbytes)
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "strided initializer address 0x{:x} (+{span}) lies outside captured allocations",
+                        field.address
+                    ))
+                })?;
+            if owner.sizing.is_some() || owner.memory == "peer" {
+                return Err(invalid(
+                    "strided initializer cannot target runtime-sized or peer allocations",
+                ));
+            }
+            let destination_offset = field.address - owner.address;
+            helios_core::core::schema::validate_strided_field_3d(
+                init.record_stride,
+                init.record_count,
+                destination_offset,
+                field.destination_stride,
+                field.source_offset,
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+                owner.nbytes,
+            )
+            .ok_or_else(|| {
+                invalid("strided initializer field geometry violates allocation or record bounds")
+            })?;
+            fields.push(super::ResolvedStridedField {
+                allocation: owner.name.clone(),
+                destination_offset,
+                destination_stride: field.destination_stride,
+                source_offset: field.source_offset,
+                nbytes: field.nbytes,
+                inner_count: field.inner_count,
+                inner_source_stride: field.inner_source_stride,
+                inner_destination_stride: field.inner_destination_stride,
+            });
+        }
+        resolved.push(super::ResolvedStridedInitializer {
+            source_path: init.source_path.clone(),
+            source_offset: init.source_offset,
+            record_stride: init.record_stride,
+            record_count: init.record_count,
+            fields,
+            payload_name: init.payload_name.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
 fn validate_external_extents(
     execution: &wire::Execution,
     external_extents: &[super::ExternalExtentInput],
@@ -2956,6 +3164,19 @@ fn validate_external_extents(
                 "external_extents channel {:?} requires at least one segment",
                 ext.channel
             )));
+        }
+        if !ext.segment_names.is_empty() && ext.segment_names.len() != ext.segments.len() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} segment_names length {} differs from segments length {}",
+                ext.channel,
+                ext.segment_names.len(),
+                ext.segments.len(),
+            )));
+        }
+        for name in &ext.segment_names {
+            if !name.is_empty() {
+                super::core::safe_relative_stem(name)?;
+            }
         }
         let align = u64::from(channel.alignment);
         if align < min_align || !align.is_power_of_two() {
@@ -3008,6 +3229,156 @@ fn validate_external_extents(
             channel.alignment,
         )
         .map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn next_unique_module_name(
+    modules: &BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> String {
+    loop {
+        let name = format!("module-{}", *next_module_index);
+        *next_module_index += 1;
+        if !modules.contains_key(&name) {
+            return name;
+        }
+    }
+}
+
+fn register_discovered_module<F>(
+    handle: usize,
+    load_image: F,
+    module_names: &mut HashMap<usize, String>,
+    discovered_modules: &mut Vec<String>,
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> ExportResult<String>
+where
+    F: FnOnce() -> ExportResult<Arc<[u8]>>,
+{
+    if let Some(existing) = module_names.get(&handle) {
+        return Ok(existing.clone());
+    }
+    let image = load_image()?;
+    let name = next_unique_module_name(modules, next_module_index);
+    module_names.insert(handle, name.clone());
+    discovered_modules.push(name.clone());
+    modules.insert(name.clone(), image);
+    Ok(name)
+}
+
+/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
+/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
+/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
+/// remain sticky on the shared `CUfunction` handle.
+fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
+    let mut sticky: Vec<(i32, i32)> = attributes
+        .iter()
+        .filter(|attr| attr.id != 8)
+        .map(|attr| (attr.id, attr.value))
+        .collect();
+    sticky.sort_unstable();
+    sticky
+}
+
+/// Deduplicate auto-discovered cubin modules that declare no `.nv.global*` or
+/// `.nv.constant*` symbols (`cubin::global_symbols`) when their ELF bytes match and
+/// every shared symbol agrees on sticky load-time `CUfunction` attributes (`id != 8`,
+/// i.e. `[9, 14, 15]`). Modules declaring `.nv.global*` or `.nv.constant*` symbols keep
+/// distinct entries to preserve per-instance addresses and initializers; modules whose
+/// shared symbols diverge on sticky attributes stay separate so sequential
+/// `cuFuncSetAttribute` calls at load time cannot overwrite each other.
+fn deduplicate_discovered_modules(
+    discovered: &[String],
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    kernels: &mut [Kernel],
+    functions: &mut [wire::Function],
+) -> ExportResult<()> {
+    struct CanonicalModule {
+        name: String,
+        image: Arc<[u8]>,
+        symbol_attrs: HashMap<String, Vec<(i32, i32)>>,
+    }
+
+    let mut module_symbols: HashMap<&str, HashMap<String, Vec<(i32, i32)>>> = HashMap::new();
+    let mut self_conflicting: HashSet<&str> = HashSet::new();
+    for function in functions.iter() {
+        let attrs = sticky_function_attributes(&function.attributes);
+        let entry = module_symbols.entry(function.module.as_str()).or_default();
+        if let Some(existing) = entry.get(&function.symbol) {
+            if existing != &attrs {
+                self_conflicting.insert(function.module.as_str());
+            }
+        } else {
+            entry.insert(function.symbol.clone(), attrs);
+        }
+    }
+
+    let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
+    let mut remap: HashMap<String, String> = HashMap::new();
+
+    for name in discovered {
+        if self_conflicting.contains(name.as_str()) {
+            continue;
+        }
+        let Some(image) = modules.get(name) else {
+            continue;
+        };
+        let has_globals = if image.starts_with(b"\x7fELF") {
+            !cubin::global_symbols(image)?.is_empty()
+        } else {
+            true
+        };
+        if has_globals {
+            continue;
+        }
+        let symbols = module_symbols.get(name.as_str());
+        let digest: [u8; 32] = Sha256::digest(image).into();
+        let buckets = by_digest.entry(digest).or_default();
+        if let Some(target) = buckets.iter_mut().find(|candidate| {
+            candidate.image.as_ref() == image.as_ref()
+                && symbols.is_none_or(|syms| {
+                    syms.iter().all(|(symbol, attrs)| {
+                        candidate
+                            .symbol_attrs
+                            .get(symbol)
+                            .is_none_or(|existing| existing == attrs)
+                    })
+                })
+        }) {
+            if let Some(syms) = symbols {
+                for (symbol, attrs) in syms {
+                    target
+                        .symbol_attrs
+                        .entry(symbol.clone())
+                        .or_insert_with(|| attrs.clone());
+                }
+            }
+            remap.insert(name.clone(), target.name.clone());
+        } else {
+            buckets.push(CanonicalModule {
+                name: name.clone(),
+                image: Arc::clone(image),
+                symbol_attrs: symbols.cloned().unwrap_or_default(),
+            });
+        }
+    }
+
+    if !remap.is_empty() {
+        for old in remap.keys() {
+            modules.remove(old);
+        }
+        for kernel in kernels.iter_mut() {
+            if let Some(target) = remap.get(&kernel.module) {
+                kernel.module = target.clone();
+            }
+        }
+        for function in functions.iter_mut() {
+            if let Some(target) = remap.get(&function.module) {
+                function.module = target.clone();
+            }
+        }
     }
     Ok(())
 }
@@ -3142,7 +3513,9 @@ pub(crate) fn capture_rank(
             modules.insert(kernel.module.clone(), recorder.image_for(kernel.function)?);
         }
     }
-    let mut module_names = HashMap::new();
+    let mut module_names: HashMap<usize, String> = HashMap::new();
+    let mut discovered_modules: Vec<String> = Vec::new();
+    let mut next_module_index = 0usize;
     let mut indices: HashMap<_, _> = kernels
         .iter()
         .enumerate()
@@ -3182,14 +3555,14 @@ pub(crate) fn capture_rank(
                 &mut module,
                 function as Handle
             )?;
-            let count = module_names.len();
-            let name = module_names
-                .entry(module as usize)
-                .or_insert_with(|| format!("module-{count}"))
-                .clone();
-            if !modules.contains_key(&name) {
-                modules.insert(name.clone(), recorder.image_for(function)?);
-            }
+            let name = register_discovered_module(
+                module as usize,
+                || recorder.image_for(function),
+                &mut module_names,
+                &mut discovered_modules,
+                &mut modules,
+                &mut next_module_index,
+            )?;
             let arguments = function_layout(&cuda, function)?
                 .iter()
                 .map(|&(_, size)| Argument {
@@ -3298,6 +3671,12 @@ pub(crate) fn capture_rank(
         });
         layouts.push(layout);
     }
+    deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut modules,
+        &mut kernels,
+        &mut functions,
+    )?;
     inspect_phase.finish(format!(
         "{} functions, {} modules",
         kernels.len(),
@@ -3362,9 +3741,16 @@ pub(crate) fn capture_rank(
         weight_payload: None,
         hardware: None,
         external_extents: vec![],
+        strided_initializers: vec![],
+        deployment_id: request.deployment_id.clone(),
         payload_leases: Default::default(),
     };
     let mut roots = request.roots.clone();
+    for init in &request.strided_initializers {
+        for field in &init.fields {
+            roots.push(reference(&allocations, field.address, 1)?.allocation);
+        }
+    }
     roots.extend(
         allocations
             .iter()
@@ -3684,6 +4070,10 @@ pub(crate) fn capture_rank(
             Ok(())
         },
     )?;
+    if !request.strided_initializers.is_empty() {
+        output.strided_initializers =
+            resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
+    }
     downloader.drain()?;
     cuda.synchronize()?;
     storage_phase.finish(format!("{scanned} bytes scanned, {} bytes downloaded, {stored_bytes} bytes stored; {} allocations omitted", downloader.downloaded - storage_download_start + committed_downloads, allocations.len() - output.allocations.len()));
@@ -3913,6 +4303,8 @@ mod tests {
             staging: Some(directory.join("stage")),
             weight_payload: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         };
         fs::create_dir_all(directory.join("stage"))?;
         Ok((request, output))
@@ -5590,6 +5982,7 @@ mod tests {
             channel: "experts".into(),
             directory: dir_path.clone(),
             segments: vec![seg_path.clone()],
+            segment_names: vec![],
         }];
 
         // 4 KiB matches core container alignment and passes validation.
@@ -5614,6 +6007,7 @@ mod tests {
             channel: "experts".into(),
             directory: empty_dir_path,
             segments: vec![seg_path],
+            segment_names: vec![],
         }];
         let err = validate_external_extents(&make_exec(4096), &empty_input)
             .unwrap_err()
@@ -5663,6 +6057,347 @@ mod tests {
         assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
         assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
         assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_discovered_modules_guards_globals_constants_and_sticky_attributes()
+    -> ExportResult<()> {
+        fn minimal_cubin(symbol_section: Option<&[u8]>, extra_byte: u8) -> Arc<[u8]> {
+            let mut shstrtab = vec![0u8];
+            let off_shstr = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let off_str = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".strtab\0");
+            let off_sym = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".symtab\0");
+            let off_glob = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".nv.global"));
+            shstrtab.push(0);
+
+            let mut strtab = vec![0u8];
+            let off_gname = strtab.len() as u32;
+            strtab.extend_from_slice(b"my_global\0");
+            strtab.push(extra_byte);
+            strtab.push(0);
+
+            let mut symtab = vec![0u8; 24];
+            if symbol_section.is_some() {
+                let mut sym = [0u8; 24];
+                sym[0..4].copy_from_slice(&off_gname.to_le_bytes());
+                sym[4] = (1u8 << 4) | 1u8;
+                sym[6..8].copy_from_slice(&4u16.to_le_bytes());
+                sym[16..24].copy_from_slice(&4u64.to_le_bytes());
+                symtab.extend_from_slice(&sym);
+            }
+            let glob_data = [0u8; 4];
+
+            let mut img = vec![0u8; 64];
+            img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+            img[16..18].copy_from_slice(&2u16.to_le_bytes());
+            img[18..20].copy_from_slice(&190u16.to_le_bytes());
+
+            let shstr_off = img.len();
+            img.extend_from_slice(&shstrtab);
+            let str_off = img.len();
+            img.extend_from_slice(&strtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let sym_off = img.len();
+            img.extend_from_slice(&symtab);
+            let glob_off = img.len();
+            img.extend_from_slice(&glob_data);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let shoff = img.len();
+
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstrtab.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_glob, 1, 0x3, glob_off, glob_data.len(), 0, 0);
+
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&5u16.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        fn attrs(dyn_smem: i32, carveout: i32, non_portable: i32, cluster_pref: i32) -> Vec<wire::FunctionAttribute> {
+            vec![
+                wire::FunctionAttribute { id: 8, value: dyn_smem },
+                wire::FunctionAttribute { id: 9, value: carveout },
+                wire::FunctionAttribute { id: 14, value: non_portable },
+                wire::FunctionAttribute { id: 15, value: cluster_pref },
+            ]
+        }
+
+        let cubin_a = minimal_cubin(None, b'A');
+        let cubin_b = minimal_cubin(None, b'B');
+        let cubin_glob = minimal_cubin(Some(b".nv.global"), b'G');
+        let cubin_const = minimal_cubin(Some(b".nv.constant0"), b'C');
+
+        let mut module_names = HashMap::new();
+        let mut discovered = Vec::new();
+        let mut modules = BTreeMap::new();
+        // Pre-existing explicit module collides with module-0 and must remain untouched.
+        modules.insert("module-0".into(), Arc::clone(&cubin_a));
+        let mut next_idx = 0usize;
+
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |handle: usize,
+                       image: &Arc<[u8]>,
+                       symbol: &str,
+                       attributes: Vec<wire::FunctionAttribute>|
+         -> ExportResult<usize> {
+            let name = register_discovered_module(
+                handle,
+                || Ok(Arc::clone(image)),
+                &mut module_names,
+                &mut discovered,
+                &mut modules,
+                &mut next_idx,
+            )?;
+            let idx = kernels.len();
+            kernels.push(Kernel {
+                function: handle + idx,
+                module: name.clone(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name,
+                symbol: symbol.into(),
+                parameter_sizes: vec![],
+                attributes,
+            });
+            Ok(idx)
+        };
+
+        // 0 and 1 share identical cubin_a and sticky attrs [9, 14, 15] despite differing attr 8.
+        let a_ok_1 = add(0x100, &cubin_a, "kern", attrs(49_152, 50, 0, 0))?;
+        let a_ok_2 = add(0x200, &cubin_a, "kern", attrs(98_304, 50, 0, 0))?;
+        // 2 conflicts on carveout (attr 9), so it must keep a distinct module; 3 matches 2.
+        let a_conflict_1 = add(0x300, &cubin_a, "kern", attrs(49_152, 100, 0, 0))?;
+        let a_conflict_2 = add(0x400, &cubin_a, "kern", attrs(65_536, 100, 0, 0))?;
+        // 4 uses a disjoint symbol "other" in cubin_a -> merges into a_ok_1's module and
+        // records "other"'s sticky attrs; 5 conflicts on "other" attr 14 with a_ok_1, so it
+        // falls through to a_conflict_1 (which has no "other" yet); 6 conflicts on attr 15
+        // with both existing buckets and must keep a third distinct module.
+        let a_disjoint = add(0x500, &cubin_a, "other", attrs(0, 50, 1, 0))?;
+        let a_disjoint_conflict = add(0x600, &cubin_a, "other", attrs(0, 50, 0, 0))?;
+        let a_disjoint_third = add(0x680, &cubin_a, "other", attrs(0, 50, 0, 1))?;
+        // Distinct bytes stay separate.
+        let b_1 = add(0x700, &cubin_b, "kern", attrs(0, 50, 0, 0))?;
+        // .nv.global and .nv.constant modules stay per-handle even when bytes and attrs match.
+        let g_1 = add(0x800, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let g_2 = add(0x900, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let c_1 = add(0xa00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        let c_2 = add(0xb00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        // Repeat handle lookup reuses the existing module without adding a duplicate entry.
+        let repeat = register_discovered_module(
+            0x100,
+            || panic!("cached handle must not reload image"),
+            &mut module_names,
+            &mut discovered,
+            &mut modules,
+            &mut next_idx,
+        )?;
+        assert_eq!(repeat, kernels[a_ok_1].module);
+
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+
+        assert!(modules.contains_key("module-0"), "explicit module must be preserved");
+        assert_ne!(kernels[a_ok_1].module, "module-0");
+        assert_eq!(kernels[a_ok_1].module, kernels[a_ok_2].module);
+        assert_eq!(functions[a_ok_1].module, functions[a_ok_2].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[a_conflict_1].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_conflict_2].module);
+        assert_eq!(kernels[a_ok_1].module, kernels[a_disjoint].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_disjoint_conflict].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_ok_1].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_conflict_1].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[b_1].module);
+        assert_ne!(kernels[g_1].module, kernels[g_2].module);
+        assert_ne!(kernels[c_1].module, kernels[c_2].module);
+        // 1 explicit + 3 cubin_a buckets + 1 cubin_b + 2 glob + 2 const = 9
+        assert_eq!(modules.len(), 9);
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(modules.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_strided_initializers_validates_bounds_and_allocation_kinds() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_000.bin");
+        fs::write(&seg, vec![0xABu8; 4096])?;
+
+        let fixed = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let pooled = Allocation {
+            name: "pool".into(),
+            address: 0x20000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: Some(serde_json::json!({
+                "capacity": "device_pool",
+                "unit_bytes": 256,
+                "maximum": 4,
+                "minimum": 1,
+            })),
+        };
+        let valid = crate::export::StridedInitializerInput {
+            source_path: seg.clone(),
+            source_offset: 0,
+            record_stride: 512,
+            record_count: 4,
+            fields: vec![
+                crate::export::StridedFieldInput {
+                    address: 0x10000,
+                    destination_stride: 128,
+                    source_offset: 0,
+                    nbytes: 128,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+                crate::export::StridedFieldInput {
+                    address: 0x10200,
+                    destination_stride: 64,
+                    source_offset: 128,
+                    nbytes: 64,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+            ],
+            payload_name: Some("extents-tiered_moe-seg-0".into()),
+        };
+        let resolved = resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[valid.clone()])?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].fields.len(), 2);
+        assert_eq!(resolved[0].fields[0].allocation, "weights");
+        assert_eq!(resolved[0].fields[0].destination_offset, 0);
+        assert_eq!(resolved[0].fields[1].destination_offset, 0x200);
+
+        // Runtime-sized pool allocation is rejected.
+        let mut to_pool = valid.clone();
+        to_pool.fields[0].address = 0x20000;
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[to_pool]).is_err());
+
+        // Source extending past file length is rejected.
+        let mut past_eof = valid.clone();
+        past_eof.source_offset = 4096 - 512;
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[past_eof]).is_err());
+
+        // Relative stems containing `/` are accepted; traversal or absolute paths are rejected.
+        for ok_name in [
+            "shard-00/extents-experts-seg-000",
+            "tp4/rank-0/extents-experts-sfb-000",
+            "shared/repack-flag",
+        ] {
+            let mut named = valid.clone();
+            named.payload_name = Some(ok_name.into());
+            let resolved = resolve_strided_initializers(&[fixed.clone()], &[named])?;
+            assert_eq!(resolved[0].payload_name.as_deref(), Some(ok_name));
+        }
+        for bad_name in [
+            "/leading/slash",
+            "trailing/",
+            "shard-00/../escape",
+            "a/b/c/d/e",
+            "bad\\slash",
+        ] {
+            let mut bad = valid.clone();
+            bad.payload_name = Some(bad_name.into());
+            assert!(
+                resolve_strided_initializers(&[fixed.clone()], &[bad]).is_err(),
+                "expected rejection for {bad_name:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strided_3d_zero_inputs_exclude_full_final_record_tail_from_snapshot_spans() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_3d.bin");
+        fs::write(&seg, vec![0x33u8; 4096])?;
+
+        // 2 outer records (stride 256), 3 inner runs per outer record (inner_dst_stride 64, nbytes 32).
+        // Full 3D destination span = (2 - 1) * 256 + (3 - 1) * 64 + 32 = 416 bytes: [0x10040..0x101E0).
+        // A 2D formula would stop at 256 + 32 = 288 bytes (0x10160), leaving [0x10160..0x101E0) in snapshot_spans.
+        let init = crate::export::StridedInitializerInput {
+            source_path: seg,
+            source_offset: 0,
+            record_stride: 96,
+            record_count: 2,
+            fields: vec![crate::export::StridedFieldInput {
+                address: 0x10040,
+                destination_stride: 256,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 3,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+            payload_name: Some("shard-00/strided-3d".into()),
+        };
+
+        let ranges = strided_initializer_destination_ranges(&[init])?;
+        assert_eq!(ranges, vec![(0x10040, 416)]);
+
+        let mut allocation = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 0x300,
+            alignment: 256,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let zero = storage_ranges(&ranges)?;
+        without_zero_ranges(&mut allocation, &zero);
+        // Remaining snapshot spans must be strictly [0..0x40) and [0x1E0..0x300), with zero overlap on the 3D tail.
+        assert_eq!(
+            allocation.snapshot_spans,
+            Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
+        );
         Ok(())
     }
 }

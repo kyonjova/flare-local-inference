@@ -54,6 +54,11 @@ pub enum Command {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
         gpu_count: i32,
     },
+    #[command(hide = true)]
+    DeviceCapabilities {
+        #[arg(value_parser = clap::value_parser!(i32).range(0..))]
+        ordinals: Vec<i32>,
+    },
     /// Run this host's agent, which pairs with controllers and supervises serving ranks.
     Agent(AgentArgs),
     /// Control an orbit of agents from this machine.
@@ -239,6 +244,13 @@ pub struct HubOptions {
     )]
     pub tensor_parallel: Vec<u32>,
 
+    /// Fetch only this rank's payload closure for a single --tensor-parallel deployment.
+    /// Parsed by `Download` so flattening `HubOptions` into `Run` does not collide with
+    /// `Run::rank`.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+
     /// Prepared-model cache root [default: paths.core_cache, else ~/.cache/flare/cores].
     #[arg(aliases = ["model-cache", "package-cache"], long, value_name = "PATH", help_heading = "Download options")]
     #[serde(alias = "model_cache", alias = "package_cache")]
@@ -261,6 +273,7 @@ impl From<&HubOptions> for flare::options::HubOptions {
             token_file: options.token_file.clone(),
             offline: options.offline.clone(),
             tensor_parallel: options.tensor_parallel.clone(),
+            rank: options.rank,
             core_cache: options.core_cache.clone(),
             hub_cache: options.hub_cache.clone(),
         }
@@ -313,6 +326,10 @@ pub struct Inspect {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub tensor_parallel: Option<u32>,
 
+    /// Select a specific deployment ID from a multi-deployment payload core.
+    #[arg(long, value_name = "ID")]
+    pub deployment: Option<String>,
+
     /// Additional publisher verification profiles (JSON).
     /// Development cores default to ~/.config/flare/development-publisher.json.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
@@ -339,30 +356,121 @@ pub struct Doctor {
     pub plain: bool,
 }
 
-#[derive(Debug, Args)]
-#[command(args_override_self = true)]
+#[derive(Debug)]
 pub struct Download {
     /// Hugging Face repository containing prepared Flare cores, optionally ORG/NAME@REVISION.
-    #[arg(value_name = "REPOSITORY")]
     pub repository: String,
+
+    /// GPUs used to detect the hardware revision (first visible GPU when omitted) and default
+    /// tensor-parallel size; unnecessary with --revision.
+    pub gpus: Vec<i32>,
+
+    /// Additional publisher verification profiles (JSON); repeatable.
+    /// Interactive acquisition can review and import a profile from the repository.
+    pub publisher_keys: Vec<PathBuf>,
+
+    /// Persistent trust file whose remembered keys also verify.
+    pub trust_store: Option<PathBuf>,
+
+    pub hub: HubOptions,
+}
+
+#[derive(Debug, Args)]
+#[command(args_override_self = true)]
+struct DownloadCli {
+    /// Hugging Face repository containing prepared Flare cores, optionally ORG/NAME@REVISION.
+    #[arg(value_name = "REPOSITORY")]
+    repository: String,
 
     /// GPUs used to detect the hardware revision (first visible GPU when omitted) and default
     /// tensor-parallel size; unnecessary with --revision.
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
         value_parser = clap::value_parser!(i32).range(0..))]
-    pub gpus: Vec<i32>,
+    gpus: Vec<i32>,
 
     /// Additional publisher verification profiles (JSON); repeatable.
     /// Interactive acquisition can review and import a profile from the repository.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
-    pub publisher_keys: Vec<PathBuf>,
+    publisher_keys: Vec<PathBuf>,
 
     /// Persistent trust file whose remembered keys also verify.
     #[arg(long, value_name = "PATH")]
-    pub trust_store: Option<PathBuf>,
+    trust_store: Option<PathBuf>,
+
+    /// Fetch only this rank's payload closure for a single --tensor-parallel deployment.
+    #[arg(long, value_name = "N", help_heading = "Download options")]
+    rank: Option<u32>,
 
     #[command(flatten)]
-    pub hub: HubOptions,
+    hub: HubOptions,
+}
+
+impl From<DownloadCli> for Download {
+    fn from(mut parsed: DownloadCli) -> Self {
+        parsed.hub.rank = parsed.rank;
+        Self {
+            repository: parsed.repository,
+            gpus: parsed.gpus,
+            publisher_keys: parsed.publisher_keys,
+            trust_store: parsed.trust_store,
+            hub: parsed.hub,
+        }
+    }
+}
+
+impl clap::FromArgMatches for Download {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        DownloadCli::from_arg_matches(matches).map(Self::from)
+    }
+
+    fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        DownloadCli::from_arg_matches_mut(matches).map(Self::from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let mut parsed = DownloadCli {
+            repository: std::mem::take(&mut self.repository),
+            gpus: std::mem::take(&mut self.gpus),
+            publisher_keys: std::mem::take(&mut self.publisher_keys),
+            trust_store: self.trust_store.take(),
+            rank: self.hub.rank,
+            hub: std::mem::take(&mut self.hub),
+        };
+        let result = parsed.update_from_arg_matches(matches);
+        *self = Self::from(parsed);
+        result
+    }
+
+    fn update_from_arg_matches_mut(
+        &mut self,
+        matches: &mut clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        let mut parsed = DownloadCli {
+            repository: std::mem::take(&mut self.repository),
+            gpus: std::mem::take(&mut self.gpus),
+            publisher_keys: std::mem::take(&mut self.publisher_keys),
+            trust_store: self.trust_store.take(),
+            rank: self.hub.rank,
+            hub: std::mem::take(&mut self.hub),
+        };
+        let result = parsed.update_from_arg_matches_mut(matches);
+        *self = Self::from(parsed);
+        result
+    }
+}
+
+impl clap::Args for Download {
+    fn group_id() -> Option<clap::Id> {
+        <DownloadCli as clap::Args>::group_id()
+    }
+
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        <DownloadCli as clap::Args>::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        <DownloadCli as clap::Args>::augment_args_for_update(cmd)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -526,12 +634,16 @@ pub struct OrbitPush {
     pub to: Vec<String>,
 
     /// Stream core data through fabric interfaces in the target nodes' ring order.
-    #[arg(long)]
+    #[arg(long, group = "roce_topology")]
     pub roce_ring: bool,
 
     /// Stream core data through fabric interfaces along the target nodes' chain order.
-    #[arg(long, conflicts_with = "roce_ring")]
+    #[arg(long, group = "roce_topology", conflicts_with = "roce_ring")]
     pub roce_chain: bool,
+
+    /// Use host CPU proxy relaying instead of NIC hardware hairpin (requires --roce-ring or --roce-chain).
+    #[arg(long, requires = "roce_topology")]
+    pub roce_proxy: bool,
 
     /// Parallel TCP streams per destination file over the fabric [default: 8].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64))]
@@ -552,6 +664,8 @@ impl OrbitPush {
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
+            roce_proxy: self.roce_proxy,
+            roce_hairpin: false,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -559,6 +673,7 @@ impl OrbitPush {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            prestaged: false,
             api_key_file: None,
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
@@ -623,8 +738,9 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PATH")]
     pub executable: Option<PathBuf>,
 
-    /// Experimental ring in rank order: only neighbor RoCE QPs connect;
-    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
+    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
+    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
+    /// proxy relaying. Combine with --roce-proxy for host CPU proxy relaying instead.
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_ring: bool,
 
@@ -632,14 +748,20 @@ pub struct OrbitRun {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64), help_heading = "Multi-host options")]
     pub transfer_streams: Option<u8>,
 
-    /// Experimental chain in rank order: like --roce-ring, with no link between the first and
-    /// last rank; hosts cabled directly as a chain.
+    /// Experimental hardware-hairpin chain in rank order: hosts cabled as an open chain with no
+    /// link between the first and last rank; intermediate ConnectX-7 NICs hairpin non-neighbor
+    /// RoCEv2 packets in hardware. Combine with --roce-proxy for host CPU proxy relaying instead.
     #[arg(
         long,
         conflicts_with = "roce_ring",
         help_heading = "Multi-host options"
     )]
     pub roce_chain: bool,
+
+    /// Use host CPU proxy relaying for --roce-ring or --roce-chain instead of ConnectX-7 NIC
+    /// hardware hairpin (connects neighbor RoCE QPs only; also emulates a ring/chain on a switch).
+    #[arg(long, help_heading = "Multi-host options")]
+    pub roce_proxy: bool,
 
     /// IP address for rank zero's HTTP server [default: saved group or 127.0.0.1].
     #[arg(long, value_name = "ADDR", help_heading = "Serving options")]
@@ -747,6 +869,8 @@ impl OrbitRun {
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
+            roce_proxy: self.roce_proxy,
+            roce_hairpin: false,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -754,6 +878,7 @@ impl OrbitRun {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            prestaged: false,
             api_key_file: self.api_key_file.clone(),
             scheduler_policy: self
                 .scheduler_policy
@@ -817,19 +942,43 @@ pub struct Run {
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
 
-    /// Experimental ring in rank order: only neighbor RoCE QPs connect;
-    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
-    #[arg(long, help_heading = "Multi-host options")]
+    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
+    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
+    /// proxy relaying. Combine with --roce-proxy for host CPU proxy relaying instead.
+    #[arg(long, group = "roce_topology", help_heading = "Multi-host options")]
     pub roce_ring: bool,
 
-    /// Experimental chain in rank order: like --roce-ring, with no link between the first and
-    /// last rank; hosts cabled directly as a chain.
+    /// Experimental hardware-hairpin chain in rank order: hosts cabled as an open chain with no
+    /// link between the first and last rank; intermediate ConnectX-7 NICs hairpin non-neighbor
+    /// RoCEv2 packets in hardware. Combine with --roce-proxy for host CPU proxy relaying instead.
     #[arg(
         long,
+        group = "roce_topology",
         conflicts_with = "roce_ring",
         help_heading = "Multi-host options"
     )]
     pub roce_chain: bool,
+
+    /// Use host CPU proxy relaying for --roce-ring or --roce-chain instead of ConnectX-7 NIC
+    /// hardware hairpin (connects neighbor RoCE QPs only; also emulates a ring/chain on a switch).
+    #[arg(
+        long,
+        requires = "roce_topology",
+        conflicts_with = "roce_hairpin",
+        help_heading = "Multi-host options"
+    )]
+    pub roce_proxy: bool,
+
+    /// Explicitly select ConnectX-7 NIC hardware hairpin for --roce-ring or --roce-chain (the
+    /// default when --roce-proxy is omitted; passed by Orbit agents so pre-hairpin executables
+    /// reject hardware-hairpin grants rather than silently running CPU relay).
+    #[arg(
+        long,
+        requires = "roce_topology",
+        conflicts_with = "roce_proxy",
+        help_heading = "Multi-host options"
+    )]
+    pub roce_hairpin: bool,
 
     /// Rank zero's rendezvous address: where rank zero listens, or on a peer, where it joins rank zero.
     #[arg(long, value_name = "HOST:PORT", help_heading = "Multi-host options")]
@@ -873,6 +1022,15 @@ pub struct Run {
     /// Distribute and verify rank cores, then exit before GPU initialization.
     #[arg(long, help_heading = "Multi-host options")]
     pub stage_only: bool,
+
+    /// Use independently acquired, rank-local cores without distributing other ranks' files.
+    #[arg(
+        long,
+        requires_all = ["core", "rank", "rendezvous"],
+        conflicts_with = "hosts",
+        help_heading = "Multi-host options"
+    )]
+    pub prestaged: bool,
 
     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
@@ -973,7 +1131,7 @@ pub struct ServingOptions {
         value_name = "LIMIT",
         help_heading = "Serving options"
     )]
-    pub pool_vram_memory: Option<PoolMemoryLimit>,
+    pub pool_vram: Option<PoolMemoryLimit>,
 
     /// Per-host pinned RAM pool budget for async extent transfers: size (32G), zero (0),
     /// free reserve (-16G), or fraction of system RAM (0.5).
@@ -983,7 +1141,7 @@ pub struct ServingOptions {
         value_name = "LIMIT",
         help_heading = "Serving options"
     )]
-    pub pool_ram_memory: Option<PoolMemoryLimit>,
+    pub pool_ram: Option<PoolMemoryLimit>,
 
     /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
     /// alone, leaving direct cables between ranks unused.
@@ -1168,8 +1326,11 @@ impl Run {
     /// graphs and capacities on every host.
     #[cfg(test)]
     pub fn rank_options(&self) -> Vec<String> {
-        self.serving
-            .rank_options(Shape::from_flags(self.roce_ring, self.roce_chain))
+        self.serving.rank_options(Shape::from_flags(
+            self.roce_ring,
+            self.roce_chain,
+            self.roce_proxy,
+        ))
     }
 
     pub fn load_options(&self) -> LoadOptions {
@@ -1193,17 +1354,13 @@ impl ServingOptions {
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
-        if let Some(limit) = self.pool_vram_memory {
-            options.push(format!("--pool-vram-memory={limit}"));
+        if let Some(limit) = self.pool_vram {
+            options.push(format!("--pool-vram={limit}"));
         }
-        if let Some(limit) = self.pool_ram_memory {
-            options.push(format!("--pool-ram-memory={limit}"));
+        if let Some(limit) = self.pool_ram {
+            options.push(format!("--pool-ram={limit}"));
         }
-        match shape {
-            Shape::Mesh => {}
-            Shape::Ring => options.push("--roce-ring".into()),
-            Shape::Chain => options.push("--roce-chain".into()),
-        }
+        options.extend(shape.flags().iter().map(|&flag| flag.into()));
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
         }
@@ -1316,8 +1473,8 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             memory_limit: self.memory_limit,
-            pool_vram_limit: self.pool_vram_memory,
-            pool_ram_limit: self.pool_ram_memory,
+            pool_vram_limit: self.pool_vram,
+            pool_ram_limit: self.pool_ram,
             embedding_table_storage: self.embedding_table_storage,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
@@ -1366,6 +1523,35 @@ impl ServingOptions {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn prestaged_requires_manual_rank_core_and_rendezvous() {
+        let base = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--rank",
+            "0",
+            "--rendezvous",
+            "head:29800",
+            "--prestaged",
+        ];
+        let parsed = run(&base);
+        assert!(parsed.prestaged);
+        assert!(!parsed.stage_only);
+        let mut checked = base.to_vec();
+        checked.push("--stage-only");
+        assert!(run(&checked).stage_only);
+        for omitted in [2..3, 3..5, 5..7] {
+            let args = base
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !omitted.contains(i))
+                .map(|(_, arg)| *arg);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--hosts", "peer"])).is_err());
+    }
 
     #[test]
     fn doctor_parses_gpus_json_and_plain_conflicts() {
@@ -1960,6 +2146,84 @@ mod tests {
     }
 
     #[test]
+    fn proxy_flag_requires_ring_or_chain_and_forwards_both_flags() {
+        let ring_proxy = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-ring",
+            "--roce-proxy",
+        ]);
+        assert!(ring_proxy.roce_ring && ring_proxy.roce_proxy && !ring_proxy.roce_chain);
+        assert_eq!(ring_proxy.rank_options(), vec!["--roce-ring", "--roce-proxy"]);
+        let chain_proxy = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-chain",
+            "--roce-proxy",
+        ]);
+        assert!(chain_proxy.roce_chain && chain_proxy.roce_proxy && !chain_proxy.roce_ring);
+        assert_eq!(
+            chain_proxy.rank_options(),
+            vec!["--roce-chain", "--roce-proxy"]
+        );
+        assert!(Cli::try_parse_from(["flare", "run", "m.safetensors", "--roce-proxy"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "m.safetensors",
+                "--roce-ring",
+                "--roce-chain",
+                "--roce-proxy",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "run",
+                "m.safetensors",
+                "--roce-chain",
+                "--roce-ring",
+            ])
+            .is_err()
+        );
+        let ring_hairpin = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-ring",
+            "--roce-hairpin",
+        ]);
+        assert!(ring_hairpin.roce_ring && ring_hairpin.roce_hairpin && !ring_hairpin.roce_proxy);
+        assert_eq!(ring_hairpin.rank_options(), vec!["--roce-ring"]);
+        let chain_hairpin = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-chain",
+            "--roce-hairpin",
+        ]);
+        assert!(chain_hairpin.roce_chain && chain_hairpin.roce_hairpin && !chain_hairpin.roce_proxy);
+        assert_eq!(chain_hairpin.rank_options(), vec!["--roce-chain"]);
+        assert!(Cli::try_parse_from(["flare", "run", "m.safetensors", "--roce-hairpin"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "m.safetensors",
+                "--roce-ring",
+                "--roce-hairpin",
+                "--roce-proxy",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn switch_only_flag_is_forwarded_to_every_agent_started_rank() {
         let args = run(&["flare", "run", "model.safetensors", "--roce-switch-only"]);
         assert!(args.serving.roce_switch_only);
@@ -2525,9 +2789,9 @@ mod tests {
                 "flare",
                 "run",
                 "model.safetensors",
-                "--pool-vram-memory",
+                "--pool-vram",
                 vram,
-                "--pool-ram-memory",
+                "--pool-ram",
                 ram,
             ]);
             assert_eq!(
@@ -2551,7 +2815,7 @@ mod tests {
                     "flare",
                     "run",
                     "model.safetensors",
-                    "--pool-vram-memory",
+                    "--pool-vram",
                     bad
                 ])
                 .is_err()
@@ -2561,7 +2825,7 @@ mod tests {
                     "flare",
                     "run",
                     "model.safetensors",
-                    "--pool-ram-memory",
+                    "--pool-ram",
                     bad
                 ])
                 .is_err()
@@ -2826,5 +3090,65 @@ mod cache_cli_tests {
             run.rank_options(run_matches),
             vec!["--tensor-parallel", "4"]
         );
+    }
+
+    #[test]
+    fn download_rank_flag_populates_hub_options_without_colliding_with_run_rank() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "download",
+            "owner/model",
+            "--tensor-parallel",
+            "4",
+            "--rank",
+            "1",
+        ])
+        .unwrap();
+        let Command::Download(download) = cli.command else {
+            panic!("expected download");
+        };
+        assert_eq!(download.hub.tensor_parallel, vec![4]);
+        assert_eq!(download.hub.rank, Some(1));
+        let forwarded: flare::options::HubOptions = (&download.hub).into();
+        assert_eq!(forwarded.rank, Some(1));
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "models",
+            "download",
+            "owner/model",
+            "--tensor-parallel",
+            "4",
+            "--rank",
+            "2",
+        ])
+        .unwrap();
+        let Command::Models(models) = cli.command else {
+            panic!("expected models");
+        };
+        let CacheCommand::Download(download) = models.command else {
+            panic!("expected models download");
+        };
+        assert_eq!(download.hub.rank, Some(2));
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--rank",
+            "0",
+            "--rendezvous",
+            "head:29800",
+            "--prestaged",
+        ])
+        .unwrap();
+        let Command::Run(parsed) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(parsed.rank, Some(0));
+        assert_eq!(parsed.hub.rank, None);
     }
 }

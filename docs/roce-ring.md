@@ -2,9 +2,9 @@
 
 Flare's experimental `--roce-ring` option connects each tensor-parallel rank to
 its neighbors in rank order. A native CPU proxy forwards transfers addressed to
-other ranks through those neighbors. The transport supports 2 through 16 ranks;
-each model recipe determines which tensor-parallel sizes it can prepare,
-and the multi-host preparation rendezvous admits two, three, or four ranks.
+other ranks through those neighbors. The transport and multi-host preparation
+rendezvous support 2 through 16 ranks; each model recipe determines which
+tensor-parallel sizes it can prepare.
 GLM-5.3 Flash, MiMo V2.6, DeepSeek V4 Flash, and Qwen3.8 Flash prepare multi-host TP2 and TP4 cores;
 Inkling 2 Small NVFP4 prepares multi-host TP4 cores.
 
@@ -25,9 +25,14 @@ authenticated agent sessions and signed grants. See
 [checkpoint range reads](multi-host.md) and
 [core transfers](orbit.md#core-transfers-through-fabric-interfaces).
 
-The ring can run over a switch or hosts cabled directly to their neighbors.
-Forwarding runs on host CPUs; ConnectX hardware hairpin forwarding is not
-implemented.
+The ring or chain can run over a switch or hosts cabled directly to their
+neighbors. With `--roce-ring` or `--roce-chain` (default modes for native
+serving), every rank opens direct RoCEv2 queue pairs to every peer without CPU
+proxy relaying, relying on ConnectX-7 NIC-level hardware hairpin (`skip_sw`
+`in_hw`) configured on intermediate hosts to forward non-neighbor RoCEv2 packets
+between physical ports. Adding `--roce-proxy` (`--roce-ring --roce-proxy` or
+`--roce-chain --roce-proxy`) runs forwarding on host CPUs through the native
+proxy.
 
 ## Rank order and routes
 
@@ -48,11 +53,16 @@ flowchart LR
     r3 <--> r0
 ```
 
-Only neighboring queue pairs connect. A transfer to a neighbor uses a direct
-RDMA write. A transfer to another rank follows the shorter direction around the
-cycle; equal-length paths follow increasing rank numbers, wrapping at N.
+With `--roce-proxy` (`Shape::Ring`), only neighboring queue pairs connect: a
+transfer to a neighbor uses a direct RDMA write, and a transfer to another rank
+follows the shorter direction around the cycle through host CPU relays
+(equal-length paths follow increasing rank numbers, wrapping at N). Under
+default hardware hairpin (`Shape::HairpinRing`), every rank opens direct queue
+pairs to every peer and intermediate ConnectX-7 NICs forward non-neighbor
+packets in hardware (see
+[Hardware-hairpin ring and chain](#hardware-hairpin-ring-and-chain-default---roce-ring----roce-chain)).
 
-| Transfer | Path | Forwarding |
+| Transfer | Path (`--roce-proxy`) | Forwarding (`--roce-proxy`) |
 | --- | --- | --- |
 | Rank 0 to rank 1 | `0 → 1` | Direct |
 | Rank 0 to rank 3 | `0 → 3` | Direct |
@@ -60,7 +70,7 @@ cycle; equal-length paths follow increasing rank numbers, wrapping at N.
 | Rank 1 to rank 3 | `1 → 2 → 3` | Rank 2 relays the transfer |
 
 Two ranks have one distinct neighbor each; three or more have two. A switch
-does not add direct connections between non-neighbors in ring mode.
+does not add direct connections between non-neighbors in `--roce-proxy` ring mode.
 
 Each serving host discovers its active RoCEv2 devices. Ranks exchange device
 endpoints and plan up to two rails per neighbor. On a switched fabric, matching
@@ -78,11 +88,14 @@ addressing already configured.
 
 `--roce-chain` serves the same cores over ranks cabled directly as a chain in
 rank order: rank 0 and the last rank have one neighbor each and share no link.
-Routes connect neighbors only, and a transfer to a non-neighbor always moves
-toward its target along the chain, so every rank between the two relays it. The
-ends relay nothing. A four-rank chain on hosts cabled `0-1`, `1-2`, `2-3`:
+By default (`Shape::HairpinChain`, `2..=4` ranks), intermediate ConnectX-7 NICs
+forward non-neighbor packets in hardware. With `--roce-proxy` (`Shape::Chain`,
+`2..=16` ranks), routes connect neighbors only, and a transfer to a non-neighbor
+always moves toward its target along the chain, so every rank between the two
+relays it on the host CPU (the ends relay nothing). A four-rank chain on hosts
+cabled `0-1`, `1-2`, `2-3`:
 
-| Transfer | Path | Forwarding |
+| Transfer | Path | Forwarding (`--roce-proxy`) |
 | --- | --- | --- |
 | Rank 0 to rank 1 | `0 → 1` | Direct |
 | Rank 0 to rank 3 | `0 → 1 → 2 → 3` | Ranks 1 and 2 relay the transfer |
@@ -90,8 +103,9 @@ ends relay nothing. A four-rank chain on hosts cabled `0-1`, `1-2`, `2-3`:
 
 A chain is any contiguous stretch of a larger cabled ring, so a group that
 leaves part of the ring to other work is a chain even when the whole ring is a
-cycle. Relay mailboxes, credits, acknowledgments and the two-shot release wait
-are the ring's. Every rank must select the same shape: the ranks exchange it
+cycle. Under `--roce-proxy`, relay mailboxes, credits, acknowledgments and the
+two-shot release wait are the ring's. Every rank must select the same shape: the
+ranks exchange it
 before planning routes and refuse a mismatch, since a chain rank plans no
 route to the far end that a ring rank would wait for. `--roce-ring` and
 `--roce-chain` exclude each other. Checkpoint reads, prepared exports and core
@@ -105,13 +119,14 @@ publish readiness words; the proxy posts RDMA writes and publishes the flags
 that receiving kernels wait for. The proxy performs transport work, not the
 model's reductions.
 
-Ring mode also allocates registered host memory on each rank at startup, sized
-for the group: about 2.008 MiB per rank in the group, so 8.03 MiB on each rank
-of a four-rank group and 32.13 MiB at sixteen ranks. This region contains
-sixteen relay mailboxes, acknowledgment words, and outgoing descriptors for every
-origin rank and each of two rails. It is
-separate from captured graph storage and the core's collective region.
-Relay payloads occupy at most 64 KiB per packet.
+CPU-proxy ring and chain modes (`--roce-proxy`) also allocate registered host
+memory on each rank at startup, sized for the group: about 2.008 MiB per rank in
+the group, so 8.03 MiB on each rank of a four-rank group and 32.13 MiB at
+sixteen ranks. This region contains sixteen relay mailboxes, acknowledgment
+words, and outgoing descriptors for every origin rank and each of two rails. It
+is separate from captured graph storage and the core's collective region. Relay
+payloads occupy at most 64 KiB per packet. Hardware-hairpin modes allocate no
+CPU relay mailboxes.
 
 A transfer from rank 0 to rank 2 through rank 1 proceeds as follows:
 
@@ -250,8 +265,18 @@ Ranks that disagree about ring mode fail during transport record exchange.
 
 Select ring mode explicitly during serving, including for a core prepared
 with the option. The serving flag chooses routing independently of the
-core's graph catalog. A core recording proxy ABI 9, 10, 11 or 14 can use either transport
-without changing its captured addresses or collective algorithms. Preparation
+core's graph catalog. A core recording proxy ABI 9, 10, 11 or 14 whose captured
+graphs use mesh-compatible collectives (`KIND_ONESHOT`, `KIND_PIPE_*`,
+`KIND_VARLEN`) runs on either hardware hairpin or `--roce-proxy` without
+re-export or changes to captured addresses. Cores prepared with
+`ignition export --roce-ring` whose captured graphs emit closed-ring 1-hop
+collectives (`KIND_RING2_STEP1`, `KIND_RING2_STEP2`, `KIND_RING_RS`,
+`KIND_RING_AG`, `KIND_RING_RSAG`) require `--roce-proxy` (`Shape::Ring`): the
+pinned FlashInfer proxy (`helios/native/roce_proxy.c`) gates those operations on
+`c->ring != NULL && !c->ring_open`, which hardware hairpin leaves unset, so
+Helios and `flare` reject launching such a core under any non-`Shape::Ring`
+shape before replay and direct the operator to relaunch with
+`--roce-ring --roce-proxy`. Preparation
 on a physical ring also needs `--roce-ring`, because non-neighbor direct routes
 are unavailable during warmup and capture. A chain (`--roce-chain`) uses the
 neighbor transport for collectives, and its checkpoint loading and preparation
@@ -331,7 +356,7 @@ FlashInfer provides a CPU-driven validator for the native RDMA proxy at
 this repository holds no copy. It runs without a
 CUDA context and checks mixed one-shot, two-shot, and variable-length transfers,
 including empty contributions, unequal shards, delayed senders, and buffer
-reuse. From a FlashInfer checkout at the revision pinned in `uv.lock`, run one
+reuse. From a FlashInfer checkout at the revision pinned in `pyproject.toml`, run one
 process per host with its rank, fabric devices, and GID index:
 
 ```sh
@@ -347,11 +372,15 @@ tests additionally exercise changing
 message sizes, buffer ownership, and proxy failures during replay. Recovery
 from a failed ring neighbor is unsupported; stop and restart all ranks together.
 
-Ring transport is experimental. Qualified: GLM-5.3 Flash TP4 on four DGX
-Sparks cabled as a physical ring, covering preparation, export, native serving,
-fabric TCP checkpoint and export transfer, signed-core verification, and
-coordinated shutdown. Not qualified: other recipes, other rank counts,
-`--roce-chain`, and x86_64 hosts.
+Ring transport is experimental. Qualified on four DGX Sparks cabled as a
+physical ring: GLM-5.3 Flash TP4 (host CPU proxy, `--roce-ring --roce-proxy`,
+covering preparation, export, native serving, fabric TCP checkpoint and export
+transfer, signed-core verification, and coordinated shutdown) and
+Qwen3.8-27B-NVFP4 / DeepSeek-V4.1-Flash TP4 (ConnectX-7 hardware hairpin with
+128 KiB multi-hop pacing, default `--roce-ring`, requiring `mode legacy` with
+an out-of-band sending-host TX Ethertype tagger scoped to multi-hop transit
+destinations only; see [hardware validation](#hardware-validation)). Not
+qualified: other recipes, other rank counts, `--roce-chain`, and x86_64 hosts.
 
 ## Protocol model and runtime checks
 
@@ -397,6 +426,155 @@ The limit keeps zero-initialized chunk-ready words distinct from staged data
 and reserves zero as the healthy error sentinel. It applies to mesh and ring
 routing, independently of the number of model steps or requests. Sequence wrap
 is unsupported; restarting the proxy thread alone does not reset the runtime.
+
+## Hardware-hairpin ring and chain (default `--roce-ring` / `--roce-chain`)
+
+Both `--roce-ring` and `--roce-chain` (mutually exclusive) default to
+hardware-hairpin routing (`Shape::HairpinRing` and `Shape::HairpinChain`) for
+switchless physical topologies whose intermediate ConnectX-7 NICs forward
+non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
+`in_hw`), bypassing host CPU and PCIe relay hops. Add `--roce-proxy` to select
+host CPU proxy relaying (`Shape::Ring` / `Shape::Chain`) on rings or chains
+without NIC hardware hairpin configured.
+
+### Route planning and proxy behavior
+
+- Every rank opens direct RC queue pairs to every peer (`Shape::HairpinRing`
+  and `Shape::HairpinChain` both have `relays() == false`), keeping proxy ABI
+  14 and existing ABI 9, 10, 11, and 14 cores that use mesh-compatible
+  collectives (`KIND_ONESHOT`, `KIND_PIPE_*`, `KIND_VARLEN`) working without
+  re-export. Cores whose captured graphs emit closed-ring 1-hop ops
+  (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require `--roce-proxy`
+  (`Shape::Ring`) because `helios/native/roce_proxy.c` requires `c->ring != NULL`
+  for those operations.
+- Hardware hairpin currently admits `2..=4` ranks (`plan_shape_routes` rejects
+  `5..=16` ranks for `Shape::HairpinRing` and `Shape::HairpinChain` so operators
+  use `--roce-proxy`). Current pacing in `helios/native/roce_proxy.c` caps
+  `128 KiB` in flight per `(HCA, peer)` rather than per egress HCA across all
+  multi-hop peers; at `world <= 4`, intermediate ConnectX-7 hairpin RQ occupancy
+  stays within `128 KiB` on a ring and `256 KiB` on a chain, below the `512 KiB`
+  hairpin RQ SRAM budget.
+- Direct physical neighbors use their point-to-point cable links, matching
+  `--roce-proxy`.
+- Peers whose planned route crosses intermediate NIC hardware hairpinning
+  (`topology.hairpin_transit[peer] == true`, i.e., non-neighbor peers that lack
+  verified direct or switched end-to-end rails) are marked at startup via
+  `roce_set_hairpin_peers`; non-neighbor peers with verified switched end-to-end
+  rails have `hairpin_transit[peer] == false` and run unpaced. `KIND_ONESHOT`
+  collectives (`post_op`, up to the core's `slot_bytes`, at least `2 MiB` from
+  Ignition) and 4-byte credits currently run unpaced at wire speed; multi-hop
+  one-shot payloads larger than ConnectX-7's `512 KiB` per-rail hairpin RQ SRAM
+  (`> 512 KiB` on 1 rail or `> 1 MiB` on 2 rails) require `--roce-proxy` until
+  large one-shot pacing lands in FlashInfer. Multi-MB pipelined (`run_pipe_op`)
+  and variable-length (`run_varlen_op`) collectives post unpaced peers first,
+  then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
+  segments capped at `128 KiB` in flight per `(HCA, peer)` across all lanes
+  (with the 4-byte readiness `seq` flag chained inline onto each rail's final
+  segment). Keeping per-`(HCA, peer)` transit occupancy strictly below
+  ConnectX-7's `512 KiB` internal hairpin RQ SRAM at `world <= 4` eliminates
+  `rx_out_of_buffer` drops during multi-MB 2:1 incast on stock `mode legacy`
+  with factory Global Pause—requiring no PFC, DSCP, `switchdev`, or host CPU
+  relay buffers.
+- In a ring (`Shape::HairpinRing`), non-neighbor peers pair each rank's
+  arc-entry device with the peer's arc-exit device along the shorter arc around
+  the cycle. On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a
+  4-Spark ring), a two-rail topology splits traffic across both arcs: Rail 0
+  crosses the clockwise arc and Rail 1 crosses the counter-clockwise arc,
+  searching all clockwise/counter-clockwise rail slots to keep HCAs, PCIe
+  links, and physical ports disjoint at both ends.
+- In an open chain (`Shape::HairpinChain`, no closing link between rank `0` and
+  rank `N-1`), every non-neighbor pair routes along the single chain path
+  (`right_out[rank][h] -> left_out[peer - 1][h]` for `peer > rank`, mirrored
+  for `peer < rank`), using distinct HCAs, PCIe links, and physical ports across
+  all rails.
+- Bulk TCP core distribution (`flare-cli/src/fabric.rs`) retains neighbor-relayed
+  ring and chain paths so NIC hairpin rules need only offload RoCEv2 traffic.
+
+### Host setup and verification
+
+Flare does not modify host NIC eswitch mode, `tc` offload filters, static
+routes, or ARP tables. Configure and verify hardware hairpin on each node
+before launching `flare run --roce-ring`, `flare run --roce-chain`, or the
+corresponding `flare orbit run` command (or add `--roce-proxy` to use the host
+CPU proxy relay without NIC hairpin rules).
+
+[scripts/setup_cx7_hairpin_ring.sh](../scripts/setup_cx7_hairpin_ring.sh)
+generates (dry-run by default), applies (`--apply`), verifies (`--verify`), or
+removes (`--teardown`) the per-node ConnectX-7 `tc flower skip_sw` L3 hairpin
+rules (`pedit` MAC rewrite plus `mirred egress redirect`) and static `/32`
+routes and permanent neighbor entries for a 4-node ring. On `--apply`, it
+deletes existing hairpin priorities down to `refcnt = 0` before re-adding them
+so a link or port bounce cannot leave `mlx5e_hairpin_entry` pinned to a stale
+SQ.
+
+Before running model traffic, confirm:
+
+1. **Dual-PF ConnectX-7 `mode legacy` and Ethertype tagging:** Keep dual-PF
+   ConnectX-7 ports in `devlink dev eswitch mode legacy` with factory IEEE
+   802.3x Global Pause (do not switch dual-PF ports to `mode switchdev`, where
+   cross-PF `mirred` offload fails and RDMA shifts off port 1). In `mode
+   legacy`, ConnectX-7 RDMA RX steering intercepts standard IPv4 (`0x0800`)
+   UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc` ingress sees
+   them even when `tc` reports `in_hw`. Bypassing RDMA RX steering in `mode
+   legacy` requires two halves: an out-of-band TX Ethertype tagger on the
+   sending host (for example, `mlx5dv_dr` RDMA TX steering rewriting only
+   multi-hop transit destination frames to a non-`0x0800` Ethertype such as
+   `0x88b5`/`0x88b8` — direct 1-hop peers share the same QPs and have no
+   destination untag rule, so 1-hop frames must remain `0x0800`) paired with
+   `scripts/setup_cx7_hairpin_ring.sh --transit-ethertype 0x88b5` on the
+   intermediate host to match that Ethertype and restore `0x0800` before
+   `mirred egress redirect`. Running the script without `--transit-ethertype`
+   configures plain `0x0800` `tc` rules only and does not install TX Ethertype
+   tagging.
+2. Every intermediate node's transit filter reports `in_hw` (and not
+   `not_in_hw`) in `tc -s filter show dev <if> ingress pref 100`.
+3. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 -F --report_gbits <remote_mgmt_ip>`)
+   succeeds across both diagonal pairs (`0 <-> 2` and `1 <-> 3`) on both arcs
+   with zero dropped or retransmitted packets. Pass the remote host's management
+   IP for the TCP handshake because hairpin filters forward RoCEv2 UDP/4791
+   only, not TCP.
+4. Monitor `rx_discards_phy`, `rx_out_of_buffer`, `packet_seq_err`, and
+   `roce_adp_retrans` on intermediate ports to confirm zero drops under load.
+
+### Hardware validation
+
+- **Conditions:** Physical 4-node switchless dual-rail ConnectX-7 (`200 GbE`, FW
+  `28.45.4028`, `MTU 9000`, `GID 3`, NVIDIA GB10) ring in `devlink eswitch mode
+  legacy` using Ethertype-tagged transit frames and factory IEEE 802.3x Global
+  Pause (no PFC, DSCP, or `switchdev`), single boot per arm comparing CPU proxy
+  relay (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware hairpin
+  (`Shape::HairpinRing`, default `--roce-ring`).
+- **Dense `Qwen3.8-27B-NVFP4` TP4 core** (`530` speculative rounds, `2,601`
+  tokens, `acc+1 = 4.908`, `6` prompts):
+  - Pure-GPU step: `41.234 ms/round` (CPU proxy) vs. `39.321 ms/round`
+    (hardware hairpin, `-1.913 ms` / `-4.64%`).
+  - Aggregate E2E throughput: `114.39 tok/s` vs. `119.90 tok/s` (`+5.51 tok/s`
+    / `+4.82%`).
+  - Mean TTFT: `148.78 ms` vs. `143.90 ms` (`-4.88 ms` / `-3.28%`).
+  - 2-hop `ib_write_lat` / `ib_write_bw`: `2.26–2.54 µs` / `202–214 Gb/s`
+    (vs. `1.46 µs` 1-hop, `0` software packets).
+  - ASIC transit across all 8 ring ports: `54.44 GB` (`16.74M` packets), `0`
+    drops, `0` pauses, `0` errors.
+- **MoE `DeepSeek-V4.1-Flash` TP4 core with `128 KiB` 2-hop diagonal pacing**
+  (`C=1`/`C=4`/`C=8` streaming suite plus `temp=0.0` 4-stage phase probe,
+  unmodified ABI 14 core, `62.83 GB` `100%` ASIC-forwarded with `SW = 0`):
+  - Intermediate drops & RDMA errors: `0` `rx_out_of_buffer`, `0`
+    `out_of_sequence`, `0` `packet_seq_err`, `0` `roce_adp_retrans` (down from
+    `467,077` `rx_out_of_buffer` and `2,706` retransmissions when unpaced).
+  - `C=1` mean TTFT (`6` prompts): `211.79 ms` (CPU proxy) vs. `207.59 ms`
+    (paced hairpin, `-4.20 ms`); total non-spec prefill GPU time `4,162.00 ms`
+    vs. `4,107.44 ms` (`-54.56 ms`).
+  - Isolated cached decode (`128` tokens, `temp=0.0`): `1,388.92 ms` vs.
+    `1,277.91 ms` (`-7.99%`).
+  - `C=4` burst `batch=4` GPU step: `67.692 ms/rd` vs. `57.870 ms/rd`
+    (`-14.51%`).
+  - `C=1` / `C=4` / `C=8` E2E throughput: `85.65 / 125.90 / 167.61 tok/s`
+    (CPU proxy) vs. `86.82 / 130.66 / 168.21 tok/s` (paced hairpin).
+- **Limitations:** `Shape::HairpinChain` uses the same direct-QP hardware-hairpin
+  and multi-hop pacing mechanism and is covered by route-planning unit tests,
+  with live physical chain validation pending. Vendored `helios/native/roce_proxy.c`
+  matches the pinned FlashInfer dependency byte-for-byte after its provenance
+  header (`tests/preparation/test_roce_proxy_parity.py`).
 
 ## Failures
 

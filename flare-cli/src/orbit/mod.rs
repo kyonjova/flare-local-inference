@@ -25,6 +25,8 @@ pub mod grant;
 pub mod identity;
 pub mod metrics;
 pub mod plan;
+#[cfg(test)]
+mod repository_tests;
 pub mod session;
 pub mod store;
 

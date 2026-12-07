@@ -627,7 +627,7 @@ fn a_source_keepalive_timeout_releases_exports_and_resumes_waiting_restores() {
 
     let resumed = Instant::now();
     let failure = requester.event("the waiting restore to fail over", |event| match event {
-        PoolEvent::Fetched { id, result } => {
+        PoolEvent::Fetched { id, result, .. } => {
             assert_eq!(*id, waiting);
             Some(result.as_ref().unwrap_err().error.to_string())
         }
@@ -719,6 +719,7 @@ fn flare_restores_mixed_manager_records_through_shm_and_tcp() {
                 result: Ok(()),
                 bytes: packets.iter().map(|p| p.unit.stored_length).sum(),
                 elapsed: Duration::from_millis(1),
+                active_elapsed: None,
             });
             Ok(())
         }
@@ -3252,6 +3253,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                         input_staging: 0,
                         shard: None,
                         integrated: false,
+                        max_sequence_pages: None,
                     },
                     registrar.as_ref(),
                 )
@@ -3505,6 +3507,7 @@ fn prepared_pool_store_with_geometry(
             input_staging: 0,
             shard: None,
             integrated: false,
+            max_sequence_pages: None,
         },
         &OkRegistrar,
     )

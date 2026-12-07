@@ -577,19 +577,34 @@ and the call index). This format stays within the 40-character OpenAI Chat
 Completions maximum and the `[a-zA-Z0-9_-]+` character set accepted across Chat
 Completions, Responses, and Messages, keeping synthesized identifiers distinct
 across calls, choices, requests, server restarts, and hosts. Tool arguments are
-JSON objects, bounded to 8 MiB. The model parsers buffer tool envelopes until
-they are complete, so argument events do not imply incremental generation of an
-unfinished call. Truncated tool envelopes are omitted and the response reports
-its output limit. At natural completion, tagged tool parsers accept a non-strict
-call whose inner arguments are structurally complete and self-delimited when
-only its closing wrapper tag is omitted; undecided openers, bare headers
-without a closing argument delimiter, unclosed arguments, trailing text, and
-unclosed strict calls remain errors.
+JSON objects, bounded to 8 MiB. A DeepSeek DSML call is announced once its name
+is complete, and a function call's argument text is published while the model
+writes it, so concatenating the argument fragments of a function call
+reproduces its stored arguments byte for byte. A custom tool call publishes its
+input once its arguments are accepted, because the client's text is the input
+inside the argument object rather than the object itself. The tagged tool
+parsers publish a call only when its envelope is complete. An announced call cut
+off before completion is omitted from a buffered response for every termination
+other than natural end-of-sequence, and a response that completes reports the
+termination's finish reason; only an output-limit termination reports the
+output limit. On the Responses wire the closing frame of such an item reports
+status `incomplete`, and a truncated custom call's item carries an empty input
+because its arguments never formed. When the omitted call leaves no completed
+call, a `required` or named `tool_choice` fails the response instead, producing
+HTTP 500 for buffered requests or a terminal error event for streams. A client
+that received fragments of such a call has already seen a call that cannot
+complete. At natural completion, tagged tool parsers accept a
+non-strict call whose inner arguments are structurally complete and
+self-delimited when only its closing wrapper tag is omitted; undecided openers,
+bare headers without a closing argument delimiter, unclosed arguments, trailing
+text, and unclosed strict calls remain errors.
 
 DeepSeek reasoning and both DSML tool syntaxes use the pinned official
 `deepseek-recipe` state machine. Helios adapts its actions into the same neutral
-events, validates nonempty tool names and JSON objects with nonempty, unique
-argument names, and publishes each call when its arguments complete. A parameter
+events and validates nonempty tool names and JSON objects with nonempty, unique
+argument names. A call ends after its argument object validates. A
+`string="false"` value stays private until the parser decides whether to retain
+it as text, so published fragments never change. A parameter
 tag that closes before its string attribute is discarded, so the following
 well-formed parameter is parsed normally. A parameter marked `string="false"`
 keeps its JSON type if its text decodes as one value
@@ -597,8 +612,11 @@ inside the argument object. If decoding fails, Helios retains the original
 text as a JSON string. This includes valid JSON exceeding 126 levels of array
 or object nesting within the parameter. The combined size of the UTF-8 tool
 name and complete JSON argument object is limited to 1 MiB, including escapes
-and delimiters. Helios rejects a larger call before publishing it. Closing the
-outer calls block ends parsed output and discards subsequent generated text.
+and delimiters. The bound is enforced on the append that crosses it, after the
+call name and earlier argument fragments were published and are not retracted,
+so an oversized call never completes and cannot appear in a buffered body.
+Closing the outer calls block ends parsed output and discards subsequent
+generated text.
 The official parser owns markup recognition, including its tolerance of omitted
 or partial tags. Structured answers become verbatim when ordinary answer content
 begins, preserving scalar JSON, Lark output, and markup inside string values.
@@ -691,8 +709,12 @@ selects required mode. Named selection uses
 `{"type":"custom","name":"lookup"}`; namespaced tools use `namespace__name`.
 The selected tool must be declared and its type must match.
 
-Named selection presents only the selected tool definition to the model, retaining
-conversation history and adding no instructions or decoding constraints.
+Named selection presents only the selected tool definition to the model,
+retaining conversation history and adding no call instructions. Selection by
+itself adds no decoding constraint; when the selected function sets
+`strict: true`, the request attaches the strict request grammar described
+below, while every declared `strict: true` schema must still be admissible
+even when its tool is not selected.
 Buffered and streaming responses omit ordinary assistant answer text while
 preserving reasoning and tool arguments. Usage includes all generated tokens,
 including omitted answer text. Every returned call must target the selected tool,
@@ -707,8 +729,12 @@ guide argument conversion where the tool syntax requires it; unknown tools have
 no schema for that conversion. Malformed envelopes and empty names still fail
 parsing. Tagged parameters, as in GLM, retain malformed JSON values as strings.
 DeepSeek retains the original text of a `string="false"` parameter that cannot
-be decoded inside the argument object. Invalid JSON in a whole argument document
-or a typed XTML value fails parsing. Required mode needs at least one declared
+be decoded inside the argument object. XTML retains the original text of a
+typed argument (`number`, `boolean`, `object`, `array`, or `null`) that is not
+valid JSON as a string, while still rejecting unknown `type` attributes, valid
+JSON values that do not match their declared XTML `type`, and duplicate keys.
+Invalid JSON in a whole argument document (including XTML `<|open|>json`) still
+fails parsing. Required mode needs at least one declared
 tool. Jinja-template and TMLv0 prompt encoders add a system instruction to call
 a tool to the prompt. The native DeepSeek V4 and V4.1 prompt encoders add none:
 in thinking mode they render required mode identically to `"auto"` so reasoning
@@ -716,13 +742,18 @@ starts in `<think>`, and in non-thinking mode their template opens the DSML
 tool-call block at the end of the prompt so generation starts inside the
 tool-call envelope. In all modes, including DeepSeek thinking mode, completion
 validates that generation produced at least one completed call to a declared
-tool. Sampling is unchanged; no calls are fabricated
-and no retries are attempted. Missing calls, including output truncated before a
-complete call, produce HTTP 500 for buffered requests or a terminal error event
-for streams. A required-mode stream may deliver partial text before that error, but does not
-emit a success terminator. Responses also supports text custom tools by presenting a
-JSON `{ "input": string }` function to the model and restoring the custom call on
-output. Anthropic's `type: "custom"` uses its ordinary `input_schema` contract.
+tool. No calls are fabricated and no retries are attempted. Required mode by
+itself adds no decoding constraint; any active `strict: true` function (a
+declared `strict: true` function that `tool_choice` permits calling: any such
+function under `"auto"` or `"required"`, the named function under named
+selection, and none under `"none"`) attaches the strict request grammar
+described below. Missing calls, including output truncated before a complete
+call, produce HTTP 500 for buffered requests or a terminal error event for
+streams. A required-mode stream may deliver partial text before that error, but
+does not emit a success terminator. Responses also supports text custom tools
+by presenting a JSON `{ "input": string }` function to the model and restoring
+the custom call on output. Anthropic's `type: "custom"` uses its ordinary
+`input_schema` contract.
 Responses namespaces become unique `namespace__name` names in the model template
 and regain their namespace on output; ambiguous names and duplicate namespace
 declarations are rejected with HTTP 400, and empty namespace wrappers emit no
@@ -761,24 +792,60 @@ Missing, duplicate, or unknown IDs leave that group in its supplied order.
 Results never move across another
 assistant message.
 
-Chat Completions and Responses accept `strict: true` for function tools when the
-core declares a DeepSeek DSML, Qwen/ChatML function-tag, GLM argument-tag or
-TMLv0 tool parser. Strict schemas must declare `"type": "object"` with
-`"additionalProperties": false` at the root and on every nested object, list
-every declared property in `"required"`, and use supported bounded JSON-schema
-keywords (`properties`, `required`, `additionalProperties`, `items`,
-`prefixItems`, `minItems`, `maxItems`, `enum`, `const`, `anyOf`, local `$ref`
-to `#`, `#/$defs/<name>`, or `#/definitions/<name>`, numeric bounds,
-`multipleOf`, `minLength`, `maxLength`, and `pattern`). Function-tag and GLM
-argument-tag syntaxes reject top-level properties that mix `"string"` with
-any non-string type, including `"null"`. `enum` and `const` may specify a
-compatible `type` but cannot be combined with other assertions; numeric `enum`
-and `const` literals are parsed at IEEE 754 binary64 precision and must have
-magnitude strictly below `2^53` (`9,007,199,254,740,992`, so integer literals
-lie in `[-9,007,199,254,740,991, 9,007,199,254,740,991]`; pass larger exact
-identifiers or higher-precision decimals as strings). With an active strict
-tool, TMLv0 recognizes only declared tool names, including under
-`tool_choice: "auto"`.
+Chat Completions and Responses accept `strict: true` for function tools when
+the core declares a DeepSeek DSML, Qwen/ChatML function-tag, GLM argument-tag,
+or TMLv0 tool parser. Every declared `strict: true` schema is validated at
+admission even when `tool_choice` is `"none"` or selects another tool. Strict
+schemas must declare `"type": "object"` with `"additionalProperties": false`
+at the root and on every nested object, list every declared property in
+`"required"`, and use supported bounded JSON-schema keywords (`properties`,
+`required`, `additionalProperties`, `items`, `prefixItems`, `minItems`,
+`maxItems`, `enum`, `const`, `anyOf`, local `$ref` to `#`, `#/$defs/<name>`,
+or `#/definitions/<name>`, numeric bounds, `multipleOf`, `minLength`,
+`maxLength`, and `pattern`). Function-tag and GLM argument-tag syntaxes reject
+top-level properties that mix `"string"` with any non-string type, including
+`"null"`. `enum` and `const` may specify a compatible `type` but cannot be
+combined with other assertions. Numeric `enum` and `const` literals are parsed
+at IEEE 754 binary64 precision and must have magnitude strictly below `2^53`
+(`9,007,199,254,740,992`, so integer literals lie in
+`[-9,007,199,254,740,991, 9,007,199,254,740,991]`). Use strings for
+identifiers or decimal values that must be represented exactly.
+
+Range bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`)
+are validated against the exact decimal value in the HTTP request JSON before
+grammar compilation. Every admitted bound of either sign is enforced at its
+exact decimal value; any bound that binary64 conversion, integer bound
+adjustment, or the grammar compiler cannot represent and enforce exactly is
+rejected at admission with HTTP 400 (`invalid_grammar`, or `invalid_request_error` if a numeric token overflows binary64 during JSON request decoding such as `1e400`). In particular:
+
+- On `integer` schemas, bounds whose effective inclusive integer endpoint
+  changes under IEEE 754 binary64 conversion or exclusive-bound adjustment
+  (such as `minimum: 9007199254740993`, `maximum: 9007199254740993`,
+  `exclusiveMinimum: 9007199254740992`, `exclusiveMaximum: -9007199254740992`,
+  `minimum: 9007199254740992.5`, `minimum: 1.00000000000000001`,
+  `maximum: 9223372036854775806`, or `minimum: -9223372036854775808`) are
+  rejected with HTTP 400, while satisfiable exact bounds that compile cleanly
+  (including all satisfiable integer-valued bounds strictly below `2^53` in
+  magnitude, as well as exact endpoints such as inclusive
+  `maximum: 9007199254740992`, `maximum: 1000000000000000000`, and
+  `maximum: 9223372036854775807`) are admitted and enforced at their exact
+  value.
+- On `number` schemas, bounds whose exact decimal value is not preserved by
+  IEEE 754 binary64 formatting (such as `minimum: 0.30000000000000001`,
+  `maximum: -0.30000000000000001`, `minimum: 9007199254740993`, or
+  `minimum: 9007199254740992.5`), large bounds beyond grammar compiler range
+  (such as `minimum: 1152921504606846976`), and exclusive integer-boundary
+  sub-unit ranges that the grammar compiler would over-admit (such as
+  `exclusiveMinimum: 0` with `maximum: 0.5`, or `minimum: -0.5` with
+  `exclusiveMaximum: 0`) are rejected with HTTP 400. Admitted bounded
+  `number` schemas enforce exact decimal endpoints without admitting
+  out-of-range values, while retaining `llguidance` decimal spelling rules
+  (no scientific notation, and fixed-prefix fractional spellings such as
+  `0.20` rather than `0.2` when an upper-magnitude bound has two or more
+  fractional digits like `maximum: 0.25`).
+
+With an active strict tool, TMLv0 recognizes only declared tool names,
+including under `tool_choice: "auto"`.
 
 Object property names cannot contain `<`, `>`, or whitespace. Top-level property
 names also exclude control characters, `"`, `'`, `&`, `\`, and `｜`.
@@ -938,8 +1005,15 @@ resolved values cannot share checkpoints. For cores without declared core
 parameters, the prefix root hashes only the domain tag and core identity. CPU
 tests cover the wire contract, request decoding, prefix-cache identity, and
 packing paths, and Kani harnesses cover declaration validation and resolution.
-Live GPU export and serving with a core that declares `core_parameters` remain
-pending qualification.
+Live SM120 GPU serving through `flare run` is exercised in
+`tests/server/test_core_parameters.py` with both a pre-exported core declaring
+`core_parameters` and speculative decoding (all four HTTP generation protocols,
+cross-value forward logprob effect, warm solo vs concurrent top-1 logprob
+checks, a concurrent mixed-parameter wave recording `batch >= 2` speculative
+rounds, prefix-cache isolation, signed-zero canonicalization, and range
+clamping) and a pre-existing declaration-free core on the same runtime; fresh
+in-tree `ignition export` and joint per-row parity within a proven co-batched
+native speculative step remain tracked in `docs/TODO.txt`.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values
@@ -973,8 +1047,10 @@ Native extensions such as `top_k`, `min_p`, repetition penalties, token stops,
 `grammar`, and `chat_template_kwargs` are available. JSON output formats and
 Lark output grammars constrain the final answer while permitting the model's
 reasoning and tool-call envelopes. Tool arguments do not use the final-answer
-schema. Active tools and thinking stay available under an output constraint; assistant continuation and
-custom stops cannot be combined with output constraints.
+schema. Active tools, thinking, and string stops (`stop`) stay available under
+an output constraint; assistant continuation and custom token stops
+(`stop_token_ids` and `stop_token_sequences`) cannot be combined with output
+constraints.
 For conversational JSON output, the schema and a JSON-only formatting instruction
 are included in the system prompt as well as enforced by token masks.
 
@@ -1172,9 +1248,11 @@ to the loaded core's capacity. The catalog uses Codex's freeform `apply_patch`
 tool with completed-input grammar validation.
 The Responses and Messages routes are qualified with Codex 0.162.1 and Claude
 Code 2.1.296; other client versions are not qualified. To qualify a client
-version, run `tests/server/test_coding_clients.py` as shown below: it runs
-Codex, and Claude Code in normal and bare modes, on a file inspection, editing,
-and test-execution task in a temporary repository.
+version, update the version declared here and run
+`tests/server/test_coding_clients.py` as shown below: it verifies the installed
+`codex` and `claude` versions against this declaration, then runs Codex, and
+Claude Code in normal and bare modes, on a file inspection, editing, and
+test-execution task in a temporary repository.
 
 Install SDK test dependencies and run against an idle native service:
 
@@ -1188,7 +1266,8 @@ cargo test --manifest-path helios/Cargo.toml --features server,runtime-core --li
 ```
 
 `FLARE_API_TEST_KEY` supplies an authenticated test endpoint's key. Coding-client
-tests require the `codex` and `claude` executables on `PATH`. Run the scheduler
+tests require the `codex` and `claude` executables matching the declared
+versions on `PATH`. Run the scheduler
 regressions in `tests/server/test_scheduler.py` against services with ordinary,
 fixed-width, and adaptive speculative execution. They are skipped unless
 `FLARE_RUN_CUDA_TESTS=1` and `FLARE_SCHEDULER_TEST_URL` names an otherwise idle

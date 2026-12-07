@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use super::cache::{self, Pinned, Pins};
 use super::gpu::{self, Gpu};
-use super::grant::{Grant, Signed};
+use super::grant::{GRANT_EXPIRED, Grant, Signed};
 use super::identity::{Key, PublicKey};
 use super::session::{FRAME_LIMIT, Role, Session};
 use super::store::AgentDir;
@@ -62,6 +62,12 @@ pub struct Hello {
     /// behavior instead of receiving frames they do not expect.
     #[serde(default)]
     pub download_progress: bool,
+    /// The sender understands `Grant.roce_hairpin` and emits `--roce-hairpin` for hairpin ring/chain
+    /// grants and `--roce-proxy` for CPU-proxy ring/chain grants. Omitted by pre-hairpin protocol-7
+    /// agents so controllers reject ring/chain rank launches rather than silently inverting
+    /// transport modes.
+    #[serde(default)]
+    pub roce_hairpin: bool,
 }
 
 impl Hello {
@@ -70,6 +76,17 @@ impl Hello {
             "agent does not advertise an installed Flare executable; update it with `flare agent install`, or supply a node-compatible build with --executable PATH"
                 .into()
         })
+    }
+
+    pub fn require_roce_hairpin(&self) -> Result<(), Failure> {
+        if self.roce_hairpin {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support Grant.roce_hairpin (--roce-ring / --roce-chain); update it with `flare agent install`"
+                    .into(),
+            )
+        }
     }
 }
 
@@ -142,6 +159,9 @@ fn download(
     // lease must outlive this request rather than dropping with the Entry.
     let root = crate::cache_support::model_root(request.options.core_cache.as_deref())?;
     let primary = flare_helios::core::cache::Root::open(root)?.primary(&path)?;
+    let parent = primary.parent().ok_or("core primary has no directory")?;
+    let file_name = primary.file_name().ok_or("core primary has no file name")?;
+    let primary = fs::canonicalize(parent)?.join(file_name);
     Ok((serde_json::to_vec(&json!({"path": primary}))?, path))
 }
 
@@ -446,6 +466,7 @@ pub type Verifier = Box<
             &Path,
             Option<usize>,
             Option<u32>,
+            Option<&str>,
             Option<[u8; 32]>,
             &Publisher,
         ) -> Result<Option<VerifiedCoreMeta>, Failure>
@@ -485,21 +506,25 @@ fn open_verified_core(
     publisher: &Publisher,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
 ) -> Result<VerifiedCore, Failure> {
     let publishers = std::slice::from_ref(publisher);
     match NativeResources::core_format(primary).map_err(|e| e.to_string())? {
-        CoreFormat::Payload => match tensor_parallel {
-            Some(tp) => {
-                let rank_id = rank
-                    .map(|r| {
-                        u32::try_from(r)
-                            .map_err(|_| Failure::from("rank id exceeds the core rank domain"))
-                    })
-                    .transpose()?;
+        CoreFormat::Payload => {
+            let rank_id = rank
+                .map(|r| {
+                    u32::try_from(r)
+                        .map_err(|_| Failure::from("rank id exceeds the core rank domain"))
+                })
+                .transpose()?;
+            if let Some(id) = deployment_id {
+                VerifiedCore::open_deployment_id(primary, publishers, id, rank_id)
+            } else if let Some(tp) = tensor_parallel {
                 VerifiedCore::open_tensor_parallel(primary, publishers, tp, rank_id)
+            } else {
+                VerifiedCore::open(primary, publishers, rank)
             }
-            None => VerifiedCore::open(primary, publishers, rank),
-        },
+        }
         CoreFormat::Legacy => VerifiedCore::open(primary, publishers, rank),
     }
     .map_err(|e| Failure::from(e.to_string()))
@@ -509,10 +534,11 @@ fn verify_core(
     primary: &Path,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
     expected_envelope: Option<[u8; 32]>,
     publisher: &Publisher,
 ) -> Result<Option<VerifiedCoreMeta>, Failure> {
-    let core = open_verified_core(primary, publisher, rank, tensor_parallel)?;
+    let core = open_verified_core(primary, publisher, rank, tensor_parallel, deployment_id)?;
     let envelope = core.envelope_digest();
     if let Some(expected) = expected_envelope
         && envelope != expected
@@ -756,6 +782,11 @@ fn entry_inventory(
     }
 }
 
+fn canonical_core_cache(path: PathBuf) -> Result<PathBuf, Failure> {
+    let _ = CacheRoot::open(&path).map_err(|e| Failure::from(e.to_string()))?;
+    Ok(fs::canonicalize(&path)?)
+}
+
 fn entry_file_path(entry: &CacheEntry, primary: &str, name: &str) -> PathBuf {
     if name == primary {
         entry.directory().join("model.safetensors")
@@ -783,7 +814,7 @@ impl Agent {
         for directory in ["bin", "publishers"] {
             fs::create_dir_all(cache.join(directory))?;
         }
-        let core_cache = cache::cores_directory(&cache);
+        let core_cache = canonical_core_cache(cache::cores_directory(&cache))?;
         let agent = Self {
             dir,
             key,
@@ -808,7 +839,7 @@ impl Agent {
 
     /// Override the managed `helios::core::cache::Root` from `--core-cache` or `[paths].core_cache`.
     pub fn with_core_cache(mut self, core_cache: PathBuf) -> Result<Self, Failure> {
-        self.core_cache = core_cache;
+        self.core_cache = canonical_core_cache(core_cache)?;
         self.init_core_cache()?;
         Ok(self)
     }
@@ -1063,6 +1094,7 @@ impl Agent {
             free_bytes: free_bytes(&self.core_cache),
             executable: Some(self.executable.clone()),
             download_progress: true,
+            roce_hairpin: true,
         })
     }
 
@@ -1084,7 +1116,7 @@ impl Agent {
             return Err("grant names no members or files".into());
         }
         if !grant.current(now()) {
-            return Err("the grant has expired".into());
+            return Err(GRANT_EXPIRED.into());
         }
         Ok(grant)
     }
@@ -1811,6 +1843,7 @@ fn transfer(
         &primary,
         (!complete).then_some(rank),
         grant.core.tensor_parallel,
+        grant.core.deployment_id.as_deref(),
         expected_envelope,
         &publisher,
     ) {
@@ -2180,6 +2213,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 &publisher,
                 (!complete).then_some(rank),
                 grant.core.tensor_parallel,
+                grant.core.deployment_id.as_deref(),
             )?;
             if verified.envelope_digest() != expected {
                 return Err(format!(
@@ -2221,7 +2255,10 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             });
     }
     if grant.roce_ring && grant.roce_chain {
-        return Err("grant selects both a ring and a chain".into());
+        return Err("grant selects both ring and chain".into());
+    }
+    if grant.roce_hairpin && !grant.roce_ring && !grant.roce_chain {
+        return Err("grant hardware hairpin requires ring or chain".into());
     }
     let strip_tp = grant.core.tensor_parallel.is_some();
     let mut skip_next = false;
@@ -2230,7 +2267,11 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             skip_next = false;
             continue;
         }
-        if arg == "--roce-ring" || arg == "--roce-chain" {
+        if arg == "--roce-ring"
+            || arg == "--roce-chain"
+            || arg == "--roce-proxy"
+            || arg == "--roce-hairpin"
+        {
             continue;
         }
         if strip_tp {
@@ -2255,6 +2296,13 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     }
     if grant.roce_chain {
         command.arg("--roce-chain");
+    }
+    if grant.roce_ring || grant.roce_chain {
+        if grant.roce_hairpin {
+            command.arg("--roce-hairpin");
+        } else {
+            command.arg("--roce-proxy");
+        }
     }
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
@@ -2552,6 +2600,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                         "revision": gpu.revision,
                         "memory_total": gpu.memory_total,
                         "memory_free": gpu.memory_free,
+                        "integrated": gpu.integrated,
                         "group": holder,
                     })
                 })
@@ -2573,6 +2622,10 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
         "gpus_error": gpus_error,
         "cores": agent.cores(),
     });
+    if let Ok(host) = gpu::host_memory() {
+        reply["host_memory_total"] = host.total.into();
+        reply["host_memory_free"] = host.free.into();
+    }
     if let Some(toward) = request["toward"].as_str() {
         reply["address_toward"] = super::address_toward(toward)?.to_string().into();
     }
@@ -2913,7 +2966,7 @@ pub mod tests {
         let mut agent = Agent::with_fakes(
             dir,
             temp.path().join("cache"),
-            Box::new(move |primary, rank, _tp, _envelope, publisher| {
+            Box::new(move |primary, rank, _tp, _dep_id, _envelope, publisher| {
                 if !primary.is_file() {
                     return Err(format!("{} is not a file", primary.display()).into());
                 }
@@ -2944,6 +2997,41 @@ pub mod tests {
         }
     }
 
+    /// Like [`harness`], but backed by production [`Agent::new`] verification
+    /// (`verify_envelope_on_run = true`), an optional core-cache override, and
+    /// a caller-supplied rank script.
+    pub(crate) fn real_harness_with_script(
+        seed: u8,
+        script: &str,
+        core_cache: Option<PathBuf>,
+    ) -> Harness {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut agent = Agent::new(dir, temp.path().join("cache")).unwrap();
+        if let Some(core_cache) = core_cache {
+            agent = agent.with_core_cache(core_cache).unwrap();
+        }
+        agent.gpus = Box::new(|| Ok(fake_gpus()));
+        agent.executable = temp.path().join("installed-flare");
+        agent.fabric_endpoints = Some(b"loopback 127.0.0.1/8 -\n".to_vec());
+        fs::write(&agent.executable, script).unwrap();
+        fs::set_permissions(&agent.executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = Arc::new(agent);
+        {
+            let agent = agent.clone();
+            thread::spawn(move || serve_on(listener, agent));
+        }
+        Harness {
+            address,
+            agent,
+            controller: Key::from_seed(&[seed; 32]).unwrap(),
+            temp,
+            verified: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     /// Two GPUs every test agent reports.
     pub fn fake_gpus() -> Vec<Gpu> {
         [
@@ -2959,6 +3047,7 @@ pub mod tests {
             revision: "gb10".into(),
             memory_total: 128 << 30,
             memory_free: 100 << 30,
+            integrated: true,
             utilization: Some(7),
             memory_utilization: Some(63),
             temperature: Some(41),
@@ -2977,6 +3066,7 @@ pub mod tests {
             free_bytes: 0,
             executable: None,
             download_progress: true,
+            roce_hairpin: true,
         }
     }
 
@@ -3044,6 +3134,7 @@ pub mod tests {
                     source,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank,
@@ -3058,6 +3149,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -3206,6 +3298,21 @@ pub mod tests {
         value.as_object_mut().unwrap().remove("download_progress");
         let old: Hello = serde_json::from_value(value).unwrap();
         assert!(!old.download_progress);
+    }
+
+    #[test]
+    fn roce_hairpin_is_negotiated_within_protocol_seven() {
+        let harness = harness(47);
+        let hello = harness.agent.hello().unwrap();
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        assert!(hello.roce_hairpin);
+        hello.require_roce_hairpin().unwrap();
+        let mut value = serde_json::to_value(&hello).unwrap();
+        value.as_object_mut().unwrap().remove("roce_hairpin");
+        let old: Hello = serde_json::from_value(value).unwrap();
+        assert!(!old.roce_hairpin);
+        let err = old.require_roce_hairpin().unwrap_err().to_string();
+        assert!(err.contains("Grant.roce_hairpin"), "{err}");
     }
 
     #[test]
@@ -3545,6 +3652,14 @@ pub mod tests {
             serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
         assert_eq!(status["group"]["running"], false);
         assert_eq!(status["group"]["exit"], 3);
+        assert_eq!(status["gpus"][0]["integrated"], true);
+        let host_total = status["host_memory_total"]
+            .as_u64()
+            .expect("STATUS must report host_memory_total");
+        let host_free = status["host_memory_free"]
+            .as_u64()
+            .expect("STATUS must report host_memory_free");
+        assert!(host_total > 0 && host_free <= host_total);
         let stopped: Value = serde_json::from_slice(
             &session
                 .request(frame::STOP, &json!({"group": "test-group"}))
@@ -3630,6 +3745,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank: 0,
@@ -3644,6 +3760,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4073,6 +4190,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank: 0,
@@ -4096,6 +4214,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4181,6 +4300,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: nodes
                     .iter()
@@ -4198,7 +4318,8 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: ring,
                 roce_chain: false,
-                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false).unwrap()),
+                roce_hairpin: false,
+                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4313,7 +4434,7 @@ pub mod tests {
 
             // A dead next hop never falls back to the management address. Cache hits need no hop.
             grant.transfer_fabric =
-                Some(fabric::plan(&nodes, &records, ring, false, false).unwrap());
+                Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap());
             let closed = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = closed.local_addr().unwrap().port();
             drop(closed);
@@ -4377,6 +4498,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -4400,6 +4522,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4589,6 +4712,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -4612,6 +4736,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
@@ -4690,6 +4815,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -4712,6 +4838,7 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: false,
                 roce_chain: true,
+                roce_hairpin: false,
                 transfer_fabric: None,
                 single_host: false,
                 issued: now(),
@@ -4732,6 +4859,92 @@ pub mod tests {
         );
         assert!(!joined.contains("--roce-ring"), "{joined}");
         assert_eq!(joined.matches("--roce-chain").count(), 1, "{joined}");
+        assert_eq!(joined.matches("--roce-proxy").count(), 1, "{joined}");
+        assert!(!joined.contains("--roce-hairpin"), "{joined}");
+    }
+
+    #[test]
+    fn hairpin_grant_passes_explicit_roce_hairpin_so_pre_hairpin_executable_fails() {
+        let harness = harness(49);
+        assert!(harness.agent.hello().unwrap().roce_hairpin);
+        let mut session = pair_accept_first(&harness);
+        // Simulate a pre-hairpin protocol-7 executable uploaded via --executable: accepts bare
+        // --roce-ring/--roce-chain (interpreting them as CPU relay) but rejects --roce-hairpin
+        // and --roce-proxy as unknown CLI flags.
+        let pre_hairpin_bin = b"#!/bin/sh
+for arg in \"$@\"; do
+  case \"$arg\" in
+    --roce-hairpin|--roce-proxy)
+      echo \"error: unexpected argument '$arg' found\" >&2
+      exit 2
+      ;;
+  esac
+done
+echo \"legacy-cpu-relay: $*\"
+exit 0
+";
+        let bin_name = cache::binary_name(pre_hairpin_bin);
+        put(&mut session, "binary", &bin_name, pre_hairpin_bin, None);
+        let core_bytes = b"core";
+        let core_name = format!("exp-{}/model.safetensors", core_bytes.len());
+        put(&mut session, "core", &core_name, core_bytes, None);
+
+        for (roce_ring, roce_chain) in [(true, false), (false, true)] {
+            let grant = Signed::sign(
+                &harness.controller,
+                &Grant {
+                    group: format!("hairpin-{roce_ring}-{roce_chain}"),
+                    name: "hairpin".into(),
+                    core: Core {
+                        export: "exp".into(),
+                        length: core_bytes.len() as u64,
+                        files: vec!["model.safetensors".into()],
+                        source: None,
+                        envelope_digest: [0u8; 32],
+                        tensor_parallel: None,
+                        deployment_id: None,
+                    },
+                    members: vec![
+                        Member {
+                            rank: 0,
+                            name: "n0".into(),
+                            public_key: harness.agent.key.public().to_hex(),
+                            address: harness.address.clone(),
+                            gpus: vec![],
+                        },
+                        Member {
+                            rank: 1,
+                            name: "n1".into(),
+                            public_key: "11".repeat(32),
+                            address: "127.0.0.1:29901".into(),
+                            gpus: vec![],
+                        },
+                    ],
+                    rendezvous: "127.0.0.1:29800".into(),
+                    serving: vec![],
+                    rank_zero: vec![],
+                    roce_ring,
+                    roce_chain,
+                    roce_hairpin: true,
+                    transfer_fabric: None,
+                    single_host: false,
+                    issued: now(),
+                    expires: now() + 60,
+                },
+            )
+            .unwrap();
+            let mut run_sess = connect(&harness, &harness.controller);
+            run_sess
+                .request(frame::RUN, &run_request(&grant, 0, &bin_name))
+                .unwrap();
+            let (lines, exit) = collect(&mut run_sess);
+            assert_eq!(exit, 2, "pre-hairpin executable must reject --roce-hairpin: {lines:?}");
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains("unexpected argument '--roce-hairpin'"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]
@@ -5037,7 +5250,8 @@ pub mod tests {
                                     0,
                                     weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                                 tensor: None,
                             }],
@@ -5166,6 +5380,7 @@ pub mod tests {
                         source,
                         envelope_digest: envelope,
                         tensor_parallel: Some(1),
+                        deployment_id: None,
                     },
                     members: vec![Member {
                         rank: 0,
@@ -5181,6 +5396,7 @@ pub mod tests {
                     transfer_fabric: None,
                     single_host: true,
                     roce_chain: false,
+                    roce_hairpin: false,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -5318,6 +5534,7 @@ pub mod tests {
                     }),
                     envelope_digest: envelope,
                     tensor_parallel: Some(2),
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -5342,6 +5559,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 roce_chain: false,
+                roce_hairpin: false,
                 issued: now(),
                 expires: now() + 60,
             },

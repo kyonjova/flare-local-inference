@@ -2,8 +2,14 @@
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
     `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
-    for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
-    unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
+    for `eos::map_host` (#616).
+
+[ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
+    glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
+    brandonmusic/glm-5.3-flash-tr3-fp8 and
+    brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
+    resolution, export, and `flare run` serving; remove when two distinct
+    recipes have qualified overlay checkpoints.
 
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
@@ -14,55 +20,49 @@
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
 
-[ ] Qualify core-declared FP32 `core_parameters` on GPU: export and serve a
-    core that declares `core_parameters` through `flare run` (including
-    mixed-parameter batches and speculative decoding), verify loading and
-    serving a pre-existing declaration-free core on the same runtime, and
-    verify `--direct` GPU execution with a recipe that declares
-    `core_parameters`. Close when those GPU runs pass and the qualification
-    notes in docs/api.md and docs/direct-execution.md are updated.
+[ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
+    run a fresh in-tree `ignition export`, verify joint per-row output parity
+    inside a proven co-batched `batch >= 2` native `flare run` wave, and
+    verify full-recipe `--direct` GPU execution. Pre-exported SM120 `flare run`
+    serving (declaring core + pre-existing declaration-free core) and
+    fixture-based `DirectServer` CUDA-graph / `--eager` GPU runs are covered in
+    tests/server/test_core_parameters.py and
+    tests/direct/test_core_parameters_cuda.py. Close when the remaining GPU
+    runs pass and the notes in docs/api.md and docs/direct-execution.md are
+    updated.
 
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
 
-[ ] Add metadata-only publisher-key review for legacy cores whose verification
-    opens companion files before acquisition has fetched them. The desktop key
-    import dialog verifies payload-core catalogs before downloading companions;
-    legacy review still requires the files that VerifiedCore::open reads.
-    Verify a legacy acquisition with an unknown key and missing companions.
-
+[ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
+    timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
+    Preserve compiler failure and dead-peer detection while waiting for work.
+    
 [ ] Report rebuild_weights for payload cores in flare inspect --json.
     Payload inspection reports the selected deployment's rebuild manifest but
     leaves each rank's rebuild_weights unset, so the JSON reports null. Remove
     when payload and logical-resource cores report the same per-rank counts
     for one rebuild manifest.
 
-[ ] Preflight file-descriptor capacity before TP core assembly opens every
-    payload file and cache lease. Report the required limit before partially
-    assembling ranks; see heliopause/src/export/core.rs and model-preparation.md.
-
-[ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
-    timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
-    Preserve compiler failure and dead-peer detection while waiting for work.
-
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
     helios/proto/runtime_core.proto. Validate their original captured graphs
     through native serving without re-export or re-signing.
 
-[ ] Review threaded-rank rejection state in helios/src/execution/threaded.rs
-    and helios/src/execution/threaded/protocol.rs beyond the bounded
-    DispatchRing.tla and RankProtocol.tla models: verify agreement/timing
-    rejection after pop_completed_front and poison handling through poll_ranks
-    and close against real CUDA executors.
+[ ] Verify threaded-rank agreement/timing rejection after pop_completed_front
+    and poison teardown through poll_ranks, rank_loop, and close in
+    helios/src/execution/threaded.rs against real multi-GPU CUDA executors
+    (beyond the bounded TLA+ models and CPU coordinator tests).
 
-[ ] Qualify actual threaded executor completion and shutdown on assigned CUDA
-    devices after peer validation failure, local backpressure cancel, failure
-    after local enqueue, cancellation, and poison. Verify completion/drain
-    signals cover every participating rank and protect graph/cache/input-frame
-    storage through its final use. Extend helios/src/execution/threaded/cuda_tests.rs;
-    see verification/helios-lifecycle/README.md#assumptions-and-limits.
+[ ] Qualify threaded executor multi-GPU collective, failure-after-local-enqueue,
+    and graph/cache/input-frame storage-lifetime protection on a real exported
+    TP core via FLARE_THREADED_TEST_CORE in
+    helios/src/execution/threaded/cuda_tests.rs (synthetic 4-GPU CUDA tests
+    now cover pipelining, barrier/window backpressure, coordinate_step
+    cancel, peer-validation failure, failure at local_submit after commit,
+    in-flight drain, poison, and repeated checked teardown). See
+    verification/helios-lifecycle/README.md#assumptions-and-limits.
 
 [ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
     extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
@@ -73,11 +73,6 @@
     Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
     catalogs, host copy-out pressure, and tensor-parallel execution. See
     core-design.md#exact-endpoint-capture and scheduling-runtime-design.md.
-
-[ ] Correct the 10-byte core payload fixtures in Orbit agent tests
-    running_groups_are_stopped_and_outlive_their_controller_session and
-    groups_run_together_on_disjoint_gpus_and_status_lists_them; their transfer
-    ranges and file-size assertions currently require 13 bytes.
 
 [ ] Validate multi-window image prefill, prefix skipping, and CPU record reuse
     through DeepSeek, MiMo, Kimi, and Nemotron services. Extend Step TP4 coverage
@@ -155,19 +150,9 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Repair the Debian package build. packaging/debian/Dockerfile builds
-    flare-cli/Cargo.toml without copying flare-cli/ into the build stage,
-    scripts/build_deb.sh omits flare-cli from its uncommitted-change check, and
-    packaging/debian/Dockerfile.dockerignore admits only
-    helios/licenses/PyTorch.txt although packaging/debian/package.sh installs
-    helios/licenses/*.txt. Close when scripts/build_deb.sh produces a package
-    that contains every license file.
-
-[ ] Confirm and repair `flare orbit run ORG/NAME`. The agent's DOWNLOAD reply
-    names the cache entry directory (download in flare-cli/src/orbit/agent.rs),
-    the controller passes that path to STAT (resolve_core_from in
-    flare-cli/src/orbit/controller.rs), and STAT accepts only a regular file.
-    Close when a repository launch reaches rank start in a test.
+[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
+    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
+    emitted package contains every helios/licenses/*.txt file.
 
 [ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
     description in ignition/cli/__init__.py and ignition/cli/help.py reads
@@ -189,10 +174,6 @@
     requests that do not set echo. The 0.50x (K=0) and 0.37x (K=20) ratios in
     logprobs-design.md include Completions echo-array formatting.
 
-[ ] Make tests/server/test_coding_clients.py report or assert the codex and
-    claude versions it runs. api.md states the qualified client versions and no
-    test checks them.
-
 [ ] Decide whether default request parameters (thinking, reasoning effort,
     sampling, output limit) get a configuration mechanism beyond
     [server] thinking_token_budget. Close when cli-design.md specifies the keys
@@ -210,10 +191,11 @@
     context when loaded, in the Helios memory plan, or establish that no
     prepared b12x kernel loads that path. See runtime-core-design.md.
 
-[ ] Publish Orbit rank files through the shared model cache in
-    helios/src/core/cache.rs. The agent stores them in its own range store,
-    flare-cli/src/core_cache.rs, so peer serving receivers do not read rank
-    data staged by flare orbit push. See core-format-design.md and orbit.md.
+[x] Deduplicate received CX7 peer rank companions into the shared model cache
+    blob store (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`).
+    Remaining Orbit pre-staging unification: allow peer serving receivers to
+    read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
+    instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
 
 [ ] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
@@ -222,14 +204,6 @@
     composite store with qualify/host_cache_isolation.py. Every threshold in
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
-
-[ ] Add a fault-injection test across rank processes for sharded-store partial
-    failure: when one rank fails a store, rank zero unlinks the other ranks'
-    files. Only the bookkeeping has unit coverage.
-
-[ ] Test record sharing between a pooled instance whose ranks span hosts and a
-    single-process instance of the same TP width: restore a record written by
-    one into the other.
 
 [ ] Qualify two Flare instances sharing a compressed pool namespace across
     heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
@@ -245,21 +219,16 @@
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
 
-[ ] Resolve pool-only host retention for ranks on separate hosts.
-    prefix-cache-offload.md section 1 allows it, while ModelRuntime::start in
-    helios/src/server/runtime.rs requires shard links that
-    selene/src/offload/sharded.rs creates only with a record directory. Close
-    when a multi-host pool-only launch serves or the documents exclude it.
+[ ] Qualify pool-only host retention for ranks on separate hosts on live
+    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
+    now accept joined pool-only rank processes (covered by CPU tests); close
+    when a live multi-host pool-only launch serves and restores checkpoints.
 
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
     records under its own name (selene-manager/src/disk.rs). Close when the
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
-
-[ ] Log each Selene manager quarantine event once, as PROTOCOL.md section 7.4
-    specifies; the manager logs only a failed RDMA queue-pair teardown
-    (selene-manager/src/data/channel.rs).
 
 [ ] Cover shared-memory rank agents in the Selene manager restart hold. A rank
     agent is not written to the holders file (selene-manager/src/pool/ranks.rs),
@@ -269,16 +238,9 @@
 [ ] Add a two-host data-channel procedure over TCP and TLS, with pass
     conditions, to selene-manager/docs/qualification.md; the suites in
     selene-manager/tests/ use loopback only.
-
+    
 [ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
     Store::open in selene-manager/src/store.rs probes only io_uring.
-
-[ ] Correct comments in selene/proto/selene.proto that contradict the
-    implementation: the location of instance_id and scope_id (they are in
-    selene/src/shared/identity.rs), "replaced atomically" for superseded
-    sessions, the size check ordering relative to pinning, GENERATION_CHANGED
-    as a claim reason, and the BUDGET refusal advancing a record to the next
-    tier.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
@@ -312,15 +274,13 @@
     address collision; and format-4 and format-6 container loading. See
     windows.md#serve-a-prepared-core.
 
-[ ] Give process_nonce and secret in selene/src/shared/identity.rs a Windows
-    random source; they open /dev/urandom, so the selene test suite is not
-    qualified on Windows.
+[ ] Qualify the selene test suite on Windows (cargo test --locked --release
+    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
+    test stalls on ARM64. See windows.md.
 
-[ ] Run the Helios release tests on Windows once the RoCE sysfs fixture in
-    helios/src/execution/roce_fabric.rs is limited to Linux. The fixture uses
-    std::os::unix::fs::symlink and prevents the Windows test binary from compiling.
-    Preserve LF bytes in the Kimi K3 template used by the message_boundaries
-    integration test. A CRLF checkout changes the hash used by the upgrade check.
+[ ] Run the Helios release tests on Windows (cargo test --locked --release
+    --manifest-path helios/Cargo.toml --features runtime-core,server) to
+    qualify the full test suite on a Windows host.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
     inference, flare-app.exe on a machine without the development environment,
@@ -350,17 +310,11 @@
     them. release.yml builds no .deb, and no tracked tool builds or signs an
     APT index. See debian.md and release.md.
 
-[ ] Decide whether an XTML typed argument value that is not valid JSON is
-    retained as a string, as tagged and DeepSeek string="false" values are.
-    helios/src/output/xtml.rs fails the call with "invalid XTML JSON argument".
-    Close when XTML retains the text with tests, or docs/api.md states that the
-    difference is intended.
-
-[ ] Add parser-start tests in helios/tests/parser_start.rs for MiniMax M3, Muse
-    Spark and dense Qwen3.8, whose Jinja prompts skip a marker spelled by request
-    text, with each checkpoint tokenizer and prepared chat template; the test
-    environment has none of them. Close when each recipe has a generation-prompt
-    case and a continued-message case.
+[ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
+    whose Jinja prompt skips a marker spelled by request text, with the gated
+    checkpoint tokenizer and prepared chat template; Muse Spark remains
+    inaccessible in this test environment. Close when Muse Spark has a
+    generation-prompt case and a continued-message case.
 
 [ ] Measure the latency and peak host memory of the extra encoding pass over a
     prompt region that spells a control, on a GB10 (DGX Spark) host. Close when
@@ -368,11 +322,10 @@
     Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
     or reduced.
 
-[ ] Run helios/tests/ordinary_tokens.rs against the tokenizers the test
-    environment lacks: MiniMax M3, Kimi K3 and K3.1, Muse Spark, Inkling 2 and
-    dense Qwen3.8, and read each one's pre-tokenizer for Metaspace (see the test
-    header). Close when each passes and none uses Metaspace, or loading rejects
-    one that does.
+[ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
+    and read its pre-tokenizer for prefix-prepending Metaspace (see the test
+    header). Close when Muse Spark passes and does not use prefix-prepending
+    Metaspace, or loading rejects it.
 
 [ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
     refusal in ignition/planning.py once tensor-parallel export and native

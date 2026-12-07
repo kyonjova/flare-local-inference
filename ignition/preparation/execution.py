@@ -178,6 +178,7 @@ class AsyncTransferChannel:
     alignment: int = 4096
     extent_directory: str = ""
     extent_segments: tuple[str, ...] = ()
+    extent_segment_names: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -224,6 +225,106 @@ class AsyncTransferChannel:
                 f"async transfer alignment {self.alignment} exceeds core container alignment 4096 "
                 "for external extents"
             )
+        if self.extent_segment_names and len(self.extent_segment_names) != len(self.extent_segments):
+            raise ValueError("async transfer extent_segment_names must match extent_segments length")
+
+
+@dataclass(frozen=True)
+class StridedFieldSpec:
+    """One tensor slice scattered from each fixed-stride record of a shared file payload."""
+
+    address: int
+    destination_stride: int
+    source_offset: int
+    nbytes: int
+    inner_count: int = 1
+    inner_source_stride: int = 0
+    inner_destination_stride: int = 0
+
+    def __post_init__(self):
+        if type(self.address) is not int or self.address <= 0:
+            raise ValueError("strided field address must be a positive integer")
+        if type(self.nbytes) is not int or self.nbytes <= 0:
+            raise ValueError("strided field nbytes must be a positive integer")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided field source_offset must be nonnegative")
+        if type(self.inner_count) is not int or self.inner_count < 0:
+            raise ValueError("strided field inner_count must be a nonnegative integer")
+        if type(self.inner_source_stride) is not int or self.inner_source_stride < 0:
+            raise ValueError("strided field inner_source_stride must be nonnegative")
+        if type(self.inner_destination_stride) is not int or self.inner_destination_stride < 0:
+            raise ValueError("strided field inner_destination_stride must be nonnegative")
+        if self.inner_count <= 1:
+            if self.inner_source_stride != 0 or self.inner_destination_stride != 0:
+                raise ValueError("strided field inner strides must be 0 when inner_count <= 1")
+            inner_dst_span = self.nbytes
+        else:
+            if self.inner_source_stride < self.nbytes:
+                raise ValueError("strided field inner_source_stride must be >= nbytes")
+            if self.inner_destination_stride < self.nbytes:
+                raise ValueError("strided field inner_destination_stride must be >= nbytes")
+            inner_dst_span = (self.inner_count - 1) * self.inner_destination_stride + self.nbytes
+        if type(self.destination_stride) is not int or self.destination_stride < inner_dst_span:
+            raise ValueError("strided field destination_stride must cover its inner span")
+
+
+@dataclass(frozen=True)
+class StridedInitializerSpec:
+    """File-backed fixed-stride record table scattered into resident GPU/host allocations at load."""
+
+    source_path: str
+    record_stride: int
+    record_count: int
+    fields: tuple[StridedFieldSpec, ...]
+    source_offset: int = 0
+    payload_name: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.source_path, str) or not self.source_path.strip():
+            raise ValueError("strided initializer requires a nonempty source_path")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided initializer source_offset must be nonnegative")
+        if type(self.record_stride) is not int or self.record_stride <= 0:
+            raise ValueError("strided initializer record_stride must be positive")
+        if type(self.record_count) is not int or self.record_count <= 0:
+            raise ValueError("strided initializer record_count must be positive")
+        if not self.fields or any(not isinstance(f, StridedFieldSpec) for f in self.fields):
+            raise ValueError("strided initializer requires at least one StridedFieldSpec")
+        for f in self.fields:
+            inner_src_span = (
+                f.nbytes
+                if f.inner_count <= 1
+                else (f.inner_count - 1) * f.inner_source_stride + f.nbytes
+            )
+            if f.source_offset + inner_src_span > self.record_stride:
+                raise ValueError("strided field source range exceeds record_stride")
+
+    def to_native_dict(self) -> dict[str, Any]:
+        return {
+            "source_path": self.source_path,
+            "source_offset": self.source_offset,
+            "record_stride": self.record_stride,
+            "record_count": self.record_count,
+            "fields": [
+                {
+                    "address": f.address,
+                    "destination_stride": f.destination_stride,
+                    "source_offset": f.source_offset,
+                    "nbytes": f.nbytes,
+                    **(
+                        {
+                            "inner_count": f.inner_count,
+                            "inner_source_stride": f.inner_source_stride,
+                            "inner_destination_stride": f.inner_destination_stride,
+                        }
+                        if f.inner_count > 1
+                        else {}
+                    ),
+                }
+                for f in self.fields
+            ],
+            "payload_name": self.payload_name,
+        }
 
 
 class PreparedExecution(PreparedGraphBundle):
@@ -238,7 +339,8 @@ class PreparedExecution(PreparedGraphBundle):
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
                  tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
-                 async_transfers=(), **kwargs):
+                 async_transfers=(), strided_initializers=(), deployment_id: str | None = None,
+                 **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -355,6 +457,10 @@ class PreparedExecution(PreparedGraphBundle):
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
         self.export_events = dict(export_events or {})
+        self.strided_initializers = tuple(strided_initializers or ())
+        if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
+            raise TypeError("strided_initializers entries must be StridedInitializerSpec objects")
+        self.deployment_id = deployment_id
 
     def manifest(self, *, all_variants=False) -> dict[str, Any]:
         return self._manifest(all_variants=all_variants, export_graphs=False)

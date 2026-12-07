@@ -77,12 +77,12 @@ impl SchedulerLimits {
 }
 
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
-/// Prepared prefill token capacities: doubling from 128 to a step of at least 512 tokens and about an
-/// eighth of the chunk, then growing by that step, then the chunk size itself. A partial chunk pads
-/// by less than one step. Matches `ignition.components.capacity.prefill_capacities`.
+/// Prepared prefill token capacities: starting at 256, doubling to a step of at least 512 tokens
+/// and a quarter of the chunk, then growing by that step, then the chunk size itself. Matches
+/// `ignition.components.capacity.prefill_capacities`.
 pub fn prefill_capacities(chunk_size: usize) -> impl Iterator<Item = usize> {
-    let step = 512.max(chunk_size / 8 / 512 * 512);
-    std::iter::successors(Some(128usize), |capacity| capacity.checked_mul(2))
+    let step = 512.max(chunk_size / 4 / 512 * 512);
+    std::iter::successors(Some(256usize), |capacity| capacity.checked_mul(2))
         .take_while(move |capacity| *capacity < chunk_size.min(step))
         .chain(
             std::iter::successors(Some(step), move |capacity| capacity.checked_add(step))
@@ -667,6 +667,7 @@ pub struct RequestScheduler {
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
+    projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -769,6 +770,9 @@ impl RequestScheduler {
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
+            projection_scratch: std::cell::RefCell::new(
+                cache_memory::ProjectionScratch::default(),
+            ),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -1324,7 +1328,6 @@ impl RequestScheduler {
             .count()
     }
     /// Whether requests, transfers, or retirement fences may release admission resources.
-    #[cfg(feature = "server")]
     pub(crate) fn resources_in_flight(&self) -> bool {
         self.slots.iter().any(|slot| slot.request.is_some() || slot.retiring)
             || !self.cache.pending_retirement().is_empty()
@@ -1672,7 +1675,7 @@ impl RequestScheduler {
                 "prompt logprobs are not available in this model core"));
         }
         let lookup = if spec.prompt_logprobs {
-            Lookup { checkpoint: None, consumed_tokens: 0, pages: Vec::new(), snapshot: None }
+            Lookup::default()
         } else { self.cache.lookup(&history)? };
         Ok(AdmissionPlan {
             history,
@@ -1797,6 +1800,15 @@ impl RequestScheduler {
         } {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
+                // A short prefix can pin more shared KV storage than it saves.
+                // When no other work can release storage, try a cold reservation.
+                if inbound.is_none()
+                    && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+                    && !self.resources_in_flight()
+                {
+                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters };
+                    return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
+                }
             }
             return Err(error);
         }

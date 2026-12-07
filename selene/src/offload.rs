@@ -11,6 +11,7 @@ use crate::{
     pool, pool::PoolOptions, record, shard, slab,
 };
 use std::{
+    num::NonZeroU64,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -162,7 +163,10 @@ impl PrefixCacheOffload {
         let disk = self.disk_enabled();
         let capture = local_pages.filter(|_| self.pool_only());
         let intake = if let Some(pages) = capture {
-            let chain = pages
+            let chain_pages = inputs
+                .max_sequence_pages
+                .map_or(pages, |limit| pages.min(limit.get()));
+            let chain = chain_pages
                 .checked_add(layout.row_slots() as u64)
                 .ok_or("pool capture slot count overflow")?;
             let budget = match budget_override {
@@ -336,6 +340,10 @@ pub struct PrepareInputs {
     /// Whether any local rank's device reports integrated memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`);
     /// bounds disk-only intake on shared-memory GPUs.
     pub integrated: bool,
+    /// Optional single-sequence page ceiling (`max_sequence_tokens.div_ceil(page_tokens)`).
+    /// When `Some(limit)`, `headroom_inner` bounds `pool_only()`'s capture chain to
+    /// `local_pages.min(limit.get())` because no single sequence chain exceeds `limit` pages.
+    pub max_sequence_pages: Option<NonZeroU64>,
 }
 
 /// Elapsed durations for host prefix-cache startup sub-steps.
@@ -372,6 +380,7 @@ pub struct Prepared {
     /// Rank zero's record connection to each peer rank, ranks 1 onward, when the ranks run as
     /// separate processes; see [`shard`].
     pub shards: Vec<crate::shard::Link>,
+    pub(crate) pool_joined: bool,
     pub pool: Option<pool::PreparedPool>,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
@@ -554,6 +563,21 @@ impl Binding {
             .as_ref()
             .is_some_and(|prepared| !prepared.shards.is_empty())
     }
+
+    /// Whether this prepared store can serve ranks running in separate processes:
+    /// either mirrored disk shards or a joined multi-host pool-only client with
+    /// the exact expected number of peer ranks.
+    pub fn supports_rank_processes(&self, peer_count: usize) -> bool {
+        self.shared.lock().as_ref().is_some_and(|prepared| {
+            (peer_count > 0 && prepared.shards.len() == peer_count)
+                || (prepared.pool_joined
+                    && prepared.pool.as_ref().is_some_and(|pool| {
+                        pool.client.is_some()
+                            && pool.peer_count() > 0
+                            && pool.peer_count() == peer_count
+                    }))
+        })
+    }
 }
 
 impl std::fmt::Debug for Binding {
@@ -601,8 +625,34 @@ pub fn prepare_with_inputs_budget(
     )
 }
 
+pub use crate::shared::record::ScanObserver;
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_inputs_budget_with_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+    on_step: impl FnMut(&str),
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        registrar,
+        on_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
@@ -611,12 +661,14 @@ pub fn prepare_with_inputs_budget_with_progress(
     host_budget: Option<u64>,
     registrar: &dyn crate::HostRegistrar,
     mut on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
     let PrepareInputs {
         max_active,
         input_staging,
         shard,
         integrated,
+        ..
     } = inputs;
     options.validate_compression()?;
     if !options.enabled() {
@@ -751,12 +803,13 @@ pub fn prepare_with_inputs_budget_with_progress(
         Some(directory) => {
             on_step("scanning disk records");
             let started = Instant::now();
-            let records = record::scan(
+            let records = record::scan_with_progress(
                 directory,
                 &identity,
                 &fingerprint,
                 geometry[0].page_tokens,
                 &record::rank_sizes(&geometry),
+                scan_observer.as_deref(),
             )?;
             timings.disk_scan = Some(started.elapsed());
             records
@@ -766,11 +819,12 @@ pub fn prepare_with_inputs_budget_with_progress(
     let disk_budget = input::DiskBudget::new(disk_limit, scanned.iter().map(|r| r.bytes).sum());
     let inputs = (input_staging != 0)
         .then(|| {
-            input::InputStore::start_bounded(
+            input::InputStore::start_bounded_with_progress(
                 input_memory,
                 directory.clone(),
                 disk_budget.clone(),
                 input_staging,
+                scan_observer.clone(),
             )
         })
         .transpose()?;
@@ -800,6 +854,7 @@ pub fn prepare_with_inputs_budget_with_progress(
         scanned,
         directory_lock,
         shards: Vec::new(),
+        pool_joined: false,
         pool: None,
         timings,
     })))
@@ -841,6 +896,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         scanned,
         directory_lock,
         shards,
+        pool_joined: _,
         pool,
         timings: _,
     } = prepared;
@@ -976,8 +1032,14 @@ pub fn host_pool_budget(future: u64) -> Result<u64> {
 
 /// Like [`host_pool_budget`], returning `(budget_bytes, total_host_ram_bytes)`.
 pub fn host_pool_budget_and_total(future: u64) -> Result<(u64, u64)> {
+    host_pool_budget_and_total_with_reserve(future, true)
+}
+
+/// Like [`host_pool_budget_and_total`], allowing callers with an explicit host pool limit
+/// to omit the implicit service and system reserves.
+pub fn host_pool_budget_and_total_with_reserve(future: u64, apply_reserve: bool) -> Result<(u64, u64)> {
     let (available, total) = host_memory_bytes()?;
-    Ok((host_pool_budget_from(available, total, future, true), total))
+    Ok((host_pool_budget_from(available, total, future, apply_reserve), total))
 }
 
 /// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit
@@ -1002,7 +1064,8 @@ fn host_memory_bytes() -> Result<(u64, u64)> {
             .ok_or_else(|| {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
-        Ok((available_memory(&info, usize::MAX)? as u64, total))
+        let available = available_memory(&info, usize::MAX)? as u64;
+        Ok(flare_eos::clamp_cgroup_memory(available, total))
     }
     #[cfg(windows)]
     unsafe {

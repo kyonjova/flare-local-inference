@@ -921,6 +921,51 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
 }
 
+/// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
+///
+/// Replicated tables share one `engram::Shared` (and one `Stats`) across every participating
+/// rank, so deduplicating by pointer identity avoids double-counting while rank-partitioned
+/// tables contribute every local rank's independent store. Multi-process peers own separate
+/// stores in their own processes, so `RankPeers::Processes` reports only the local rank.
+fn collect_engram_stats(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> Vec<Arc<crate::engram::Stats>> {
+    let mut stats: Vec<Arc<crate::engram::Stats>> = Vec::new();
+    let mut push_unique = |binding: &crate::engram::Binding| {
+        let store = binding.shared.stats();
+        if !stats.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
+            stats.push(store);
+        }
+    };
+    if let Some(binding) = &manifest.engram {
+        push_unique(binding);
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(binding) = &peer.engram {
+                push_unique(binding);
+            }
+        }
+    }
+    stats
+}
+
+fn validate_rank_process_offload(
+    peers: Option<&crate::execution::RankPeers>,
+    offload: Option<&crate::offload::Binding>,
+) -> Result<()> {
+    if let Some(crate::execution::RankPeers::Processes(streams)) = peers
+        && offload.is_some_and(|binding| !binding.supports_rank_processes(streams.len()))
+    {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "the host prefix store requires every rank in one process",
+        ));
+    }
+    Ok(())
+}
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -983,10 +1028,7 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
-        metrics.engram = manifest
-            .engram
-            .as_ref()
-            .map(|binding| binding.shared.stats());
+        metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
             .first()
@@ -997,13 +1039,9 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                if matches!(peers, Some(crate::execution::RankPeers::Processes(_)))
-                    && manifest.offload.as_ref().is_some_and(|binding| !binding.sharded())
+                if let Err(error) =
+                    validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())
                 {
-                    let error = Error::execution(
-                        ExecutionError::Manifest,
-                        "the host prefix store requires every rank in one process",
-                    );
                     let _ = ready_tx.send(Err(error.clone()));
                     return Shutdown {
                         drained: true,
@@ -1328,7 +1366,6 @@ impl ModelRuntime {
             super::stops::validate_strings(
                 &prompt.stop_strings,
                 !prompt.stop_sequences.is_empty(),
-                prompt.grammar.is_some(),
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
@@ -5323,6 +5360,429 @@ mod tests {
         scheduler.cancel(active).unwrap();
         assert_eq!(scheduler.free_page_count(), 1);
         assert_eq!(scheduler.free_snapshot_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rank_process_offload_gate_accepts_joined_pool_only_and_rejects_single_process() {
+        use flare_selene::{
+            offload::{self, Binding as SeleneBinding, PrefixCacheOffload, PrepareInputs, Startup},
+            pool::{Budget, PoolBuilder, PoolOffer, PoolOptions, pool_peer, pool_rank_zero},
+            testing::{IdentityRegistrar, geometry},
+        };
+        use std::{
+            net::{TcpListener, TcpStream},
+            sync::Arc,
+        };
+
+        let make_stream = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (
+                crate::execution::RankStream::Tcp(server),
+                crate::execution::RankStream::Tcp(client),
+            )
+        };
+
+        // 1. None offload is always allowed with RankPeers::Processes.
+        let (s0, _c0) = make_stream();
+        let peers_one = crate::execution::RankPeers::Processes(vec![s0]);
+        assert!(validate_rank_process_offload(Some(&peers_one), None).is_ok());
+
+        // 2. Single-process memory store is rejected with RankPeers::Processes,
+        //    and allowed when peers is None.
+        let geo = geometry(64, &[("kv", 4096)], 4096);
+        let mem_layout = flare_selene::Layout::new(std::slice::from_ref(&geo)).unwrap();
+        let mem_prep = offload::prepare_with_inputs(
+            &PrefixCacheOffload {
+                memory_bytes: Some(mem_layout.page_record_bytes * 4),
+                compression: offload::KvCompression::Cpu,
+                ..Default::default()
+            },
+            [5; 32],
+            vec![geo.clone()],
+            vec![(0, 0)],
+            PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: None,
+                integrated: false,
+                max_sequence_pages: None,
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        let mem_shared = mem_prep.into_shared().unwrap();
+        let mem_binding =
+            crate::offload::Binding::new(SeleneBinding::new(mem_shared, 0), Vec::new(), None);
+        assert!(validate_rank_process_offload(None, Some(&mem_binding)).is_ok());
+        let err = validate_rank_process_offload(Some(&peers_one), Some(&mem_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the host prefix store requires every rank in one process"),
+            "{err}"
+        );
+
+        // 3. Multi-host pool-only binding: rejected before join_rank_zero,
+        //    accepted for exact peer count after join_rank_zero, rejected for mismatched count.
+        let mut manager = selene_manager::testing::Manager::new();
+        manager.run();
+        let pool_opts = PoolOptions {
+            address: manager.address(),
+            ca: None,
+        };
+        let fp = flare_selene::geometry::fingerprint(std::slice::from_ref(&geo));
+        let offer0 = PoolOffer {
+            enabled: true,
+            identity: [6; 32],
+            layout: fp,
+            codec_profile: None,
+            rank: 0,
+            world: 2,
+            gpu_uuid: [1; 16],
+        };
+        let offer1 = PoolOffer {
+            enabled: true,
+            identity: [6; 32],
+            layout: fp,
+            codec_profile: None,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [2; 16],
+        };
+        let records = vec![offer0.encode(), offer1.encode()];
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let peer_records = records.clone();
+        let peer_peers_handle = std::thread::spawn(move || {
+            pool_peer(offer1, &peer_records, || {
+                Ok(vec![rx.recv().unwrap(), Vec::new()])
+            })
+            .unwrap()
+            .unwrap()
+        });
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let zero_peers = pool_rank_zero(offer0, &records, &[(addr, addr)], |mut offers| {
+            tx.send(offers.remove(1)).unwrap();
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let peer_peers = peer_peers_handle.join().unwrap();
+
+        let peer_pool_opts = pool_opts.clone();
+        let peer_geo = geo.clone();
+        let peer_handle = std::thread::spawn(move || {
+            let (mut pool, _) = PoolBuilder {
+                options: &peer_pool_opts,
+                identity: [6; 32],
+                geometry: std::slice::from_ref(&peer_geo),
+                gpu_uuids: vec![[2; 16]],
+                registration_context: 1,
+                budget: Budget {
+                    host: Ok(u64::MAX),
+                    devices: vec![(u64::MAX, false)],
+                },
+                peers: Some(peer_peers),
+                disk: false,
+            }
+            .start(Arc::new(IdentityRegistrar))
+            .unwrap();
+            pool.close().unwrap();
+        });
+
+        struct NoCopies;
+        impl offload::CopierFactory for NoCopies {
+            fn mapped(
+                &self,
+                _: &[(usize, i32)],
+                _: Vec<flare_selene::CacheGeometry>,
+                _: &flare_selene::slab::SlabPool,
+            ) -> flare_selene::Result<flare_selene::SharedCopier> {
+                panic!("no mapped copier expected")
+            }
+            fn unmapped(
+                &self,
+                _: &[(usize, i32)],
+                _: Vec<flare_selene::CacheGeometry>,
+            ) -> flare_selene::Result<Box<dyn flare_selene::PageCopier>> {
+                panic!("no unmapped copier expected")
+            }
+        }
+
+        let mut startup = Startup::default();
+        startup
+            .start_pool(
+                PoolBuilder {
+                    options: &pool_opts,
+                    identity: [6; 32],
+                    geometry: std::slice::from_ref(&geo),
+                    gpu_uuids: vec![[1; 16]],
+                    registration_context: 0,
+                    budget: Budget {
+                        host: Ok(u64::MAX),
+                        devices: vec![(u64::MAX, false)],
+                    },
+                    peers: Some(zero_peers),
+                    disk: false,
+                },
+                Arc::new(IdentityRegistrar),
+                Ok,
+            )
+            .unwrap();
+        let prep = offload::prepare_with_inputs(
+            &PrefixCacheOffload {
+                memory_bytes: Some(0),
+                pool: Some(pool_opts),
+                ..Default::default()
+            },
+            [6; 32],
+            vec![geo],
+            vec![(0, 0)],
+            PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: Some((0, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        startup.attach(prep, &NoCopies).unwrap();
+        let pool_binding =
+            crate::offload::Binding::new(startup.binding(0).unwrap(), Vec::new(), None);
+
+        // Before join_rank_zero: rejected with the single-process error.
+        let pre_join_err = validate_rank_process_offload(Some(&peers_one), Some(&pool_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pre_join_err.contains("the host prefix store requires every rank in one process"),
+            "{pre_join_err}"
+        );
+
+        // Join rank zero with 1 peer agreeing no disk store.
+        let summary = offload::sharded::join_rank_zero(startup.shared(), &[(addr, addr)], |_| {
+            Ok(vec![Vec::new(), vec![0]])
+        })
+        .unwrap();
+        assert_eq!(summary.as_deref(), Some("pool only, restores only"));
+
+        // After join_rank_zero: accepted for 1 peer, rejected for 2 peers.
+        assert!(validate_rank_process_offload(Some(&peers_one), Some(&pool_binding)).is_ok());
+        let (s1, _c1) = make_stream();
+        let (s2, _c2) = make_stream();
+        let peers_two = crate::execution::RankPeers::Processes(vec![s1, s2]);
+        let mismatch_err = validate_rank_process_offload(Some(&peers_two), Some(&pool_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch_err.contains("the host prefix store requires every rank in one process"),
+            "{mismatch_err}"
+        );
+
+        peer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn collect_engram_stats_deduplicates_shared_and_aggregates_partitioned_local_ranks() {
+        use crate::engram::{Binding, Index, Plane, Planes, Shared, Table};
+        use crate::execution::{ExecutionManifest, RankPeers};
+
+        let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
+            engram,
+            collectives: None,
+            cache: None,
+            offload: None,
+            abi_version: 1,
+            completion_token_capacity: 64,
+            context: device as usize + 1,
+            device,
+            max_active: 1,
+            input_frame_bytes: 0,
+            buffers: Vec::new(),
+            graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(),
+            tuning_graphs: Vec::new(),
+            persistent_workers: Vec::new(),
+        };
+
+        let make_shared = |partition: Option<usize>, ranks: usize| {
+            Shared::layout_fixture(
+                Index {
+                    tables: vec![Table {
+                        planes: Planes::two(
+                            Plane {
+                                file: partition.unwrap_or(0),
+                                offset: 0,
+                                nbytes: 2560,
+                                row_bytes: 256,
+                            },
+                            Plane {
+                                file: partition.unwrap_or(0),
+                                offset: 2560,
+                                nbytes: 80,
+                                row_bytes: 8,
+                            },
+                        ),
+                        partition,
+                        heads: 8,
+                        weights: "w".into(),
+                        scales: Some("s".into()),
+                        hashes: "h".into(),
+                        event: "ready".into(),
+                        request: Some("req".into()),
+                        prefetch: Some(("prefetch".into(), 64)),
+                    }],
+                },
+                ranks,
+            )
+        };
+
+        // 1. No Engram binding -> empty Vec and zero flare_engram_ metrics rendered.
+        let none_stats = collect_engram_stats(&empty_manifest(0, None), None);
+        assert!(none_stats.is_empty());
+        let mut metrics = super::super::metrics::Metrics::new(16, 16, 0, 64);
+        metrics.engram = none_stats;
+        assert!(!metrics.render().contains("flare_engram_"));
+
+        // 2. Single rank -> 1 store.
+        let single = make_shared(None, 1);
+        let single_stats = collect_engram_stats(
+            &empty_manifest(
+                0,
+                Some(Binding {
+                    shared: single.clone(),
+                    rank: 0,
+                    events: vec![1],
+                }),
+            ),
+            None,
+        );
+        assert_eq!(single_stats.len(), 1);
+        assert!(Arc::ptr_eq(&single_stats[0], &single.stats()));
+
+        // 3. Replicated/shared 4-rank in-process TP -> deduplicated to 1 (no double-counting).
+        let shared4 = make_shared(None, 4);
+        shared4.stats().record_for_test(12, 8192, 0, 0);
+        let shared_manifests: Vec<_> = (0..4)
+            .map(|r| {
+                empty_manifest(
+                    r as i32,
+                    Some(Binding {
+                        shared: shared4.clone(),
+                        rank: r,
+                        events: vec![r + 1],
+                    }),
+                )
+            })
+            .collect();
+        let peers_shared = RankPeers::Threads(shared_manifests[1..].to_vec());
+        let dedup_stats = collect_engram_stats(&shared_manifests[0], Some(&peers_shared));
+        assert_eq!(dedup_stats.len(), 1);
+        metrics.engram = dedup_stats;
+        let rendered_shared = metrics.render();
+        assert!(rendered_shared.contains("flare_engram_gathers_total 12\n"));
+        assert!(rendered_shared.contains("flare_engram_row_cache_bytes 8192\n"));
+
+        // 4. Rank-partitioned 4-rank in-process TP -> all 4 distinct rank stores collected & summed.
+        let partitioned: Vec<_> = (0..4)
+            .map(|r| {
+                let s = make_shared(Some(r), 1);
+                s.stats().record_for_test(
+                    (r as u64 + 1) * 5,
+                    4096,
+                    (r as u64 + 1) * 100,
+                    u64::from(r == 3),
+                );
+                s
+            })
+            .collect();
+        let part_manifests: Vec<_> = partitioned
+            .iter()
+            .enumerate()
+            .map(|(r, shared)| {
+                empty_manifest(
+                    r as i32,
+                    Some(Binding {
+                        shared: shared.clone(),
+                        rank: 0,
+                        events: vec![r + 1],
+                    }),
+                )
+            })
+            .collect();
+        let peers_part = RankPeers::Threads(part_manifests[1..].to_vec());
+        let part_stats = collect_engram_stats(&part_manifests[0], Some(&peers_part));
+        assert_eq!(part_stats.len(), 4);
+        for (got, expected) in part_stats.iter().zip(&partitioned) {
+            assert!(Arc::ptr_eq(got, &expected.stats()));
+        }
+        metrics.engram = part_stats;
+        let rendered_part = metrics.render();
+        assert!(rendered_part.contains("flare_engram_gathers_total 50\n"));
+        assert!(rendered_part.contains("flare_engram_row_cache_bytes 16384\n"));
+        assert!(rendered_part.contains("flare_engram_prefetch_rows_loaded_total 1000\n"));
+        assert!(rendered_part.contains("flare_engram_prefetch_errors_total 1\n"));
+
+        // 5. Partial sharing (2 delivery groups across 4 ranks) -> deduplicated to 2 stores.
+        let group_a = make_shared(Some(0), 2);
+        let group_b = make_shared(Some(1), 2);
+        let mixed_manifests = vec![
+            empty_manifest(
+                0,
+                Some(Binding {
+                    shared: group_a.clone(),
+                    rank: 0,
+                    events: vec![1],
+                }),
+            ),
+            empty_manifest(
+                1,
+                Some(Binding {
+                    shared: group_a.clone(),
+                    rank: 1,
+                    events: vec![2],
+                }),
+            ),
+            empty_manifest(
+                2,
+                Some(Binding {
+                    shared: group_b.clone(),
+                    rank: 0,
+                    events: vec![3],
+                }),
+            ),
+            empty_manifest(
+                3,
+                Some(Binding {
+                    shared: group_b.clone(),
+                    rank: 1,
+                    events: vec![4],
+                }),
+            ),
+        ];
+        let peers_mixed = RankPeers::Threads(mixed_manifests[1..].to_vec());
+        let mixed_stats = collect_engram_stats(&mixed_manifests[0], Some(&peers_mixed));
+        assert_eq!(mixed_stats.len(), 2);
+        assert!(Arc::ptr_eq(&mixed_stats[0], &group_a.stats()));
+        assert!(Arc::ptr_eq(&mixed_stats[1], &group_b.stats()));
+
+        // 6. Multi-process peers -> only rank 0's local store is in-process.
+        let (peer_stream, _client) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (crate::execution::RankStream::Tcp(server), client)
+        };
+        let peers_proc = RankPeers::Processes(vec![peer_stream]);
+        let proc_stats = collect_engram_stats(&part_manifests[0], Some(&peers_proc));
+        assert_eq!(proc_stats.len(), 1);
+        assert!(Arc::ptr_eq(&proc_stats[0], &partitioned[0].stats()));
     }
 }
 

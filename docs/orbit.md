@@ -338,11 +338,12 @@ is unsupported use host `MemTotal` and `MemAvailable`. Unsupported metrics appea
 as missing values rather than zero. The dashboard's weight bandwidth is a model
 estimate, not a hardware memory-traffic counter.
 
-STATUS carries three lists beside the node's identity and free cache space.
+STATUS carries three lists beside the node's identity, free cache space, and
+cgroup-clamped host RAM totals (`host_memory_total` and `host_memory_free`).
 
 | List | Entry |
 | --- | --- |
-| `gpus` | Index, UUID, name, revision, memory total and free, and the running group holding the GPU, if any; METRICS adds utilization, temperature, and SM clock where present |
+| `gpus` | Index, UUID, name, revision, memory total and free, whether the GPU is integrated (`integrated`), and the running group holding the GPU, if any; METRICS adds utilization, temperature, and SM clock where present |
 | `groups` | Every group the agent runs or retains, oldest first: identifier, name, core, rank, GPUs, pid, state, exit status, uptime |
 | `cores` | Every cache directory: name, files with sizes, whether its stored data verified, bytes on disk |
 
@@ -452,9 +453,11 @@ nodes = ["maxwell", "hertz"]
 when the command names none, puts the group's `serving` words before the
 command line's serving options so the command line overrides them, and puts the
 group's `rank_zero` words before explicit command-line HTTP options. It takes
-`nodes`, `gpus`, `roce_ring`, `roce_chain`, `transfer_streams`, `executable`,
-`publisher_keys`, and `trust_store`
-as constraints when the command line gives none. `nodes` lists candidate
+`nodes`, `gpus`, `roce_ring`, `roce_chain`, `roce_hairpin`, `transfer_streams`,
+`executable`, `publisher_keys`, and `trust_store`
+as constraints when the command line gives none (`roce_hairpin` defaults to
+`false` when absent in pre-existing records so saved ring/chain groups keep
+host CPU proxy relaying unless updated). `nodes` lists candidate
 nodes in rank order; `gpus` lists the NVML indices every member uses on its
 node. A group without them is placed from the whole orbit.
 
@@ -703,7 +706,7 @@ with a message; an ERROR closes the session.
 
 | Frame | Direction | Body | Effect |
 | --- | --- | --- | --- |
-| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress |
+| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress`, optional `roce_hairpin` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress; `roce_hairpin` advertises `Grant.roce_hairpin` handling |
 | PAIR | Controller to node | Code proof | Authorizes the controller as described above |
 | HAVE | Controller or node to node | Kind, name, size | Whether the cache holds the entry at that size |
 | PUT | Controller to node | Kind, name, size, optional ranges, then bytes | Stores an executable or core bytes at their offsets in a sparse file of the core's length |
@@ -714,13 +717,13 @@ with a message; an ERROR closes the session.
 | FETCH_FABRIC | Node to fabric peer | Grant, source and destination ranks, rail, file name, size, ranges | Pulls directly or through signed ring endpoints; only the destination stores the bytes |
 | GET | Controller to node | Absolute path, offset, length | Streams up to 256 MiB of a node-local file, used to mirror a core's header and index |
 | STAT | Controller to node | Absolute path | The core file's size and its companions' names and sizes |
-| DOWNLOAD | Controller to node | Repository, resolved revision, filename, offline and tensor-parallel options, public publisher profiles, optional access token | Acquires a pinned core into the node's Flare model cache and returns the cache entry's absolute path; a controller that negotiated progress receives DOWNLOAD_PROGRESS frames before the reply, with final transferred, total, verified, and free-space fields |
+| DOWNLOAD | Controller to node | Repository, resolved revision, filename, offline and tensor-parallel options, public publisher profiles, optional access token | Acquires a pinned core into the node's Flare model cache and returns the absolute path to the cache entry's primary core file; a controller that negotiated progress receives DOWNLOAD_PROGRESS frames before the reply, with final transferred, total, verified, and free-space fields |
 | DOWNLOAD_PROGRESS | Node to controller | Transferred and verified byte counts, optional cumulative network total, and advisory transport and model-cache free bytes | Live progress for the DOWNLOAD in progress; advisory and absent unless both HELLO frames advertised `download_progress` |
 | RUN | Controller to node | Grant, rank, optional cached executable name, publisher profile | Starts this host's rank on the GPUs the grant's member names, beside other groups on other GPUs, then streams LOG and EXIT; an absent or null executable name selects the agent's installed Flare |
 | ATTACH | Controller to node | Group identifier, required when several groups are on the node | Streams the rank's retained output, then live output |
 | STOP | Controller to node | Group identifier, required when several groups are on the node | Sends SIGTERM to the rank |
 | REMOVE | Controller to node | Exact group identifier | Removes completed run history; refuses a running rank and preserves cached cores |
-| STATUS | Controller to node | Optional `toward` address | Name, keys, controller-set revision, free cache space, every GPU with its UUID, revision, memory and holding group, every group the agent runs or retains with its name, rank, GPUs, state and uptime, every core cache directory with its files and verification state, and the local address routing selects toward `toward` |
+| STATUS | Controller to node | Optional `toward` address | Name, keys, controller-set revision, free cache space, host RAM total and available bytes, every GPU with its UUID, revision, memory, integrated-memory flag and holding group, every group the agent runs or retains with its name, rank, GPUs, state and uptime, every core cache directory with its files and verification state, and the local address routing selects toward `toward` |
 | METRICS | Controller to node | None | The GPUs as the agent's sampler last read them, with utilization, temperature, clock and holding group, and every group with the metrics document its rank-zero process last served |
 | LOG, EXIT | Node to controller | Line; exit status | Output and completion of a serving rank |
 
@@ -764,6 +767,7 @@ serving bytes to another node.
   },
   "single_host": false,
   "roce_chain": false,
+  "roce_hairpin": false,
   "issued": 1792420200,
   "expires": 1792420800
 }
@@ -778,10 +782,11 @@ The grant serializes its core record under the JSON key `package`, which keeps
 signed grants stable. `package.length` is the primary file's size, which names
 cache entries together with `package.export`. `source` names the node holding
 the core and is `null` when the controller holds it. `issued` and `expires` are
-Unix seconds; a grant authorizes RUN for ten minutes. The grant that authorizes
-transfers is signed first, and the controller signs the grant again with a new
-ten-minute window immediately before RUN, so transfer time does not consume
-the launch window.
+Unix seconds; each signed grant is valid for ten minutes. The controller signs
+a fresh grant immediately before each transfer phase (after controller-side
+uploads and before peer transfers), re-signs to resume a multi-file peer
+transfer if its grant expires after staging files, and signs again immediately
+before RUN, so transfer time does not consume the launch window.
 
 The signature covers the exact serialized JSON body in the signed record.
 A node accepts a RUN only when the grant names its own key at the requested rank,
@@ -860,6 +865,17 @@ within one protocol version. A controller sets it only when it can consume progr
 frames; an agent sends DOWNLOAD_PROGRESS only to a controller that set it.
 A peer that omits the field exchanges DOWNLOAD as one request and one reply,
 with no progress frames.
+
+HELLO's optional `roce_hairpin` flag advertises that an agent reads
+`Grant.roce_hairpin`, passes `--roce-hairpin` when launching a hardware-hairpin
+ring or chain grant, and passes `--roce-proxy` when launching a ring or chain
+grant with `roce_hairpin == false`. Both `flare orbit run` and
+`flare run --hosts` reject `--roce-ring` and `--roce-chain` rank launches
+against protocol-7 agents that omit `roce_hairpin`, and the explicit
+`--roce-hairpin` argument causes pre-hairpin executables supplied via
+`--executable` to reject hardware-hairpin grants rather than silently running
+CPU relay. TCP-only `flare orbit push` does not launch ranks and does not
+require `Hello.roce_hairpin`.
 
 ## Limitations
 

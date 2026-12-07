@@ -20,6 +20,32 @@ pub(super) struct ExternalExtentTable {
     pub directory: String,
 }
 
+/// One scattered 2D or 3D slice extracted from each record of a `StridedInitializer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StridedField {
+    pub allocation: String,
+    pub destination_offset: usize,
+    pub destination_stride: usize,
+    pub source_offset: usize,
+    pub nbytes: usize,
+    /// Inner repeat count per record (`1` for a single contiguous run per record).
+    pub inner_count: usize,
+    /// Source byte stride between consecutive inner runs when `inner_count > 1` (`0` otherwise).
+    pub inner_source_stride: usize,
+    /// Destination byte stride between consecutive inner runs when `inner_count > 1` (`0` otherwise).
+    pub inner_destination_stride: usize,
+}
+
+/// Fixed-stride source records scattered into destination allocations during payload load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StridedInitializer {
+    pub resource: String,
+    pub offset: u64,
+    pub record_stride: usize,
+    pub record_count: usize,
+    pub fields: Vec<StridedField>,
+}
+
 #[derive(Debug)]
 pub(super) struct Core {
     pub resources: HashMap<String, super::protobuf::wire::Span>,
@@ -33,6 +59,38 @@ pub(super) struct Core {
     pub context: Context,
     pub events: Vec<String>,
     pub external_extents: Vec<ExternalExtentTable>,
+    pub strided_initializers: Vec<StridedInitializer>,
+}
+
+impl Core {
+    /// Total bytes written into `allocation` by `strided_initializers`.
+    pub(super) fn strided_destination_bytes(&self, allocation: &str) -> usize {
+        let mut total = 0usize;
+        for strided in &self.strided_initializers {
+            for field in &strided.fields {
+                if field.allocation == allocation {
+                    let inner = field.inner_count.max(1);
+                    total = total.saturating_add(
+                        strided
+                            .record_count
+                            .saturating_mul(inner)
+                            .saturating_mul(field.nbytes),
+                    );
+                }
+            }
+        }
+        total
+    }
+
+    /// Total source bytes read from storage by `strided_initializers`.
+    pub(super) fn strided_read_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for strided in &self.strided_initializers {
+            let bytes = (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
+            total = total.saturating_add(bytes);
+        }
+        total
+    }
 }
 
 #[derive(Debug, Default)]
@@ -341,6 +399,7 @@ impl Core {
                     || ![0, 1, 2].contains(&s.capacity)
                     || s.unit_bytes == 0
                     || s.maximum == 0
+                    || s.minimum > s.maximum
                     || s.maximum > i32::MAX as u64
                     || !a.alignment.is_power_of_two()
                     || s.unit_bytes
@@ -490,6 +549,83 @@ impl Core {
         }
         for a in &self.allocations {
             self.validate_relocations(a.nbytes, &a.relocations)?;
+        }
+        if !self.strided_initializers.is_empty() {
+            let mut plain_ranges: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
+            let mut strided_ranges: HashMap<&str, Vec<crate::core::schema::StridedDestination>> =
+                HashMap::new();
+            for a in &self.allocations {
+                if !a.data_spans.is_empty() {
+                    let entry = plain_ranges.entry(a.name.as_str()).or_default();
+                    for [offset, size] in a.spans() {
+                        entry.push((offset as u64, (offset + size) as u64));
+                    }
+                }
+            }
+            for strided in &self.strided_initializers {
+                if strided.resource.is_empty()
+                    || strided.fields.is_empty()
+                    || strided.fields.len() > crate::core::schema::MAX_STRIDED_FIELDS
+                {
+                    return Err(invalid("invalid strided initializer"));
+                }
+                let span = self
+                    .resources
+                    .get(&strided.resource)
+                    .ok_or_else(|| invalid("strided initializer names an absent resource"))?;
+                let slice_avail = span
+                    .nbytes
+                    .checked_sub(strided.offset)
+                    .ok_or_else(|| invalid("strided initializer offset exceeds resource"))?;
+                crate::core::schema::validate_strided_source(
+                    strided.record_stride as u64,
+                    strided.record_count as u64,
+                    slice_avail,
+                )
+                .ok_or_else(|| invalid("strided initializer exceeds its source resource"))?;
+                for field in &strided.fields {
+                    let alloc = self
+                        .allocations
+                        .iter()
+                        .find(|a| a.name == field.allocation)
+                        .ok_or_else(|| invalid("strided initializer names an absent allocation"))?;
+                    if alloc.sizing.is_some() || matches!(alloc.memory, Memory::Peer) {
+                        return Err(invalid(
+                            "strided initializer cannot target runtime-sized or peer allocations",
+                        ));
+                    }
+                    let validated = crate::core::schema::validate_strided_field_3d(
+                        strided.record_stride as u64,
+                        strided.record_count as u64,
+                        field.destination_offset as u64,
+                        field.destination_stride as u64,
+                        field.source_offset as u64,
+                        field.nbytes as u64,
+                        field.inner_count as u64,
+                        field.inner_source_stride as u64,
+                        field.inner_destination_stride as u64,
+                        alloc.nbytes as u64,
+                    )
+                    .ok_or_else(|| invalid("invalid strided initializer field geometry"))?;
+                    strided_ranges
+                        .entry(field.allocation.as_str())
+                        .or_default()
+                        .push(crate::core::schema::StridedDestination {
+                            destination_offset: field.destination_offset as u64,
+                            outer_count: strided.record_count as u64,
+                            outer_stride: field.destination_stride as u64,
+                            inner_count: validated.inner_count,
+                            inner_stride: validated.inner_destination_stride,
+                            nbytes: field.nbytes as u64,
+                        });
+                }
+            }
+            for (name, strided) in &strided_ranges {
+                let plain = plain_ranges.get(name).map_or(&[][..], Vec::as_slice);
+                if !crate::core::schema::validate_allocation_disjointness(plain, strided) {
+                    return Err(invalid("strided initializer destination ranges overlap"));
+                }
+            }
         }
         let mut modules = HashSet::new();
         for module in &self.modules {
@@ -693,6 +829,7 @@ mod tests {
             execution: None,
             context: Context::default(),
             external_extents: vec![],
+            strided_initializers: vec![],
             graphs: vec![Graph {
                 name: "copy".into(),
                 flags: 0,
@@ -778,6 +915,7 @@ mod tests {
             capacity: 0,
             unit_bytes: 300,
             maximum: 100,
+            minimum: 0,
         });
         assert_eq!(a.extent(), 30208);
         value.reservations.push(Reservation {
@@ -918,5 +1056,173 @@ mod tests {
             value.graphs[0].flags = flags;
             assert!(value.validate().is_err(), "flags={flags}");
         }
+    }
+
+    #[test]
+    fn sizing_minimum_and_strided_initializers_validate_bounds_and_overlap() {
+        use super::super::protobuf::wire::Sizing;
+
+        let mut value = core();
+        value.allocations[0].address = Some(0x2000_0000_0000);
+        value.allocations[0].nbytes = 0;
+        value.allocations[0].file = None;
+        value.allocations[0].data_spans.clear();
+        value.allocations[0].sizing = Some(Sizing {
+            capacity: 2,
+            unit_bytes: 4096,
+            minimum: 4,
+            maximum: 8,
+        });
+        value.reservations.push(Reservation {
+            address: 0x2000_0000_0000,
+            nbytes: 32768,
+        });
+        value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().minimum = 9;
+        assert!(value.validate().is_err());
+
+        let mut strided_core = core();
+        strided_core.resources.insert(
+            "strided/0".into(),
+            super::super::protobuf::wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: 256,
+            },
+        );
+        strided_core.allocations = vec![
+            Allocation {
+                name: "w1".into(),
+                nbytes: 128,
+                alignment: 64,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+            },
+            Allocation {
+                name: "w2".into(),
+                nbytes: 64,
+                alignment: 64,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+            },
+        ];
+        strided_core.strided_initializers.push(StridedInitializer {
+            resource: "strided/0".into(),
+            offset: 0,
+            record_stride: 64,
+            record_count: 4,
+            fields: vec![
+                StridedField {
+                    allocation: "w1".into(),
+                    destination_offset: 0,
+                    destination_stride: 32,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 1,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+                StridedField {
+                    allocation: "w2".into(),
+                    destination_offset: 0,
+                    destination_stride: 16,
+                    source_offset: 32,
+                    nbytes: 16,
+                    inner_count: 1,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+            ],
+        });
+        strided_core.validate().unwrap();
+        assert_eq!(strided_core.strided_destination_bytes("w1"), 128);
+        assert_eq!(strided_core.strided_destination_bytes("w2"), 64);
+        assert_eq!(strided_core.strided_read_bytes(), 256);
+
+        // Overlapping destination span with a contiguous data_span fails.
+        strided_core.allocations[0].file = Some("w1.bin".into());
+        strided_core.allocations[0].data_spans = vec![[32, 16]];
+        assert!(strided_core.validate().is_err());
+    }
+
+    #[test]
+    fn strided_3d_interleaved_column_shards_validate_disjointness_and_byte_totals() {
+        let mut value = core();
+        value.allocations = vec![Allocation {
+            name: "experts".into(),
+            nbytes: 2048,
+            alignment: 64,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: None,
+            memory: Memory::Device,
+            sizing: None,
+        }];
+        for key in ["strided/0", "strided/1"] {
+            value.resources.insert(
+                key.into(),
+                super::super::protobuf::wire::Span {
+                    filename: String::new(),
+                    offset: 0,
+                    nbytes: 1024,
+                },
+            );
+        }
+        // Two column shards populate 4 experts of [8 rows, 64 bytes/row] = 2048 bytes.
+        let shard = |resource: &str, destination_offset: usize| StridedInitializer {
+            resource: resource.into(),
+            offset: 0,
+            record_stride: 256,
+            record_count: 4,
+            fields: vec![StridedField {
+                allocation: "experts".into(),
+                destination_offset,
+                destination_stride: 512,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 8,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+        };
+        value.strided_initializers.push(shard("strided/0", 0));
+        value.strided_initializers.push(shard("strided/1", 32));
+        value.validate().unwrap();
+        assert_eq!(value.strided_destination_bytes("experts"), 2048);
+        assert_eq!(value.strided_read_bytes(), 2048);
+
+        // One-byte phase overlap between the two interleaved column shards is rejected.
+        value.strided_initializers[1].fields[0].destination_offset = 31;
+        assert!(value.validate().is_err());
+
+        // Restoring disjoint offset succeeds; overlapping with a plain data span is rejected.
+        value.strided_initializers[1].fields[0].destination_offset = 32;
+        value.validate().unwrap();
+        value.allocations[0].file = Some("plain.bin".into());
+        value.allocations[0].data_spans = vec![[512, 32]];
+        assert!(value.validate().is_err());
+
+        // Inner stride smaller than nbytes is rejected.
+        value.allocations[0].file = None;
+        value.allocations[0].data_spans.clear();
+        value.strided_initializers[0].fields[0].inner_destination_stride = 16;
+        assert!(value.validate().is_err());
+
+        // Nonzero inner stride with inner_count <= 1 is rejected.
+        value.strided_initializers[0].fields[0].inner_destination_stride = 64;
+        value.strided_initializers[0].fields[0].inner_count = 1;
+        assert!(value.validate().is_err());
     }
 }

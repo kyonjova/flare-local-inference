@@ -430,6 +430,7 @@ pub struct Review {
     core: VerifiedCore,
     resolved: ResolvedIdentity,
     pub disclosure: Disclosure,
+    pub selected_deployment: Option<flare_helios::runtime_core::SelectedDeployment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -452,6 +453,8 @@ pub struct ReviewOptions {
     pub trust_store: Option<PathBuf>,
     pub rank: Option<usize>,
     pub tensor_parallel: Option<u32>,
+    pub deployment_id: Option<String>,
+    pub capability_selection: Option<flare_helios::runtime_core::CapabilitySelection>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -462,10 +465,9 @@ pub struct Acceptance {
 
 /// Authenticate signed metadata and disclose identity without accepting terms or reading stdin.
 pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result<Disclosure> {
-    use flare_helios::core::{container, protection, reader};
-    if reader::declared_format(root)?.as_deref() != Some(container::PAYLOAD_FORMAT) {
-        return Ok(review(root, options)?.disclosure);
-    }
+    use flare_helios::core::{protection, reader};
+    use flare_helios::runtime_core::{CoreFormat, NativeResources, verify_legacy_metadata};
+    let format = NativeResources::core_format(root)?;
     let resolved = resolve_identity_with(
         root,
         &options.publisher_keys,
@@ -473,27 +475,65 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
         &options.hub,
         options.trust_store.as_deref(),
     )?;
-    let metadata = reader::Metadata::open(root)?;
-    let verified = protection::verify_metadata(
-        &metadata,
-        &resolved.profiles,
-        protection::Selection::Catalog,
+    match format {
+        CoreFormat::Payload => {
+            let metadata = reader::Metadata::open(root)?;
+            let verified = protection::verify_metadata(
+                &metadata,
+                &resolved.profiles,
+                protection::Selection::Catalog,
+            )?;
+            let publisher = verified
+                .core()
+                .publisher
+                .as_ref()
+                .ok_or("core has no publisher metadata")?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher().fingerprint(),
+                namespace: publisher.namespace.clone(),
+                publisher: verified.publisher().name.clone(),
+                official_source: publisher.official_source.clone(),
+                license_name: (!publisher.license_name.is_empty())
+                    .then(|| publisher.license_name.clone()),
+                license_url: (!publisher.license_link.is_empty())
+                    .then(|| publisher.license_link.clone()),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+        CoreFormat::Legacy => {
+            let verified = verify_legacy_metadata(root, &resolved.profiles, options.rank)?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher.fingerprint(),
+                namespace: verified.publisher.namespace.clone(),
+                publisher: verified.publisher.name,
+                official_source: verified.official_source,
+                license_name: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.name.is_empty()).then(|| license.name.clone())),
+                license_url: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.link.is_empty()).then(|| license.link.clone())),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+    }
+}
+
+/// Read the authenticated model ID and serving aliases from a core's catalog before
+/// selecting a deployment so model-scoped configuration defaults can apply first.
+pub fn catalog_model_names(root: &Path, options: &ReviewOptions) -> Result<Vec<String>> {
+    let resolved = resolve_identity_with(
+        root,
+        &options.publisher_keys,
+        &options.profiles,
+        &options.hub,
+        options.trust_store.as_deref(),
     )?;
-    let publisher = verified
-        .core()
-        .publisher
-        .as_ref()
-        .ok_or("core has no publisher metadata")?;
-    Ok(Disclosure {
-        fingerprint: verified.publisher().fingerprint(),
-        namespace: publisher.namespace.clone(),
-        publisher: verified.publisher().name.clone(),
-        official_source: publisher.official_source.clone(),
-        license_name: (!publisher.license_name.is_empty()).then(|| publisher.license_name.clone()),
-        license_url: (!publisher.license_link.is_empty()).then(|| publisher.license_link.clone()),
-        identity: resolved.identity,
-        remembered: resolved.remembered.is_some(),
-    })
+    VerifiedCore::catalog_model_names(root, &resolved.profiles).map_err(|e| e.to_string().into())
 }
 
 /// Authenticate the selected core, retaining its resource owners until consent.
@@ -505,22 +545,40 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         &options.hub,
         options.trust_store.as_deref(),
     )?;
-    let core = match options.tensor_parallel {
-        Some(size)
-            if matches!(
-                flare_helios::runtime_core::NativeResources::core_format(root),
-                Ok(flare_helios::runtime_core::CoreFormat::Payload)
-            ) =>
-        {
-            let rank = options
-                .rank
-                .map(u32::try_from)
-                .transpose()
-                .map_err(|_| "rank exceeds the core rank domain")?;
-            VerifiedCore::open_tensor_parallel(root, &resolved.profiles, size, rank)
-        }
-        _ => VerifiedCore::open(root, &resolved.profiles, options.rank),
-    }?;
+    let is_payload = matches!(
+        flare_helios::runtime_core::NativeResources::core_format(root),
+        Ok(flare_helios::runtime_core::CoreFormat::Payload)
+    );
+    let rank_u32 = options
+        .rank
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| "rank exceeds the core rank domain")?;
+    let (core, selected_deployment) = if let Some(deployment_id) = &options.deployment_id
+        && is_payload
+    {
+        (
+            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?,
+            None,
+        )
+    } else if let Some(selection) = &options.capability_selection {
+        VerifiedCore::open_for_capabilities(
+            root,
+            &resolved.profiles,
+            selection,
+            options.tensor_parallel,
+            options.rank,
+        )?
+    } else if let Some(size) = options.tensor_parallel
+        && is_payload
+    {
+        (
+            VerifiedCore::open_tensor_parallel(root, &resolved.profiles, size, rank_u32)?,
+            None,
+        )
+    } else {
+        (VerifiedCore::open(root, &resolved.profiles, options.rank)?, None)
+    };
     let disclosure = Disclosure {
         fingerprint: resolved.claim.signer.clone(),
         namespace: resolved.claim.namespace.clone(),
@@ -535,6 +593,7 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         core,
         resolved,
         disclosure,
+        selected_deployment,
     })
 }
 
@@ -799,6 +858,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("conflicting identities"), "{error}");
+    }
+
+    #[test]
+    fn review_key_profile_rejects_unknown_container_format() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("model.safetensors");
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "unknown-format"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        let options = ReviewOptions {
+            trust_store: Some(dir.path().join("trust.toml")),
+            ..Default::default()
+        };
+        for root in [file_path.as_path(), dir.path()] {
+            let err = review_key_profile(root, &options).unwrap_err();
+            assert!(
+                err.to_string().contains("not a Flare safetensors core"),
+                "{err}"
+            );
+        }
     }
 }
 

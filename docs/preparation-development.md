@@ -91,7 +91,11 @@ before the session's capture guard forbids further kernel resolution.
   their workspaces do not coexist with retained graph intermediates, while
   cuBLAS warmup workspaces are seeded into `CoreStorage.warmup_pool()` so they
   stay outside transient and graph pools while remaining inside declared core
-  mappings. Ranks
+  mappings. Entering `CoreStorage` binds `b12x`'s device-constant allocator hook
+  (`b12x._lib.device_constants.persistent_constant_allocator`, when present) to
+  route immutable `b12x` device constants into persistent VMM storage
+  (`persistent_empty`), isolating them from process-global caches and clearing
+  the scope before persistent mappings unmap on `CoreStorage.close()`. Ranks
   synchronize before each warmup and each capture. Retain compiled kernel owners
   until native replay has drained. Compiled forwards retain Inductor memory-pool
   planning, storage reuse, and default peak-memory operation reordering; callers
@@ -99,6 +103,37 @@ before the session's capture guard forbids further kernel resolution.
   override mapping (for example, `{'reorder_for_peak_memory': False}`) through
   `capture_forwards` to `ForwardCache`, where it merges over the module defaults
   without mutating them.
+- **Reuse repeated layer patterns through staged forward compilation.** A
+  prepared forward may implement `compiled_stages()` returning an ordered
+  sequence of `CompiledStage` entries (`ignition/preparation/aot.py`) that
+  `ForwardCache` deduplicates by `(key, variant, namespace_exclude, signature)`,
+  compiles once per unique template, warms together through
+  `CompiledCompositeForward` / `InductorSelections.warm_composite`, and captures
+  as a single whole-forward CUDA graph. Stages taking runtime carry tensors from
+  earlier stages declare zero-VRAM `StageTensorSpec` placeholders in
+  `example_args` and rebase per-layer slice views to `storage_offset=0` via
+  `rebase_view` so matching layers share one template signature. Slot wiring
+  uses `reads`, `writes`, and `drop_slots`: `writes=None` writes the default
+  `"carry"` slot and contributes to carry-byte estimation while keeping
+  `memory_pool="combined"`; `writes=()` denotes in-place carry updates with no
+  new carry slot allocation; and explicit named slot targets (`str` or a tuple
+  of `(slot_name, count)` pairs) set `CompiledStage.isolate_outputs` so
+  compilation switches `memory_pool="combined"` to `"intermediates"` and keeps
+  live inter-stage carry tensors from pinning upstream intermediate pools in the
+  shared CUDA graph pool. When a catalog includes staged forwards with positive
+  carry allocation estimates, `capture_forwards` primes the shared CUDA graph
+  pool once with disjoint work, carry, and 32 MiB stream-workspace segments
+  before capturing the first graph.
+- **Separate tuning and forward cache namespaces.** Put settings that change
+  only compiled forwards (such as tiered MoE offload mode) in
+  `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
+  so b12x kernel tuning entries stay shared across export modes; `trial_session`
+  propagates `forward_namespace` extras into child composition trials. Forwards
+  and stages independent of forward-only keys declare
+  `compilation_namespace_exclude` or `CompiledStage.namespace_exclude` to share
+  compiled artifacts under the filtered sibling cache root, and
+  `ForwardCache._publication_lock` acquires locks across every distinct touched
+  cache root in sorted path order.
 
 `ignition.runtime_patches.apply()` installs process-local Dynamo, Inductor, and
 Triton fixes after dependency environment setup and before compilation or artifact
@@ -327,7 +362,14 @@ without Python calls or steady-state allocations.
   concurrent branches retain their combined scratch requirement.
 
 Compiled-forward warmup reuses one transient Torch pool across the graph catalog.
-Torch can split and recycle its free blocks between synchronized forwards. The
+Torch can split and recycle its free blocks between synchronized forwards. Normal
+exit from `CoreStorage.transient()`—and teardown of `retain_transient_backing()`
+before retiring its shared pool—verifies that no active allocation remains pinned
+in the transient pool, raising `RuntimeError` if one does. Outside physical
+retention, callers whose fixtures intentionally survive pool retirement until
+explicit release (such as retired-pool tuning fixtures in
+`RecordedPreparationSession.benchmark_resource`) pass `allow_pinned=True`;
+`allow_pinned=True` is rejected inside `retain_transient_backing()`. The
 pool is retired before native physical-retention references are released;
 allocations with surviving owners keep their complete mapped segments.
 
@@ -359,7 +401,12 @@ Preparation-time search ends before graph handoff.
   rank without variants left, or without room for a compiler, compiles another
   rank's variant from that rank's traced forward metadata. Compiler pools are
   budgeted for their host's ranks and close when their local and borrowed work
-  finishes, before ranks exchange completion results. Ranks on one host share its cache directory;
+  finishes, before ranks exchange completion results. While any rank compiles or
+  closes its compiler pool, all ranks periodically exchange compact status
+  tokens on the Gloo control group well below its timeout so multi-forward
+  compilations do not expire waiting peers while preserving per-completion stall
+  bounds, bounded pool shutdown, peer-failure propagation, and dead-peer
+  detection. Ranks on one host share its cache directory;
   ranks on other hosts receive the artifacts they lack. Every rank loads the same
   artifacts, binds its tensors and native handles, and participates in ordered
   warmup and local capture. Inductor's first owner-process warmup may tune the
@@ -367,8 +414,11 @@ Preparation-time search ends before graph handoff.
   boundary, ranks adopt one measured selection and compiled kernel for each exact
   generated source and candidate contract, with only the CUDA ordinal normalized.
   The first canonical selection remains authoritative across the complete catalog.
-  A second warmup verifies the frozen selections before capture; cached artifacts
-  retain those selections on single-rank and tensor-parallel reloads. No selection
+  When a bound forward or stage is unfrozen or its kernel selections change
+  during registration or reconciliation on any rank, a second warmup verifies
+  the frozen selections before capture and persists the frozen artifact to
+  cache; frozen cache hits whose selections already match across ranks skip the
+  redundant replay and disk rewrite. No selection
   exchange occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
   bindings when they do not change the computation. For distinct rank behavior,
   select a variant key through `compilation_variant` on each rank. Every

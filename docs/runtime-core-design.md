@@ -386,8 +386,9 @@ Canonical payload cores do not use logical filenames, layout segments, or
 key-free conversion of signed logical ranges: they use signed content ids,
 payload-relative initializer slices, and unsigned `LocationSet` entries, with
 a signing key required only when payload partitioning or signed semantics
-change: `ignition sign` and `ignition combine` sign with a publisher key, and
-`ignition edit` signs its output with the development key.
+change: `ignition sign` signs with a publisher key, `ignition edit` signs its
+output with the development key, and `ignition relocate-weights` rewrites only
+unsigned `flare.locations` without a key.
 See [payload cores](core-format-design.md) for the present-state rules on
 canonical forms, packing, publication, locations, and conversion.
 
@@ -480,14 +481,23 @@ metadata.
 human-readable scope names and native JSON parameter values) and deprecated
 `RebuildManifest` as `rebuild`, leaving whichever is absent as null. Human-readable
 `flare inspect` renders `reproduction_args` from `preparation` when present,
-falling back to `rebuild` for legacy cores. For logical-resource cores,
-per-rank tensor counts appear under `rebuild_weights` (`--all` includes the
-tensor catalogs). For payload cores `preparation` and `rebuild` come from the
-selected deployment's `DeploymentBody`, read after the signatures verify, or
-from the bounded primary-file metadata with `--unverified`. With `--unverified`
-they are null when no single deployment is selected, and each `deployments[]`
-entry carries its own `preparation` and `rebuild`. `rebuild_weights` is null
-for payload cores.
+falling back to `rebuild` for legacy cores. For both logical-resource and
+payload cores, per-rank catalog version and tensor counts (`version`,
+`tensors`, `unavailable`) appear under each rank's `rebuild_weights` entry
+(`--all` includes each rank's full catalog: `RebuildWeights` for
+logical-resource cores and `PreparedWeightCatalog` for payload cores, decoded
+from inline or compressed rank metadata within the bounded selected-rank
+metadata budget; `null` when absent). For payload cores `preparation` and
+`rebuild` come from the selected deployment's `DeploymentBody`, read after
+the signatures verify, or from the bounded primary-file metadata with
+`--unverified`. With `--unverified` they are null when no single deployment is
+selected, and each `deployments[]` entry carries its own `preparation` and
+`rebuild`, while each `ranks[]` entry carries its `rebuild_weights` bounded
+across the selected ranks. If aggregate reconstructed rank metadata exceeds
+that bound (for example on a large multi-deployment catalog), `--unverified`
+fails until narrowed with `--tensor-parallel` (and `--rank` if needed); a
+corrupt or conflicting catalog in a selected rank also fails inspection loudly
+rather than reporting `null`.
 Helios ignores preparation and rebuild metadata during loading and replay,
 including unfamiliar versions and scopes. Serving validates the execution
 layout and prepared model contract independently. Changing signed preparation
@@ -724,26 +734,67 @@ process exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
+`flare run` executes pre-context device capability and host-RAM probing inside
+a short-lived `flare device-capabilities` subprocess so neither NVML background
+threads nor early `cuInit(0)` driver state enter the launcher process before
+`CUDA_VISIBLE_DEVICES` is finalized.
+
+When a payload core contains multiple deployments for the selected tensor-parallel
+size (for example, a fixed-residency deployment and a runtime-sized `DEVICE_POOL` /
+`ExternalExtentTable` deployment sharing weight payloads), `deployment_select::select_deployment`
+selects one deployment purely from structural capabilities, pre-context GPU memory
+probes (`NativeResources::visible_device_capabilities`), host RAM, and configured options
+(`--memory-limit`, `--pool-vram`, `--pool-ram`, `--prefix-cache-memory`),
+without interpreting `deployment_id` names. Multi-host serving distribution negotiates
+across every participating rank's probed GPU capability and host RAM through
+`deployment_select::select_cluster_deployment` before starting core transfer or sending
+rank plans, reopening rank zero's authorized deployment when cluster-wide feasibility
+differs from rank zero's local-only selection. Candidates are ranked by
+`(has_external_extents, has_async_transfers, has_device_pool, has_mapped_host_weights, deployment_id)`
+ascending so pure-VRAM fixed-residency deployments are preferred first, followed
+by fixed-residency deployments whose weights also reside in `Memory::MappedHost`
+(checked against available host RAM on discrete GPUs), then non-disk pooled
+deployments, and finally disk-capable pooled/async deployments whenever their
+fixed allocations, minimum KV cache, and reserve fit within the available memory
+budget and no explicit pool-memory flag restricts execution to a pooled deployment. When
+fixed residency does not fit or an explicit pool flag is set, selection falls back
+to a pooled/async deployment whose `Sizing.minimum` fits within the GPU budget.
+Under automatic host-pool sizing (`--pool-ram` omitted), Linux `host_memory_bytes`
+clamps available host RAM to cgroup v2 memory ceilings (`memory.max`,
+`memory.current`, and reclaimable `inactive_file`) and `prepare_async_transfers`
+steps down `HOST_POOL` (halving aligned to 2 MiB down to `0`) if host pinning
+fails, producing a zero-flag `resident -> RAM offload -> disk offload` waterfall.
+Explicit `--pool-ram` values fail without step-down if pinning fails.
 
 When a core declares `Capacity::DEVICE_POOL` allocations and
 `Execution.async_transfers` channels, `NativeModel` rejects cores whose graphs
 also contain Copy Engine `Memory::Peer` copy nodes at load time, preventing
 unbounded Copy Engine deadlocks when in-graph demand transfers cannot yield to
-`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks reserve host RAM
+`CopyEngineGate`. Each `Sizing` record may specify an optional `minimum` unit
+floor (`0 <= minimum <= maximum`); `allocate_caches` enforces the aligned
+per-pool floor across `check_memory_limit`, prefix-cache sizing, multi-pool
+sequential allocation, and `validate_agreed_device_pools`. During `allocate_caches`, discrete-GPU ranks read host RAM
 after subtracting planned prefix-cache offload and vision input windows
-(`host_future`), reserve `pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per
-rank for `cuMemHostRegister_v2` GPU MMU page tables and worker streams
-(covering each channel's planned pinned `HOST_POOL` and bounded internal bounce
-pool, which is disabled when channel alignment exceeds 32 MiB), and deduct the
-pinned host reservation from prefix-cache capture growth. On integrated
+(`host_future`, omitting Selene's implicit host reserve when `--pool-ram`
+is explicitly configured), apply `--pool-ram` host-wide before dividing
+across local discrete ranks, reserve
+`pinned_bytes.saturating_mul(discrete_ranks).div_ceil(512) + 256 MiB` of VRAM
+per rank for aggregate multi-rank UVA `cuMemHostRegister_v2` GPU MMU page tables
+and worker streams (covering each channel's planned pinned `HOST_POOL` and
+bounded internal bounce pool, which caps at 512 MiB with a 16-slot floor on
+hosts with at least 16 GiB or unknown total RAM, caps at 64 MiB with a 1-slot
+floor when total host RAM clamped by Linux cgroups is strictly below 16 GiB,
+and is disabled when channel alignment exceeds 32 MiB), and deduct the pinned
+host reservation from prefix-cache capture
+growth. On integrated
 unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
 `DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`
-defaults to zero unless `--pool-ram-memory` is explicitly configured, explicit
+defaults to zero unless `--pool-ram` is explicitly configured, explicit
 host-pool limits are bounded above the minimum KV cache requirement, and the
 full `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
 unified cache budget before sizing `DEVICE_POOL`. Helios then sizes each
 `DEVICE_POOL` (leaving room for execution state rows and the minimum KV cache
-requirement, bounded by `--pool-vram-memory` / `[memory] pool_vram`), agrees on
+requirement, bounded by `--pool-vram` / `[memory] pool_vram`), agrees on
 the elementwise minimum across local ranks and across multi-host cluster ranks
 through `CacheAgreement::device_pools`, maps each pool at its fixed reserved
 CUDA virtual address, and rewrites `Execution.buffers` views backed by that
@@ -753,16 +804,25 @@ and opens the 4 KiB-aligned `RankBody.external_extents` payload segments
 directly (`O_DIRECT` on Linux), allocates each channel's runtime-sized pinned
 `HOST_POOL` (clamped to the planned per-rank host ceiling from
 `allocate_caches`, with an internal pinned bounce pool when enabled), writes
-immutable startup geometry into the mapped-host `ControlHeader`, and blocks in
-`start()` until each channel worker binds its CUDA context, allocates its event
-pool, and publishes `ControlHeader.worker_state = Running` before executing
-`Execution.tuning_graphs`. All device completion writes serialize on the
-channel's single Copy Engine stream, host completion mirrors advance
-monotonically via `fetch_max`, and storage or CUDA transfer failures publish
-the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`) rather than the
-caller's requested success cookie. Partial DMA submission failures after
-`cuMemcpyHtoDAsync_v2` retain their in-flight and bounce-slot ownership until
-hardware stream drain is confirmed. Shutdown stops and drains all async
+immutable startup geometry into the mapped-host `ControlHeader`, and starts all
+rank workers concurrently, blocking in `start()` until each channel worker binds
+its CUDA context, initializes its worker-owned `io_uring` ring (`SINGLE_ISSUER`
+and `DEFER_TASKRUN` with fixed-buffer `ReadFixed` registration on Linux when
+supported), creates its high-priority demand H2D, normal-priority background
+H2D, and normal-priority D2H Copy Engine streams plus event pool, and publishes
+`ControlHeader.worker_state = Running` before executing
+`Execution.tuning_graphs`. Demand H2D, background H2D, and D2H transfers
+execute on separate non-blocking Copy Engine streams (with `cuStreamWaitEvent`
+serializing cross-stream reuse of the same completion slot). Both
+`device_completions` and host completion mirrors enforce per-slot lifetime
+monotonic non-regression (host mirrors via atomic `fetch_max`;
+`device_completions` by skipping writes smaller than the highest value already
+queued for that slot), so priority-preempted transfers cannot regress a slot
+and bit-63 fault sentinels (`COMPLETION_ERROR_BIT | error_code`, published on
+storage or CUDA transfer failures instead of the caller's requested success
+cookie) remain sticky on both host and device completion slots. Partial DMA submission
+failures after `cuMemcpyHtoDAsync_v2` or `cuMemcpyDtoHAsync_v2` retain their
+in-flight and bounce-slot ownership until hardware stream drain is confirmed. Shutdown stops and drains all async
 transfer channels after compute streams drain (bounding Linux `io_uring` waits
 with a kernel timespec), invalidates mapped-host control telemetry before
 unmapping device or mapped-host storage, and on unconfirmed drain transitions
@@ -821,7 +881,7 @@ selection flags. Unspecified values retain core defaults. A concurrency limit
 of three requires the batch-four bucket. Zero drafts selects ordinary prefill,
 decode, mixed, resume, and prefix-cache operations. The optional
 `speculation_enabled` field selects complete serving modes for shared operations.
-Preparation includes ordinary programs unless `--mtp-only` is selected. Width-one
+Preparation omits ordinary programs when speculation is enabled unless `--include-no-mtp` is selected. Width-one
 speculative programs preserve draft context in both catalogs. Selection removes
 unused variants before reading graph bodies; captured weights and storage remain
 shared. There are no standalone

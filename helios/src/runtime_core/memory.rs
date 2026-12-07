@@ -7,6 +7,7 @@
 //! Choose physical cache capacities within reserved virtual address ranges.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use crate::model::contract::CodecLayout;
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
@@ -31,67 +32,84 @@ const ASYNC_TRANSFER_DEVICE_MARGIN_BYTES: u64 = 256 << 20;
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
+    pub max_sequence_pages: NonZeroU64,
     pub async_transfer_host_caps: Vec<u64>,
 }
 
-/// Per-rank `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
+/// Per-host `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
 /// pools after reserving `host_future` bytes for prefix-cache offload and vision input windows.
-fn async_transfer_host_ram(discrete_ranks: usize, host_future: u64) -> (u64, u64) {
-    let discrete_ranks = discrete_ranks.max(1) as u64;
-    let (host_available, host_total) =
-        flare_selene::offload::host_pool_budget_and_total(host_future).unwrap_or((0, 0));
-    (host_available / discrete_ranks, host_total / discrete_ranks)
+/// When `apply_reserve` is false (explicit `--pool-ram`), Selene's implicit service and
+/// system reserves are omitted so the caller's reserve or byte ceiling is not double-subtracted.
+pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
+    let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
+    match flare_selene::offload::host_pool_budget_and_total_with_reserve(
+        host_future,
+        apply_reserve,
+    ) {
+        Ok((available, total)) => {
+            let effective_total = if total_host_ram > 0 {
+                total.min(total_host_ram)
+            } else {
+                total
+            };
+            (available.min(effective_total), effective_total)
+        }
+        Err(_) => (0, total_host_ram),
+    }
+}
+
+/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when present
+/// and excluding Selene's implicit service/system reserves.
+pub fn host_ram_bytes() -> Option<MemorySnapshot> {
+    flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
+        .ok()
+        .map(|(free, total)| MemorySnapshot { free, total })
+}
+
+/// Implicit host service and system reserve subtracted from an integrated GPU's unified DRAM when
+/// no explicit `--memory-limit` is configured.
+pub fn integrated_host_reserve_bytes(total: u64) -> u64 {
+    host_reserve_bytes(total)
 }
 
 /// Per-rank memory reservations planned for declared `Execution.async_transfers` channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AsyncTransferBudget {
+pub(super) struct AsyncTransferBudget {
     /// Bytes deducted from the rank's device (or unified DRAM) cache budget before sizing
     /// `DEVICE_POOL` and KV caches.
-    device_reserve: u64,
+    pub(super) device_reserve: u64,
     /// Host RAM (or unified DRAM) bytes reserved for `prepare_async_transfers` so prefix-cache
     /// offload and capture sizing do not double-spend the same physical memory.
-    host_reserve: u64,
+    pub(super) host_reserve: u64,
     /// Host-pool ceiling forwarded to `NativeResources::prepare_async_transfers`.
-    host_cap: u64,
+    pub(super) host_cap: u64,
 }
 
-/// Compute device and host reservations for one rank's declared `Execution.async_transfers`
-/// channels.
-///
-/// Registering pinned host memory with `cuMemHostRegister_v2` consumes 2 MiB of device VRAM per
-/// GiB (`bytes / 512`) for GPU MMU page tables. On discrete GPUs, `device_reserve` accounts for
-/// those page tables plus [`ASYNC_TRANSFER_DEVICE_MARGIN_BYTES`], while `host_reserve` accounts
-/// for `HOST_POOL + bounce_pool` in host RAM (coordinated against `host_future`). On integrated
-/// (unified-DRAM) GPUs such as GB10 and Jetson, `HOST_POOL`, `bounce_pool`, `DEVICE_POOL`, and KV
-/// caches share one physical DRAM pool: `HOST_POOL` defaults to 0 unless `--pool-ram-memory` is
-/// explicitly specified, explicit requests are bounded so `host_pool + bounce + page_tables +
-/// margin <= host_ram_available`, and `device_reserve` deducts the full `host_pool + bounce_pool
-/// + page_tables + margin` from the unified DRAM budget.
-fn async_transfer_device_reserve(
-    core: &Core,
+/// Compute device and host reservations from `(alignment, max_host_pool_bytes)` pairs.
+pub(super) fn async_transfer_device_reserve_from_specs(
+    channels: &[(u32, u64)],
     host_ram_available: u64,
     host_ram_total: u64,
+    local_ranks: usize,
     pool_ram_limit: Option<super::PoolMemoryLimit>,
     integrated: bool,
 ) -> AsyncTransferBudget {
-    let Some(channels) = core
-        .execution
-        .as_ref()
-        .map(|exec| exec.async_transfers.as_slice())
-        .filter(|channels| !channels.is_empty())
-    else {
+    if channels.is_empty() {
         return AsyncTransferBudget {
             device_reserve: 0,
             host_reserve: 0,
             host_cap: 0,
         };
-    };
-    let total_bounce = channels.iter().fold(0u64, |acc, channel| {
-        acc.saturating_add(crate::async_transfer::worker::max_bounce_pool_bytes(
-            channel.alignment,
-        ))
+    }
+    let total_bounce = channels.iter().fold(0u64, |acc, &(alignment, _)| {
+        acc.saturating_add(
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(
+                alignment,
+                host_ram_total,
+            ),
+        )
     });
+    let ranks = local_ranks.max(1) as u64;
     let cap = if integrated {
         match pool_ram_limit {
             None => 0,
@@ -107,28 +125,41 @@ fn async_transfer_device_reserve(
             }
         }
     } else {
-        let max_host_pool = host_ram_available.saturating_sub(total_bounce);
+        let host_bounce = total_bounce.saturating_mul(ranks);
+        let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
         match pool_ram_limit {
-            Some(limit) => limit
-                .cap_bytes(host_ram_available, host_ram_total)
-                .min(max_host_pool),
+            Some(limit) => {
+                let host_cap = match limit.0 {
+                    MemoryLimit::Reserve(reserve) => host_ram_available
+                        .saturating_sub(host_bounce)
+                        .saturating_sub(reserve),
+                    _ => limit.cap_bytes(host_ram_available, host_ram_total),
+                };
+                (host_cap / ranks).min(max_host_pool)
+            }
             None => max_host_pool,
         }
     };
     let mut remaining = cap;
     let mut host_pools = 0u64;
-    for channel in channels {
+    for &(_, max_host_pool_bytes) in channels {
         let host_pool = crate::async_transfer::resolve_pool_bytes(
             remaining,
             None,
-            channel.max_host_pool_bytes,
+            max_host_pool_bytes,
             2 << 20,
         );
         remaining = remaining.saturating_sub(host_pool);
         host_pools = host_pools.saturating_add(host_pool);
     }
     let pinned = host_pools.saturating_add(total_bounce);
-    let page_tables = pinned.div_ceil(512);
+    // On multi-GPU UVA processes with peer access enabled, pinning host memory creates GPU MMU
+    // page-table entries across peer contexts; charge the aggregate host-pinned footprint.
+    let page_tables = if integrated {
+        pinned.div_ceil(512)
+    } else {
+        pinned.saturating_mul(ranks).div_ceil(512)
+    };
     let device_reserve = if integrated {
         pinned
             .saturating_add(page_tables)
@@ -144,18 +175,65 @@ fn async_transfer_device_reserve(
     }
 }
 
-/// Validate cluster-agreed `DEVICE_POOL` byte sizes against local proposals and alignments.
+/// Compute device and host reservations for one rank's declared `Execution.async_transfers`
+/// channels.
+fn async_transfer_device_reserve(
+    core: &Core,
+    host_ram_available: u64,
+    host_ram_total: u64,
+    local_ranks: usize,
+    pool_ram_limit: Option<super::PoolMemoryLimit>,
+    integrated: bool,
+) -> AsyncTransferBudget {
+    let Some(channels) = core
+        .execution
+        .as_ref()
+        .map(|exec| exec.async_transfers.as_slice())
+        .filter(|channels| !channels.is_empty())
+    else {
+        return AsyncTransferBudget {
+            device_reserve: 0,
+            host_reserve: 0,
+            host_cap: 0,
+        };
+    };
+    let specs: Vec<(u32, u64)> = channels
+        .iter()
+        .map(|c| (c.alignment, c.max_host_pool_bytes))
+        .collect();
+    async_transfer_device_reserve_from_specs(
+        &specs,
+        host_ram_available,
+        host_ram_total,
+        local_ranks,
+        pool_ram_limit,
+        integrated,
+    )
+}
+
+/// Validate cluster-agreed `DEVICE_POOL` byte sizes against local proposals, minimums, and alignments.
 fn validate_agreed_device_pools(
     agreed: &[u64],
     local: &[u64],
+    minimums: &[u64],
     alignments: &[u64],
 ) -> Result<()> {
-    if agreed.len() != local.len() || agreed.len() != alignments.len() {
+    if agreed.len() != local.len()
+        || agreed.len() != minimums.len()
+        || agreed.len() != alignments.len()
+    {
         return Err(invalid(
             "ranks agreed on a different number of device pools than this rank declared",
         ));
     }
-    for ((&chosen, &max_local), &align) in agreed.iter().zip(local).zip(alignments) {
+    for (((&chosen, &max_local), &min_local), &align) in
+        agreed.iter().zip(local).zip(minimums).zip(alignments)
+    {
+        if chosen < min_local {
+            return Err(invalid(
+                "ranks agreed on a device pool size below its required minimum",
+            ));
+        }
         if chosen > max_local {
             return Err(invalid(
                 "ranks agreed on a device pool size this rank cannot back",
@@ -166,6 +244,25 @@ fn validate_agreed_device_pools(
         }
     }
     Ok(())
+}
+
+/// Aligned minimum byte footprint required by all `Capacity::DEVICE_POOL` allocations on `core`.
+pub(super) fn min_device_pool_bytes(core: &Core) -> Result<u64> {
+    core.allocations
+        .iter()
+        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 2).map(|s| (a, s)))
+        .try_fold(0u64, |total, (a, s)| {
+            let (min_bytes, _) = crate::core::schema::sizing_bounds_bytes(
+                s.unit_bytes,
+                s.minimum,
+                s.maximum,
+                a.alignment as u64,
+            )
+            .ok_or_else(|| invalid("device pool minimum extent overflow"))?;
+            total
+                .checked_add(min_bytes)
+                .ok_or_else(|| invalid("minimum device pool footprint overflow"))
+        })
 }
 // A GPU that allocates from system memory (GB10, GA10B) shares it with the operating system and
 // with the server's host allocations made after sizing: frontend workers, tokenizers and request
@@ -475,8 +572,8 @@ fn integrated_offload_host_budget(
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
 /// taken before loading model resources; on integrated GPUs it includes host allocations too.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MemorySnapshot {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySnapshot {
     pub free: u64,
     pub total: u64,
 }
@@ -517,7 +614,7 @@ fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
         })
 }
 
-fn limited_budget(
+pub(super) fn limited_budget(
     memory: MemorySnapshot,
     loaded: u64,
     limit: Option<MemoryLimit>,
@@ -556,6 +653,13 @@ fn limited_budget(
 struct PageLimit {
     minimum: u64,
     maximum: u64,
+}
+
+fn max_sequence_pages(context: NonZeroU64, page_tokens: usize) -> Result<NonZeroU64> {
+    let page_tokens = NonZeroU64::new(page_tokens as u64)
+        .ok_or_else(|| invalid("model requires a positive cache page size"))?;
+    Ok(NonZeroU64::new(context.get().div_ceil(page_tokens.get()))
+        .expect("positive context divided by positive page size is non-zero"))
 }
 
 fn page_ceiling(
@@ -661,6 +765,11 @@ fn planned_host_future(offload_host: u64, input_window: u64, source_window: u64)
         .checked_add(input_window)
         .and_then(|bytes| bytes.checked_add(source_window))
         .ok_or_else(|| invalid("CPU image input windows overflow host memory"))
+}
+
+/// Effective chain page count for pool-only host capture sizing.
+fn capture_chain_pages(pages: u64, max_sequence_pages: NonZeroU64) -> u64 {
+    pages.min(max_sequence_pages.get())
 }
 
 /// Additional per-GPU cost above the capture buffer reserved before pool registration.
@@ -850,14 +959,21 @@ impl NativeModel {
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.integrated)
                     .try_fold(0u64, |total, (p, _)| {
-                        fixed_bytes(p, true).and_then(|n| {
-                            total
-                                .checked_add(n)
-                                .ok_or_else(|| invalid("shared fixed memory overflow"))
-                        })
+                        fixed_bytes(p, true)
+                            .and_then(|n| {
+                                n.checked_add(min_device_pool_bytes(p)?)
+                                    .ok_or_else(|| invalid("shared fixed memory overflow"))
+                            })
+                            .and_then(|n| {
+                                total
+                                    .checked_add(n)
+                                    .ok_or_else(|| invalid("shared fixed memory overflow"))
+                            })
                     })?
             } else {
                 fixed_bytes(core, false)?
+                    .checked_add(min_device_pool_bytes(core)?)
+                    .ok_or_else(|| invalid("fixed memory and device pool minimum overflow"))?
             };
             let current = unsafe { rank.memory_snapshot()? };
             let loaded = fixed
@@ -989,10 +1105,13 @@ impl NativeModel {
                 .find(|buffer| buffer.name == name)
                 .map(|buffer| buffer.nbytes)
         })?;
-        let context = self.server_config["max_sequence_tokens"]
+        let context_limit = self.server_config["max_sequence_tokens"]
             .as_u64()
+            .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
+        let context = context_limit.get();
         let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let max_sequence_pages = max_sequence_pages(context_limit, contract.cache.page_tokens)?;
         let minimum_pages = ceiling.map_or(active as u64 * 8192u64.div_ceil(page_tokens), |limit| limit.minimum);
         let capture = options.prefix_cache.pool_only() && self.cluster().is_none();
         let cfg = &options.prefix_cache;
@@ -1126,6 +1245,7 @@ impl NativeModel {
                     input_staging: staging,
                     shard: self.cluster().map(|cluster| (cluster.rank, cluster.world)),
                     integrated: integrated > 0,
+                    max_sequence_pages: Some(max_sequence_pages),
                 },
                 capture.then_some(minimum_pages),
                 initial_budget,
@@ -1248,6 +1368,7 @@ impl NativeModel {
                 .map(|core| {
                     row_backing_bytes(core, 1 + active as u64 * width)?
                         .checked_add(bytes(core, 1, minimum_pages)?)
+                        .and_then(|n| n.checked_add(min_device_pool_bytes(core).ok()?))
                         .ok_or_else(|| invalid("minimum cache footprint overflow"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1334,13 +1455,22 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let min_pool_reserve = if has_async_transfers || !device_pool_names.is_empty() {
+            cores
+                .iter()
+                .map(min_device_pool_bytes)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let mut async_transfer_host_total = 0u64;
         let async_transfer_host_caps = if has_async_transfers {
+            let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
             let (discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(discrete_ranks, host_future)
+                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
             } else {
-                (0, 0)
+                (0, total_host_ram)
             };
             let mut caps = Vec::with_capacity(cores.len());
             for (idx, ((avail, rank), core)) in available
@@ -1349,18 +1479,22 @@ impl NativeModel {
                 .zip(cores.iter())
                 .enumerate()
             {
-                let (ram_avail, ram_total) = if rank.integrated {
+                let (ram_avail, ram_total, local_ranks) = if rank.integrated {
                     (
-                        avail.saturating_sub(min_kv_reserve[idx]),
-                        observations[idx].total,
+                        avail.saturating_sub(
+                            min_kv_reserve[idx].saturating_add(min_pool_reserve[idx]),
+                        ),
+                        total_host_ram,
+                        1,
                     )
                 } else {
-                    (discrete_avail, discrete_total)
+                    (discrete_avail, discrete_total, discrete_ranks)
                 };
                 let planned = async_transfer_device_reserve(
                     core,
                     ram_avail,
                     ram_total,
+                    local_ranks,
                     options.pool_ram_limit,
                     rank.integrated,
                 );
@@ -1374,26 +1508,22 @@ impl NativeModel {
             vec![0; cores.len()]
         };
         // Size, agree cluster-wide, and map any `Capacity::DEVICE_POOL` allocations before
-        // choosing KV page count, leaving room for execution state rows and minimum KV cache.
+        // choosing KV page count, leaving room for execution state rows, minimum KV cache, and
+        // minimum footprints of any remaining device pools.
         let mut device_pool_integrated_bytes = 0u64;
         if !device_pool_names.is_empty() {
-            let mut remaining_for_pools = available.clone();
-            let mut local_pools = Vec::with_capacity(device_pool_names.len());
-            let mut pool_alignments = Vec::with_capacity(device_pool_names.len());
+            let mut per_pool_bounds: Vec<(u64, Vec<(u64, u64)>)> =
+                Vec::with_capacity(device_pool_names.len());
             for pool_name in &device_pool_names {
-                let mut local_min = u64::MAX;
                 let mut pool_align = 0u64;
-                for (idx, core) in cores.iter().enumerate() {
+                let mut bounds = Vec::with_capacity(cores.len());
+                for core in cores.iter() {
                     let alloc = core
                         .allocations
                         .iter()
                         .find(|a| a.name == *pool_name)
                         .ok_or_else(|| invalid("rank lacks matching device pool allocation"))?;
                     let sizing = alloc.sizing.as_ref().unwrap();
-                    let max_pool = sizing
-                        .unit_bytes
-                        .checked_mul(sizing.maximum)
-                        .ok_or_else(|| invalid("device pool extent overflow"))?;
                     let align = alloc.alignment as u64;
                     if pool_align == 0 {
                         pool_align = align;
@@ -1402,8 +1532,36 @@ impl NativeModel {
                             "ranks disagree on device pool allocation alignment",
                         ));
                     }
-                    let avail_for_pool =
-                        remaining_for_pools[idx].saturating_sub(min_kv_reserve[idx]);
+                    let (min_pool, max_pool) = crate::core::schema::sizing_bounds_bytes(
+                        sizing.unit_bytes,
+                        sizing.minimum,
+                        sizing.maximum,
+                        align,
+                    )
+                    .ok_or_else(|| invalid("device pool extent overflow"))?;
+                    bounds.push((min_pool, max_pool));
+                }
+                per_pool_bounds.push((pool_align, bounds));
+            }
+            let mut remaining_for_pools = available.clone();
+            let mut local_pools = Vec::with_capacity(device_pool_names.len());
+            let mut pool_alignments = Vec::with_capacity(device_pool_names.len());
+            let mut pool_minimums = Vec::with_capacity(device_pool_names.len());
+            for (pool_idx, (pool_name, (pool_align, bounds))) in
+                device_pool_names.iter().zip(&per_pool_bounds).enumerate()
+            {
+                let mut local_min = u64::MAX;
+                let mut pool_min_bytes = 0u64;
+                for (idx, &(min_pool, max_pool)) in bounds.iter().enumerate() {
+                    let later_min_pools: u64 = per_pool_bounds[pool_idx + 1..]
+                        .iter()
+                        .try_fold(0u64, |acc, (_, later)| {
+                            acc.checked_add(later[idx].0)
+                                .ok_or_else(|| invalid("minimum device pool footprint overflow"))
+                        })?;
+                    pool_min_bytes = pool_min_bytes.max(min_pool);
+                    let reserved = min_kv_reserve[idx].saturating_add(later_min_pools);
+                    let avail_for_pool = remaining_for_pools[idx].saturating_sub(reserved);
                     let cap = options
                         .pool_vram_limit
                         .map(|limit| limit.cap_bytes(avail_for_pool, observations[idx].total));
@@ -1411,8 +1569,15 @@ impl NativeModel {
                         avail_for_pool,
                         cap,
                         max_pool,
-                        align,
+                        *pool_align,
                     );
+                    if chosen < min_pool {
+                        return Err(invalid(format!(
+                            "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
+                            min_pool >> 20,
+                            chosen >> 20,
+                        )));
+                    }
                     local_min = local_min.min(chosen);
                 }
                 if local_min == u64::MAX {
@@ -1422,10 +1587,16 @@ impl NativeModel {
                     *rem = rem.saturating_sub(local_min);
                 }
                 local_pools.push(local_min);
-                pool_alignments.push(pool_align);
+                pool_alignments.push(*pool_align);
+                pool_minimums.push(pool_min_bytes);
             }
             let agreed_pools = agree.device_pools(&local_pools)?;
-            validate_agreed_device_pools(&agreed_pools, &local_pools, &pool_alignments)?;
+            validate_agreed_device_pools(
+                &agreed_pools,
+                &local_pools,
+                &pool_minimums,
+                &pool_alignments,
+            )?;
             for (pool_name, agreed_bytes) in device_pool_names.iter().zip(agreed_pools) {
                 let mapped_usize = usize::try_from(agreed_bytes)
                     .map_err(|_| invalid("device pool size exceeds usize"))?;
@@ -1481,7 +1652,7 @@ impl NativeModel {
                     return Some(0);
                 };
                 let shared = if self.ranks[rank].integrated { integrated } else { 0 };
-                capture_growth(layout, pages, tier_host, host_growth, shared)
+                capture_growth(layout, capture_chain_pages(pages, max_sequence_pages), tier_host, host_growth, shared)
             },
         )?;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
@@ -1547,7 +1718,7 @@ impl NativeModel {
         }
         let planned_offload_host = if capture {
             let layout = capture_layout.as_ref().unwrap();
-            let chain_bytes = pages
+            let chain_bytes = capture_chain_pages(pages, max_sequence_pages)
                 .saturating_add(layout.row_slots() as u64)
                 .saturating_mul(layout.page_record_bytes);
             Some(tier_host.max(chain_bytes))
@@ -1585,6 +1756,7 @@ impl NativeModel {
         }
         Ok(PlannedHostBudgets {
             offload_host: planned_offload_host,
+            max_sequence_pages,
             async_transfer_host_caps,
         })
     }
@@ -2025,6 +2197,7 @@ mod tests {
             input_staging: 0,
             shard: None,
             integrated: true,
+            max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
             memory_bytes: Some(0),
@@ -2267,6 +2440,7 @@ mod tests {
             reservations: vec![],
             execution: None,
             context: Context::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
             allocations: [
                 ("state", 0, row_bytes, 4096),
@@ -2286,6 +2460,7 @@ mod tests {
                 sizing: Some(Sizing {
                     capacity,
                     unit_bytes,
+                    minimum: 0,
                     maximum,
                 }),
             })
@@ -2309,6 +2484,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 1,
                 unit_bytes: 4096,
+                minimum: 0,
                 maximum: 100000,
             }),
         });
@@ -2371,6 +2547,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 0,
                 unit_bytes: 4096,
+                minimum: 0,
                 maximum: 16,
             }),
         });
@@ -2431,6 +2608,42 @@ mod tests {
         let (_, pages, _) = capacities(&cores, &[1 << 30], 1, 1, 64, None,
             |_, pages| capture_growth(&layout, pages, reserved, 4096, 1)).unwrap();
         assert_eq!(pages, 131);
+    }
+
+    #[test]
+    fn pool_capture_growth_caps_at_max_sequence_pages_without_throttling_gpu_pages() {
+        assert!(max_sequence_pages(NonZeroU64::new(1024).unwrap(), 0).is_err());
+        assert_eq!(
+            max_sequence_pages(NonZeroU64::new(1025).unwrap(), 64)
+                .unwrap()
+                .get(),
+            17
+        );
+        assert_eq!(
+            max_sequence_pages(NonZeroU64::new(1_048_576).unwrap(), 64)
+                .unwrap()
+                .get(),
+            16_384
+        );
+        let layout =
+            flare_selene::Layout::new(&[flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)])
+                .unwrap();
+        let max_pages = NonZeroU64::new(128).unwrap();
+        let reserved = (max_pages.get() + layout.row_slots() as u64) * layout.page_record_bytes;
+        assert_eq!(capture_growth(&layout, 512, reserved, 0, 1), None);
+        assert_eq!(
+            capture_growth(&layout, capture_chain_pages(512, max_pages), reserved, 0, 1),
+            Some(0)
+        );
+        let cores = [core(4096, 4096, 1024)];
+        let (_, uncapped_pages, _) =
+            capacities(&cores, &[1 << 30], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let (_, pages, _) = capacities(&cores, &[1 << 30], 1, 1, 64, None, |_, pages| {
+            capture_growth(&layout, capture_chain_pages(pages, max_pages), reserved, 0, 1)
+        })
+        .unwrap();
+        assert_eq!(pages, uncapped_pages);
+        assert!(pages > max_pages.get());
     }
 
     #[test]
@@ -2611,6 +2824,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 2,
                 unit_bytes: 2_764_800,
+                minimum: 0,
                 maximum: 24576,
             }),
         });
@@ -2657,12 +2871,13 @@ mod tests {
 
         let gib = 1u64 << 30;
         let mib = 1u64 << 20;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
 
         // No async transfer channels -> zero device reserve and zero host cap.
         assert_eq!(
-            async_transfer_device_reserve(&p, 256 * gib, 512 * gib, None, false),
+            async_transfer_device_reserve(&p, 256 * gib, 512 * gib, 1, None, false),
             AsyncTransferBudget {
                 device_reserve: 0,
                 host_reserve: 0,
@@ -2689,6 +2904,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(160 * gib))),
             false,
         );
@@ -2705,6 +2921,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
             false,
         );
@@ -2715,18 +2932,51 @@ mod tests {
             bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
         );
 
-        // Negative RAM reserve reduces the planned host cap without double-subtracting.
+        // Negative RAM reserve leaves the full reserve free after accounting for bounce staging.
         let bres = async_transfer_device_reserve(
             &p,
             100 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Reserve(20 * gib))),
             false,
         );
-        assert_eq!(bres.host_cap, 80 * gib);
+        assert_eq!(bres.host_cap, 80 * gib - bounce);
+        assert_eq!(bres.host_reserve, 80 * gib);
         assert_eq!(
             bres.device_reserve,
-            (80 * gib + bounce).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+            (80 * gib).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
+
+        // Per-host limits divide across local discrete ranks after applying the host-wide limit
+        // or reserve, and multi-rank UVA charges page tables for the aggregate host-pinned bytes.
+        let b_tp8_res = async_transfer_device_reserve(
+            &p,
+            224 * gib,
+            256 * gib,
+            8,
+            Some(PoolMemoryLimit(MemoryLimit::Reserve(8 * gib))),
+            false,
+        );
+        assert_eq!(b_tp8_res.host_cap, (224 * gib - 8 * bounce - 8 * gib) / 8);
+        assert_eq!(b_tp8_res.host_reserve * 8, 216 * gib);
+        assert_eq!(
+            b_tp8_res.device_reserve,
+            (216 * gib).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
+        let b_tp8_abs = async_transfer_device_reserve(
+            &p,
+            224 * gib,
+            256 * gib,
+            8,
+            Some(PoolMemoryLimit(MemoryLimit::Bytes(64 * gib))),
+            false,
+        );
+        assert_eq!(b_tp8_abs.host_cap, 8 * gib);
+        assert_eq!(b_tp8_abs.host_reserve, 8 * gib + bounce);
+        assert_eq!(
+            b_tp8_abs.device_reserve,
+            ((8 * gib + bounce) * 8).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
         );
 
         // Large alignment (> 32 MiB) disables bounce staging, so reserve charges zero bounce bytes.
@@ -2735,6 +2985,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
             false,
         );
@@ -2745,7 +2996,7 @@ mod tests {
         // and leaves bounce-pool headroom in host RAM.
         p.execution.as_mut().unwrap().async_transfers[0].alignment = 4096;
         p.execution.as_mut().unwrap().async_transfers[0].max_host_pool_bytes = 512 * gib;
-        let b512 = async_transfer_device_reserve(&p, 700 * gib, 1024 * gib, None, false);
+        let b512 = async_transfer_device_reserve(&p, 700 * gib, 1024 * gib, 1, None, false);
         assert_eq!(b512.host_cap, 700 * gib - bounce);
         assert_eq!(b512.host_reserve, 512 * gib + bounce);
         assert_eq!(
@@ -2754,9 +3005,26 @@ mod tests {
         );
 
         // Discrete GPU with tight host RAM reserves bounce pool first so host_pool + bounce <= avail.
-        let b_tight = async_transfer_device_reserve(&p, 2 * gib, 64 * gib, None, false);
+        let b_tight = async_transfer_device_reserve(&p, 2 * gib, 64 * gib, 1, None, false);
         assert!(b_tight.host_reserve <= 2 * gib);
         assert_eq!(b_tight.host_cap, 2 * gib - bounce);
+
+        // Host with < 16 GiB total RAM caps bounce reserve to 64 MiB instead of 512 MiB.
+        let low_bounce = crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES;
+        let b_low_ram = async_transfer_device_reserve(
+            &p,
+            4 * gib,
+            8 * gib,
+            1,
+            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            false,
+        );
+        assert_eq!(b_low_ram.host_cap, 0);
+        assert_eq!(b_low_ram.host_reserve, low_bounce);
+        assert_eq!(
+            b_low_ram.device_reserve,
+            low_bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
     }
 
     #[test]
@@ -2767,7 +3035,8 @@ mod tests {
         };
 
         let gib = 1u64 << 30;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
         p.execution = Some(Execution {
             async_transfers: vec![AsyncTransfer {
@@ -2782,24 +3051,25 @@ mod tests {
             ..Default::default()
         });
 
-        // On GB10/Jetson (integrated == true) with no explicit --pool-ram-memory, HOST_POOL
+        // On GB10/Jetson (integrated == true) with no explicit --pool-ram, HOST_POOL
         // defaults to 0 so unified DRAM goes to direct DEVICE_POOL + KV cache, while full bounce
         // pool + page tables + stream margin is deducted from unified DRAM.
         let avail_above_kv = 76 * gib;
         let default_gb10 =
-            async_transfer_device_reserve(&p, avail_above_kv, 128 * gib, None, true);
+            async_transfer_device_reserve(&p, avail_above_kv, 128 * gib, 1, None, true);
         assert_eq!(default_gb10.host_cap, 0);
         let expected_bounce_only =
             bounce + bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
         assert_eq!(default_gb10.device_reserve, expected_bounce_only);
         assert_eq!(default_gb10.host_reserve, expected_bounce_only);
 
-        // Explicit --pool-ram-memory 16G deducts full 16 GiB + bounce + page tables + margin
+        // Explicit --pool-ram 16G deducts full 16 GiB + bounce + page tables + margin
         // from unified DRAM so DEVICE_POOL + HOST_POOL + bounce + KV cannot exceed physical DRAM.
         let explicit_16g = async_transfer_device_reserve(
             &p,
             avail_above_kv,
             128 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(16 * gib))),
             true,
         );
@@ -2812,12 +3082,13 @@ mod tests {
         assert_eq!(explicit_16g.host_reserve, expected_16g);
         assert!(explicit_16g.device_reserve <= avail_above_kv);
 
-        // Oversized explicit --pool-ram-memory 100G clamps so unified DRAM reserve never eats
+        // Oversized explicit --pool-ram 100G clamps so unified DRAM reserve never eats
         // into min_kv_reserve.
         let oversized = async_transfer_device_reserve(
             &p,
             avail_above_kv,
             128 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(100 * gib))),
             true,
         );
@@ -2827,34 +3098,119 @@ mod tests {
             oversized.device_reserve,
             avail_above_kv
         );
+
+        // 8 GiB integrated host caps bounce reserve to 64 MiB.
+        let low_bounce = crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES;
+        let low_integrated = async_transfer_device_reserve(&p, 4 * gib, 8 * gib, 1, None, true);
+        assert_eq!(low_integrated.host_cap, 0);
+        let expected_low =
+            low_bounce + low_bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
+        assert_eq!(low_integrated.device_reserve, expected_low);
+        assert_eq!(low_integrated.host_reserve, expected_low);
         assert!(oversized.host_cap > 70 * gib);
+    }
+
+    #[test]
+    fn bounce_pool_reservation_and_worker_allocation_share_host_ram_threshold() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let alignment = 4096u32;
+
+        // Live OS/cgroup host RAM queried by memory.rs and worker.rs must be identical.
+        let worker_total = crate::async_transfer::worker::total_host_ram_bytes();
+        let (_, memory_total) = async_transfer_host_ram(0, false);
+        assert_eq!(
+            memory_total, worker_total,
+            "memory.rs and worker.rs must observe the exact same host RAM total"
+        );
+        assert!(worker_total > 0);
+
+        // Across the 16 GiB boundary (below, at, and above) both integrated reservation and
+        // worker allocation must agree on the bounce pool ceiling, and allocated bounce bytes
+        // must never exceed the reserved ceiling.
+        let low_ram = 16 * gib - 4096;
+        let at_threshold = 16 * gib;
+        let high_ram = 64 * gib;
+        for (total_ram, expected_cap) in [
+            (low_ram, crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES),
+            (at_threshold, crate::async_transfer::worker::MAX_BOUNCE_POOL_BYTES),
+            (high_ram, crate::async_transfer::worker::MAX_BOUNCE_POOL_BYTES),
+            (worker_total, crate::async_transfer::worker::effective_max_bounce_pool_bytes(worker_total)),
+        ] {
+            let reserved_bounce =
+                crate::async_transfer::worker::max_bounce_pool_bytes_for_host(alignment, total_ram);
+            assert_eq!(reserved_bounce, expected_cap);
+            let integrated_budget = async_transfer_device_reserve_from_specs(
+                &[(alignment, 64 * gib)],
+                total_ram / 2,
+                total_ram,
+                1,
+                None,
+                true,
+            );
+            let expected_reserve = reserved_bounce
+                + reserved_bounce.div_ceil(512)
+                + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
+            assert_eq!(integrated_budget.device_reserve, expected_reserve);
+            for extent_bytes in [1 * mib, 8 * mib, 16 * mib, 32 * mib, 48 * mib] {
+                let (slots, slot_bytes) =
+                    crate::async_transfer::worker::bounce_pool_geometry_for_host(
+                        extent_bytes,
+                        alignment,
+                        total_ram,
+                    );
+                assert!(
+                    (slots as u64) * slot_bytes <= reserved_bounce,
+                    "worker bounce pool {} exceeds reserved {} at total_ram={total_ram}",
+                    (slots as u64) * slot_bytes,
+                    reserved_bounce
+                );
+            }
+        }
     }
 
     #[test]
     fn validate_agreed_device_pools_enforces_bounds_count_and_alignment() {
         let align = 2u64 << 20;
-        validate_agreed_device_pools(&[32 << 20, 0], &[64 << 20, 16 << 20], &[align, align])
-            .unwrap();
+        validate_agreed_device_pools(
+            &[32 << 20, 0],
+            &[64 << 20, 16 << 20],
+            &[16 << 20, 0],
+            &[align, align],
+        )
+        .unwrap();
+        // Below required minimum fails.
+        assert!(
+            validate_agreed_device_pools(&[8 << 20], &[64 << 20], &[16 << 20], &[align])
+                .unwrap_err()
+                .to_string()
+                .contains("below its required minimum")
+        );
         // Exceeding local proposal fails.
         assert!(
-            validate_agreed_device_pools(&[80 << 20], &[64 << 20], &[align])
+            validate_agreed_device_pools(&[80 << 20], &[64 << 20], &[0], &[align])
                 .unwrap_err()
                 .to_string()
                 .contains("cannot back")
         );
         // Misaligned size fails.
         assert!(
-            validate_agreed_device_pools(&[(32 << 20) + 4096], &[64 << 20], &[align])
+            validate_agreed_device_pools(&[(32 << 20) + 4096], &[64 << 20], &[0], &[align])
                 .unwrap_err()
                 .to_string()
                 .contains("unaligned")
         );
         // Length mismatch fails.
         assert!(
-            validate_agreed_device_pools(&[32 << 20], &[64 << 20, 16 << 20], &[align, align])
-                .unwrap_err()
-                .to_string()
-                .contains("different number")
+            validate_agreed_device_pools(
+                &[32 << 20],
+                &[64 << 20, 16 << 20],
+                &[0, 0],
+                &[align, align],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("different number")
         );
     }
 
@@ -2999,5 +3355,48 @@ SwapTotal:              0 kB
         // Missing meminfo (including discrete GPU / non-OOM caller paths) leaves the error unchanged.
         let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None);
         assert!(!no_info.to_string().contains("MemFree"), "{no_info}");
+    }
+
+    #[test]
+    fn min_device_pool_bytes_rounds_up_to_alignment_and_sums_pools() {
+        let mut p = core(4096, 4096, 16);
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 0);
+        // 128 * 2_764_800 = 353_894_400 B (337.5 MiB) rounds up to 338 MiB at 2 MiB alignment.
+        p.allocations.push(Allocation {
+            name: "pool_a".into(),
+            memory: Memory::Device,
+            address: Some(0x8900_0000_0000),
+            nbytes: 0,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: Some(Sizing {
+                capacity: 2,
+                unit_bytes: 2_764_800,
+                minimum: 128,
+                maximum: 24576,
+            }),
+        });
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 338 << 20);
+        p.allocations.push(Allocation {
+            name: "pool_b".into(),
+            memory: Memory::Device,
+            address: Some(0x8A00_0000_0000),
+            nbytes: 0,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: Some(Sizing {
+                capacity: 2,
+                unit_bytes: 4096,
+                minimum: 1,
+                maximum: 1024,
+            }),
+        });
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
     }
 }

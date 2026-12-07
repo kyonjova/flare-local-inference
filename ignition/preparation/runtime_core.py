@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes as C
 from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
@@ -332,9 +333,12 @@ def _cache_options(cache, options=None):
             preparation_manifest=None if options is None else options.get('preparation_manifest'),
             rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
         )
-    return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
+    return dict(cache=None if cache is None or cache.cache is None else str(cache.cache),
+                no_weights=False if cache is None else cache.no_weights,
                 remote_cache=False if cache is None else cache.remote_cache,
-                reuse_weights=reuse)
+                reuse_weights=reuse,
+                lcm_atom_dir=None if cache is None or cache.lcm_atom_dir is None else str(cache.lcm_atom_dir),
+                lcm_shards=None if cache is None else cache.lcm_shards)
 
 
 def _cupti_path():
@@ -386,7 +390,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         if not region.closed)
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
-        unit_bytes=region.unit_bytes, maximum=region.maximum)) for region in dynamic)
+        unit_bytes=region.unit_bytes, maximum=region.maximum,
+        minimum=getattr(region, "minimum", 0))) for region in dynamic)
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
@@ -438,10 +443,20 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
                 "channel": ch.name,
                 "directory": str(ch.extent_directory),
                 "segments": [str(segment) for segment in ch.extent_segments],
+                **({"segment_names": list(ch.extent_segment_names)} if ch.extent_segment_names else {}),
             }
             for ch in getattr(prepared, "async_transfers", ())
             if ch.extent_directory
         ],
+        strided_initializers=[
+            spec.to_native_dict()
+            for spec in getattr(prepared, "strided_initializers", ())
+        ],
+        deployment_id=(
+            options.get("deployment_id")
+            if isinstance(options, Mapping) and options.get("deployment_id")
+            else getattr(prepared, "deployment_id", None)
+        ),
         core_data=None if bundle_only or prepared.core_data is None else prepared.core_data.export_metadata(),
         rebuild_weights=None if getattr(prepared, "rebuild_weights", None) is None else
             rebuild_weights_metadata(prepared.rebuild_weights),

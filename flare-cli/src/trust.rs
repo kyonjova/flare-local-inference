@@ -9,21 +9,91 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load(
     root: &Path,
     args: &crate::cli::Run,
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, true)
+    let (authorized, publisher, _) = load_with(root, args, progress, origin, true, None, false)?;
+    Ok((authorized, publisher))
 }
-pub fn load_metadata(
+fn build_capability_selection(
+    args: &crate::cli::Run,
+) -> (
+    flare_helios::runtime_core::CapabilitySelection,
+    flare_helios::runtime_core::RankCapability,
+) {
+    let ordinals: Vec<i32> = if !args.gpus.is_empty() {
+        (0..args.gpus.len() as i32).collect()
+    } else {
+        Vec::new()
+    };
+    let (devices, host_ram) = match crate::hardware::probe_capabilities_isolated(&ordinals) {
+        Ok(probed) => {
+            if let Some(err) = probed.probe_error.as_deref() {
+                eprintln!("warning: pre-context device capability probe failed: {err}");
+            }
+            (
+                probed.devices,
+                probed
+                    .host_ram
+                    .or_else(flare_helios::runtime_core::host_ram_bytes),
+            )
+        }
+        Err(err) => {
+            eprintln!("warning: pre-context device capability probe failed: {err}");
+            (Vec::new(), flare_helios::runtime_core::host_ram_bytes())
+        }
+    };
+    let rank0 = flare_helios::runtime_core::RankCapability {
+        device: devices.first().copied(),
+        host_ram,
+    };
+    (
+        flare_helios::runtime_core::CapabilitySelection {
+            devices,
+            host_ram,
+            options: args.load_options(),
+        },
+        rank0,
+    )
+}
+
+pub fn load_for_run(
     root: &Path,
     args: &crate::cli::Run,
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
+) -> Result<(
+    AuthorizedCore,
+    Publisher,
+    flare_helios::runtime_core::RankCapability,
+)> {
+    load_with(root, args, progress, origin, true, None, true)
+}
+pub fn load_deployment(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, false)
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, true, deployment_id, false)?;
+    Ok((authorized, publisher))
+}
+pub fn load_metadata_deployment(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
+) -> Result<(AuthorizedCore, Publisher)> {
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, false, deployment_id, false)?;
+    Ok((authorized, publisher))
 }
 fn load_with(
     root: &Path,
@@ -31,12 +101,15 @@ fn load_with(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
     verify_payloads: bool,
-) -> Result<(AuthorizedCore, Publisher)> {
+    deployment_id: Option<&str>,
+    probe_capabilities: bool,
+) -> Result<(
+    AuthorizedCore,
+    Publisher,
+    flare_helios::runtime_core::RankCapability,
+)> {
     if args.hub.tensor_parallel.len() > 1 {
-        return Err(
-            "select one tensor-parallel size for a run; the core holds one deployment per size"
-                .into(),
-        );
+        return Err("select one tensor-parallel size for a run".into());
     }
     let tensor_parallel = args.hub.tensor_parallel.first().copied().or_else(|| {
         if !args.hosts.is_empty() {
@@ -48,6 +121,14 @@ fn load_with(
         }
     });
     let phase = progress.phase("Verify core", None);
+    let (capability_selection, rank0_capability) = if probe_capabilities {
+        phase.detail("probing GPUs");
+        let (selection, rank0) = build_capability_selection(args);
+        (Some(selection), rank0)
+    } else {
+        (None, flare_helios::runtime_core::RankCapability::default())
+    };
+    phase.detail("checking signatures");
     let review = flare::trust::review(
         root,
         &ReviewOptions {
@@ -55,19 +136,25 @@ fn load_with(
             profiles: Vec::new(),
             hub: (&args.hub).into(),
             trust_store: args.trust_store.clone(),
-            rank: args.rank.filter(|&rank| rank != 0),
+            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
             tensor_parallel,
+            deployment_id: deployment_id.map(str::to_owned),
+            capability_selection,
         },
     )?;
     let signatures = review.core().signature_count();
-    phase.finish(format!(
+    let mut summary = format!(
         "{signatures} {}",
         if signatures == 1 {
             "signature"
         } else {
             "signatures"
         }
-    ));
+    );
+    if let Some(selected) = &review.selected_deployment {
+        summary.push_str(&format!(" · {}", selected.summary));
+    }
+    phase.finish(summary);
     let disclosure = &review.disclosure;
     if let Some(origin) = origin {
         let downloaded = format!("https://huggingface.co/{origin}");
@@ -123,7 +210,7 @@ fn load_with(
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let result = review.accept(
+    let (authorized, publisher) = review.accept(
         &acceptance,
         args.verify_weights,
         verify_payloads,
@@ -132,7 +219,7 @@ fn load_with(
     if first_use {
         eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
     }
-    Ok(result)
+    Ok((authorized, publisher, rank0_capability))
 }
 pub fn revoke(fingerprint: &str, path: Option<&Path>) -> Result<()> {
     flare::trust::revoke(fingerprint, path)?;

@@ -115,6 +115,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -129,6 +130,9 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     };
     let (zero, zero_directory) = prepare(0);
     let (peer, peer_directory) = prepare(1);
+    let zero_binding = offload::Binding::new(zero.clone(), 0);
+    assert!(!zero_binding.sharded());
+    assert!(!zero_binding.supports_rank_processes(1));
     let (offer_tx, offer_rx) = mpsc::channel();
     let (reply_tx, reply_rx) = mpsc::channel();
     let peer_factory = factory.clone();
@@ -151,6 +155,10 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     })
     .unwrap();
     let service = service.join().unwrap();
+    assert!(zero_binding.sharded());
+    assert!(zero_binding.supports_rank_processes(1));
+    assert!(!zero_binding.supports_rank_processes(0));
+    assert!(!zero_binding.supports_rank_processes(2));
     let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
     let intake = offload::intake_slots(&crate::Layout::new(&[local]).unwrap(), 8);
     let stats = store.stats();
@@ -257,6 +265,7 @@ fn sharded_join_rejects_mismatched_compression_modes() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -387,6 +396,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -552,6 +562,7 @@ fn sharded_pool_with_compression_rejected_at_startup() {
                 input_staging: 0,
                 shard: Some((0, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )

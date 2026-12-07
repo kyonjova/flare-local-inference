@@ -170,14 +170,14 @@ runtime-sized `Capacity::DEVICE_POOL` allocations and authenticated
 graphs to a stateless, domain-agnostic host transfer worker that copies
 4 KiB-aligned read-only extents from core storage (`O_DIRECT` + `io_uring` on
 Linux, `pread` elsewhere) through an optional runtime-sized pinned host byte
-pool (`HOST_POOL`) and a dedicated non-blocking CUDA Copy Engine stream into a
-`Capacity::DEVICE_POOL` device byte pool (`DEVICE_POOL`).
+pool (`HOST_POOL`) and dedicated non-blocking CUDA Copy Engine streams into and
+out of a `Capacity::DEVICE_POOL` device byte pool (`DEVICE_POOL`).
 
 Each `AsyncTransfer` entry declares:
 
 - `name`: unique nonempty channel name on the rank.
 - `device_pool`: name of a fixed-VA `Capacity::DEVICE_POOL` allocation on the
-  rank, sized at startup from free VRAM and `--pool-vram-memory`.
+  rank, sized at startup from free VRAM and `--pool-vram`.
 - `control` and `control_bytes`: 64-byte-aligned `Reference` inside a fixed
   `Memory::MappedHost` allocation holding a 256-byte `ControlHeader` (four
   cache lines: startup geometry, producer doorbells `cmd_tail`/`active_epoch`,
@@ -187,27 +187,37 @@ Each `AsyncTransfer` entry declares:
   completion words.
 - `device_completions` (optional): 8-byte-aligned `Reference` inside a fixed
   `Memory::Device` allocation holding `completion_slots` 64-bit completion
-  words written in stream order on the channel's single Copy Engine stream by
+  words written in stream order on the transfer's CUDA Copy Engine stream by
   `cuStreamWriteValue64_v2` (when device attribute
   `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is supported) after
-  Copy Engine DMA completes, with monotonic `fetch_max` host completion mirrors
-  so deferred DMA mirrors cannot regress reused completion slots.
+  Copy Engine DMA completes (using `cuStreamWaitEvent` whenever different Copy
+  Engine streams reuse the same completion slot). Both `device_completions` and
+  host completion mirrors enforce per-slot lifetime monotonic non-regression
+  (host mirrors via atomic `fetch_max`; `device_completions` by skipping any
+  write smaller than the highest value already queued for that slot), so
+  priority-preempted transfers and deferred DMA mirrors cannot regress reused
+  completion slots and bit-63 fault sentinels are sticky once published.
 - `max_host_pool_bytes`: optional ceiling on the channel's pinned host pool
   (`0` disables the host pool).
 - `alignment`: power-of-two direct-I/O and offset alignment (`>= 4096`).
 
 Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
 `DISK_TO_DEV` (`3`, supporting either a caller host offset or sentinel
-`u64::MAX` for internal pinned bounce staging when `host_pool_bytes == 0`), and
-`CANCEL_EPOCH` (`4`). Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM`
-(`2`) feed a preemptible host queue with bounded background I/O and DMA depth;
+`u64::MAX` for internal pinned bounce staging when `host_pool_bytes == 0`),
+`CANCEL_EPOCH` (`4`), and `DEV_TO_HOST` (`5`, copying a byte range from
+`DEVICE_POOL` back to `HOST_POOL` on a dedicated device-to-host Copy Engine
+stream). Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM`
+(`2`) feed a preemptible host queue with bounded background I/O and DMA depth
+(with demand H2D copies dispatched on a high-priority Copy Engine stream and
+background H2D copies dispatched on a normal-priority Copy Engine stream);
 `CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
 from older epochs while preserving `DEMAND`. Caller-supplied `signal_value`
 cookies occupy the lower 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
 (`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
 (`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure` or `CudaFailure`
 instead of the requested success value. Helios waits for each channel worker to
-bind its CUDA context, create its event pool, and publish
+bind its CUDA context, initialize its worker-owned I/O backend, create its Copy
+Engine streams and event pool, and publish
 `ControlHeader.worker_state = Running` before launching
 `Execution.tuning_graphs` so startup tuning kernels read populated
 `device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and observe a
@@ -216,7 +226,7 @@ containing Copy Engine `Memory::Peer` copy nodes are rejected at load time,
 because in-graph demand waits cannot serialize behind `CopyEngineGate` without
 deadlocking the Copy Engine. Teardown drains serving streams, cancels queued
 background transfers, drains in-flight storage I/O (bounded by a kernel timespec
-on `io_uring`) and the Copy Engine stream within a bounded timeout, invalidates
+on `io_uring`) and all Copy Engine streams within a bounded timeout, invalidates
 mapped-host control telemetry before unmapping allocations, and retains pinned
 host memory, storage handles, and CUDA handles until process exit if drain is
 not confirmed.
@@ -537,7 +547,10 @@ Native manifests with Engram tables carry a shared host reader and rank-local
 readiness events. Each table has two pinned payload frames and ready flags.
 Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows without a
 scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
-`global_scale == 0`). Tables with `EngramHash.Method.IDENTITY` use one lookup
+`global_scale == 0`). Single-plane `FP8_E4M3_GLOBAL` tables store raw
+`embedding_width`-byte FP8 E4M3 rows without a scale plane (`scales` absent,
+`scale_buffer` empty, `scale_block == 0`) and a finite positive `global_scale`.
+Tables with `EngramHash.Method.IDENTITY` use one lookup
 head (`heads = 1`), empty `token_map` and hash arrays, `compressed_vocabulary == rows`,
 and GPU request delivery (`request_buffer`): captured code publishes one `int64`
 row ID per token in `[0, stored_rows)` (converting to partition-local indices

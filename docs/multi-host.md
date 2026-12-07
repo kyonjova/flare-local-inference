@@ -149,8 +149,8 @@ each other. For direct cabling and neighbor forwarding, see
 
 ## Manual serving
 
-Rank zero holds the complete primary and companion files. Start a two-host
-core as follows, using the same serving options on both hosts:
+By default, rank zero holds the complete primary and companion files. Start a
+two-host core as follows, using the same serving options on both hosts:
 
 ```sh
 # Rank zero on maxwell
@@ -176,6 +176,30 @@ The default is `paths.core_cache`, otherwise `~/.cache/flare/cores`; when
 verifies cores, then exits all ranks before GPU loading. Manual ranks apply
 normal publisher trust independently; unattended first use requires the exact
 publisher key and namespace acceptance flags described in the CLI reference.
+
+### Prestaged cores
+
+If an external downloader or shared storage already supplies each rank's files,
+start every rank with `--prestaged`:
+
+```sh
+# Rank zero on maxwell; this directory needs only rank zero and shared payloads
+flare run /data/rank-0/model.safetensors --rank 0 --rendezvous maxwell:29800 --prestaged
+
+# Rank one on hertz; this directory needs only rank one and shared payloads
+flare run /data/rank-1/model.safetensors --rank 1 --rendezvous maxwell:29800 --prestaged
+```
+
+Each host needs the same signed catalog and the files required by its selected
+deployment and rank. Select the same `--tensor-parallel N` on every rank when
+the catalog contains multiple prepared sizes. Rank zero opens only its own
+payloads. All ranks verify their local core signatures and publisher trust,
+and peers compare the signed envelope and model, deployment size, and export
+identity with rank zero. Normal `--verify-weights` behavior still applies.
+Missing files fail startup instead of triggering a transfer. A core directory
+or primary file can be supplied; Hugging Face repository inputs and `--hosts`
+cannot be used with `--prestaged`. Add `--stage-only` on rank zero to check
+prestaged cores and exit all ranks before GPU loading.
 
 ## Launch peers through agents
 
@@ -578,9 +602,9 @@ not retry it automatically.
 ## Experimental rings
 
 `--roce-ring` connects neighbors in selected rank order and uses native CPU relays
-for other destinations. Transport supports 2 through 16 ranks, subject to each
-recipe's supported sizes; the multi-host preparation rendezvous admits two,
-three, or four ranks. `--roce-chain` uses the same relays over a chain with
+for other destinations. Transport and the multi-host preparation rendezvous
+support 2 through 16 ranks, subject to each recipe's supported sizes.
+`--roce-chain` uses the same relays over a chain with
 open ends. Qualified: GLM-5.3 Flash TP4 on four DGX Sparks cabled as a physical
 ring. Not qualified: other recipes, other rank counts, `--roce-chain`, and
 x86_64 hosts. See [RoCE ring transport](roce-ring.md#validation-and-limits).

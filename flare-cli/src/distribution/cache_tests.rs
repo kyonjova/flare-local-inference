@@ -65,7 +65,32 @@ pub(super) fn fixture(parent: &Path, export: &str) -> (Vec<PathBuf>, Vec<FileSpe
     fixture_tps(parent, export, &[2, 4])
 }
 
-fn fixture_tps(
+pub(crate) fn fixture_authorized(
+    parent: &Path,
+    export: &str,
+    tp: u32,
+) -> (PathBuf, AuthorizedCore, Publisher) {
+    let (files, _, plan) = fixture_tps(parent, export, &[tp]);
+    let core_dir = files
+        .iter()
+        .find(|path| path.ends_with("model.safetensors"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+        &core_dir,
+        std::slice::from_ref(&plan.publisher),
+        tp,
+        Some(1),
+    )
+    .unwrap()
+    .authorize(&plan.publisher.namespace, true)
+    .unwrap();
+    (core_dir, authorized, plan.publisher)
+}
+
+pub(super) fn fixture_tps(
     parent: &Path,
     export: &str,
     tensor_parallel: &[u32],
@@ -193,7 +218,8 @@ fn fixture_tps_signed(
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                             tensor: None,
                         }];
@@ -206,7 +232,8 @@ fn fixture_tps_signed(
                                     0,
                                     shared_weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id: shared_id,
                                 tensor: None,
                             });
@@ -302,11 +329,13 @@ fn fixture_tps_signed(
         model: "owner/multi".into(),
         platform: "gb202".into(),
         tensor_parallel: 2,
+        deployment_id: String::new(),
         expected_envelope,
         publisher,
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
     (files, specs, plan)
 }
@@ -326,11 +355,13 @@ fn plan_like(plan: &Plan, export: &str) -> Plan {
         model: plan.model.clone(),
         platform: plan.platform.clone(),
         tensor_parallel: plan.tensor_parallel,
+        deployment_id: plan.deployment_id.clone(),
         expected_envelope: plan.expected_envelope,
         publisher: plan.publisher.clone(),
         topology: plan.topology.clone(),
         streams: plan.streams,
         stage_only: plan.stage_only,
+        prestaged: plan.prestaged,
     }
 }
 
@@ -892,11 +923,13 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         model: "owner/cluster-legacy".into(),
         platform: "gb202".into(),
         tensor_parallel: 2,
+        deployment_id: String::new(),
         expected_envelope: authorized.envelope_digest(),
         publisher,
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
 
     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {

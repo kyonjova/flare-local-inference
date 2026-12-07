@@ -1992,6 +1992,7 @@ mod tests {
                     wire::PayloadRole::Weights,
                 )),
             }],
+            strided_initializers: vec![],
             payloads: vec![],
             resources: vec![{
                 let (stored, compressed) = fixture_executable();
@@ -2938,6 +2939,7 @@ mod tests {
             version: schema::FORMAT_VERSION,
             locations: vec![],
             available_deployments: vec!["sm120-tp2".into()],
+            external_repositories: vec![],
         }
         .encode_to_vec();
         {

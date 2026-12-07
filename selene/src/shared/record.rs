@@ -77,7 +77,10 @@ use super::{
     wire::{PackedOffer, RankPlanes},
 };
 use prost::Message;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 pub const MAGIC: [u8; 8] = *b"FLARECKP";
 /// Header version byte for raw records (packed codec records use `packed::REVISION = 4`).
@@ -351,18 +354,47 @@ impl Header {
         Ok(bytes)
     }
 
+    /// Return `Some(Ok(len))` for a v4 header with a valid directory length,
+    /// `Some(Err(()))` for a v4 header whose directory length is zero or
+    /// exceeds `packed::MAX_DIRECTORY`, and `None` for non-v4 headers.
+    fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
+        if header.len() >= 185
+            && header[..8] == MAGIC
+            && header[8..12] == packed::REVISION.to_le_bytes()
+        {
+            let size = u32::from_le_bytes(header[181..185].try_into().unwrap()) as usize;
+            if size == 0 || size > packed::MAX_DIRECTORY {
+                Some(Err(()))
+            } else {
+                Some(Ok(size))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Extract the exact metadata prefix (`HEADER_BYTES` for v3, or
+    /// `HEADER_BYTES + dir_len` for v4) from an in-memory record buffer.
+    #[cfg(unix)]
+    pub(crate) fn metadata_slice(bytes: &[u8]) -> Option<&[u8]> {
+        if bytes.len() < HEADER_BYTES {
+            return None;
+        }
+        match Self::v4_directory_len(bytes) {
+            Some(Ok(size)) => bytes.get(..HEADER_BYTES.checked_add(size)?),
+            Some(Err(())) => None,
+            None => Some(&bytes[..HEADER_BYTES]),
+        }
+    }
+
     /// Read only metadata. A corrupt length never allocates more than the directory bound.
     pub fn read_metadata(mut file: impl io::Read) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; HEADER_BYTES];
         file.read_exact(&mut bytes)?;
-        if bytes[..8] == MAGIC && bytes[8..12] == packed::REVISION.to_le_bytes() {
-            let size = u32::from_le_bytes(bytes[181..185].try_into().unwrap()) as usize;
-            if size == 0 || size > packed::MAX_DIRECTORY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid v4 directory length",
-                ));
-            }
+        if let Some(size) = Self::v4_directory_len(&bytes) {
+            let size = size.map_err(|()| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid v4 directory length")
+            })?;
             bytes.resize(HEADER_BYTES + size, 0);
             file.read_exact(&mut bytes[HEADER_BYTES..])?;
         }
@@ -962,18 +994,24 @@ pub fn hex(bytes: &[u8]) -> String {
     text
 }
 
-fn hex_digits(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2)
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != N * 2 {
         return None;
     }
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
 }
 
 /// `<identity prefix>-<fingerprint>`: 16 hexadecimal digits of the model
@@ -1008,8 +1046,8 @@ pub fn parse_file_name_with_suffix(name: &str, expected_suffix: &str) -> Option<
     if suffix != expected_suffix {
         return None;
     }
-    let consumed = u64::from_be_bytes(hex_digits(consumed)?.try_into().ok()?);
-    let digest: [u8; 16] = hex_digits(digest)?.try_into().ok()?;
+    let consumed = u64::from_be_bytes(hex_bytes::<8>(consumed)?);
+    let digest = hex_bytes::<16>(digest)?;
     Some(PrefixKey {
         consumed_tokens: consumed,
         digest,
@@ -1112,6 +1150,109 @@ impl DirectoryLock {
     }
 }
 
+const PARALLEL_SCAN_THRESHOLD: usize = 64;
+const PARALLEL_SCAN_CHUNK: usize = 8;
+const MAX_SCAN_WORKERS: usize = 16;
+
+/// Map `f` over `items` in bounded parallel chunks when large enough to amortize
+/// thread spawn overhead, preserving the input order with zero `unsafe`, and
+/// invoking `on_chunk_done(chunk_len)` after each completed chunk so callers
+/// can drive a monotonic progress indicator without per-item synchronization.
+pub(crate) fn par_map_with_progress<
+    T: Sync,
+    R: Send,
+    P: Fn(usize) + Sync,
+    F: Fn(&T) -> R + Sync,
+>(
+    items: &[T],
+    on_chunk_done: P,
+    f: F,
+) -> Vec<R> {
+    par_map_with_scratch(items, on_chunk_done, || (), |(), item| f(item))
+}
+
+/// Like [`par_map_with_progress`], initializing one reusable scratch state per
+/// worker thread via `init` so per-item work can reuse heap allocations.
+fn par_map_with_scratch<
+    T: Sync,
+    R: Send,
+    S,
+    P: Fn(usize) + Sync,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> R + Sync,
+>(
+    items: &[T],
+    on_chunk_done: P,
+    init: Init,
+    f: F,
+) -> Vec<R> {
+    let chunk_count = items.len().div_ceil(PARALLEL_SCAN_CHUNK);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(MAX_SCAN_WORKERS)
+        .min(chunk_count);
+    if items.len() < PARALLEL_SCAN_THRESHOLD || workers <= 1 {
+        let mut scratch = init();
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(PARALLEL_SCAN_CHUNK) {
+            out.extend(chunk.iter().map(|item| f(&mut scratch, item)));
+            on_chunk_done(chunk.len());
+        }
+        return out;
+    }
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut scratch = init();
+        let mut chunks = Vec::new();
+        loop {
+            let start = next.fetch_add(PARALLEL_SCAN_CHUNK, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + PARALLEL_SCAN_CHUNK).min(items.len());
+            let mapped = items[start..end]
+                .iter()
+                .map(|item| f(&mut scratch, item))
+                .collect::<Vec<_>>();
+            on_chunk_done(end - start);
+            chunks.push((start, mapped));
+        }
+        chunks
+    };
+    let mut chunks = Vec::with_capacity(chunk_count);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("flare-scan".into())
+                    .spawn_scoped(scope, worker)
+                    .ok()
+            })
+            .collect();
+        chunks.extend(worker());
+        for handle in handles {
+            chunks.extend(
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            );
+        }
+    });
+    chunks.sort_unstable_by_key(|(start, _)| *start);
+    let mut ordered = Vec::with_capacity(items.len());
+    for (_, chunk) in chunks {
+        ordered.extend(chunk);
+    }
+    ordered
+}
+
+/// Reports discovered candidate totals and per-chunk progress during startup
+/// directory scans (`record::scan_with_progress` and `InputStore` recovery).
+pub trait ScanObserver: Send + Sync {
+    fn start(&self, label: &str, total: usize);
+    fn advance(&self, label: &str, delta: usize);
+}
+
 /// Read every record header in `directory`, delete temporary files, files
 /// whose header or name is invalid or belongs to another identity, fingerprint,
 /// or layout, and records whose parent is missing together with their
@@ -1126,7 +1267,8 @@ impl DirectoryLock {
 /// record. A file that vanishes while the scan runs is treated as absent.
 /// Only a file whose contents fail a check is deleted: a `.ckpt` file the
 /// scan cannot open or read for another reason, such as a permission or
-/// device error, fails the scan with an error naming it and stays in place.
+/// device error, fails the scan with an error naming it before deleting
+/// temporary or invalid files.
 pub fn scan(
     directory: &DirectoryLock,
     identity: &[u8; 32],
@@ -1134,14 +1276,82 @@ pub fn scan(
     page_tokens: u64,
     ranks: &[RankSizes],
 ) -> Result<Vec<Scanned>> {
+    scan_with_progress(directory, identity, fingerprint, page_tokens, ranks, None)
+}
+
+/// Like [`scan`], reporting the discovered candidate count and per-chunk
+/// progress to `observer` when provided.
+pub fn scan_with_progress(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    observer: Option<&dyn ScanObserver>,
+) -> Result<Vec<Scanned>> {
+    let (records, _) = scan_inner(
+        directory,
+        identity,
+        fingerprint,
+        page_tokens,
+        ranks,
+        observer,
+    )?;
+    Ok(records)
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanCatalogStats {
+    pub(crate) hits: usize,
+    pub(crate) misses: usize,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn scan_with_stats(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+) -> Result<(Vec<Scanned>, ScanCatalogStats)> {
+    scan_inner(directory, identity, fingerprint, page_tokens, ranks, None)
+}
+
+#[cfg(not(all(test, unix)))]
+#[derive(Default)]
+struct ScanCatalogStats;
+
+fn scan_inner(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    observer: Option<&dyn ScanObserver>,
+) -> Result<(Vec<Scanned>, ScanCatalogStats)> {
+    const LABEL: &str = "scanning disk records";
+    #[cfg(unix)]
+    use super::catalog::{self, Catalog, CompactMeta, CompactMetaRef, FileStamp};
+    #[cfg(unix)]
+    use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicU64;
+
     let directory = directory.path();
+    #[cfg(unix)]
+    let catalog = Catalog::load(directory);
+    #[cfg(unix)]
+    let miss_meta_bytes = AtomicU64::new(0);
+    #[cfg(unix)]
+    let miss_meta_budget = (!catalog.is_capped()).then_some(&miss_meta_bytes);
     let entries = fs::read_dir(directory).map_err(|error| {
         io_failure(
             format!("list record directory {}", directory.display()),
             error,
         )
     })?;
-    let mut records = Vec::new();
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1157,35 +1367,191 @@ pub fn scan(
         let Some(name) = name.to_str() else {
             continue;
         };
-        let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(io_failure(
-                    format!("inspect record file {}", path.display()),
-                    error,
-                ));
-            }
+        #[cfg(unix)]
+        if name == catalog::CATALOG_TEMP_NAME {
+            continue;
+        }
+        if !name.ends_with(SUFFIX) && !(name.starts_with('.') && name.ends_with(".tmp")) {
+            continue;
+        }
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::DirEntryExt;
+            entry.ino()
         };
-        if !metadata.is_file() {
-            continue;
-        }
-        if name.starts_with('.') && name.ends_with(".tmp") {
-            remove(&path)?;
-            continue;
-        }
-        if !name.ends_with(SUFFIX) {
-            continue;
-        }
-        match inspect(&path, name, &metadata, identity, fingerprint, page_tokens, ranks) {
-            Inspection::Record(scanned) => records.push(scanned),
-            Inspection::Absent => {}
-            Inspection::Invalid => remove(&path)?,
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        candidates.push((ino, entry.path()));
+    }
+    // Sweep entries in inode order so `symlink_metadata` reads dense inode
+    // tables sequentially on spinning platters and misses sweep monotonically.
+    #[cfg(unix)]
+    candidates.sort_unstable_by_key(|(ino, _)| *ino);
+
+    if let Some(observer) = observer
+        && !candidates.is_empty()
+    {
+        observer.start(LABEL, candidates.len());
+    }
+    #[cfg(unix)]
+    let init_scratch = Vec::<u8>::new;
+    #[cfg(not(unix))]
+    let init_scratch = || ();
+    let outcomes = par_map_with_scratch(
+        &candidates,
+        |delta| {
+            if let Some(observer) = observer {
+                observer.advance(LABEL, delta);
+            }
+        },
+        init_scratch,
+        |scratch, (_, path)| {
+            #[cfg(not(unix))]
+            let _ = scratch;
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Inspection::Absent;
+                }
+                Err(error) => {
+                    return Inspection::Unreadable(io_failure(
+                        format!("inspect record file {}", path.display()),
+                        error,
+                    ));
+                }
+            };
+            if !metadata.is_file() {
+                return Inspection::Absent;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Inspection::Absent;
+            };
+            if !name.ends_with(SUFFIX) {
+                return Inspection::TempFile;
+            }
+            #[cfg(unix)]
+            {
+                let file_stamp = FileStamp::from_metadata(&metadata);
+                if let Some(key) = parse_file_name(name)
+                    && let Some(meta) = catalog.lookup(key, file_stamp)
+                    && let Ok(header) = meta.decode_header_into(scratch)
+                    && let Some(scanned) = validate_decoded_header(
+                        path,
+                        name,
+                        &metadata,
+                        header,
+                        identity,
+                        fingerprint,
+                        page_tokens,
+                        ranks,
+                    )
+                {
+                    return Inspection::Hit(scanned);
+                }
+            }
+            inspect_with_meta(
+                path,
+                name,
+                #[cfg(not(unix))]
+                &metadata,
+                identity,
+                fingerprint,
+                page_tokens,
+                ranks,
+                #[cfg(unix)]
+                miss_meta_budget,
+            )
+        },
+    );
+
+    let mut records = Vec::new();
+    let mut removals = Vec::new();
+    #[cfg(unix)]
+    let mut miss_entries: HashMap<PrefixKey, Option<(FileStamp, CompactMeta)>> = HashMap::new();
+    #[cfg(unix)]
+    let mut hits = 0usize;
+    #[cfg(all(test, unix))]
+    let mut misses = 0usize;
+    #[cfg(unix)]
+    let mut changed_misses = 0usize;
+    for ((_, path), outcome) in candidates.into_iter().zip(outcomes) {
+        match outcome {
+            #[cfg(unix)]
+            Inspection::Hit(scanned) => {
+                hits += 1;
+                records.push(scanned);
+            }
+            Inspection::Miss {
+                scanned,
+                #[cfg(unix)]
+                stamp,
+                #[cfg(unix)]
+                meta,
+            } => {
+                #[cfg(all(test, unix))]
+                {
+                    misses += 1;
+                }
+                #[cfg(unix)]
+                {
+                    // Only treat an authoritative open as unchanged when the
+                    // catalog entry matched `stamp` and fell through solely due
+                    // to the owner-only DAC check. Any readable entry that
+                    // missed (corrupt or mismatched cached metadata) must
+                    // trigger self-healing and never copy stale entries back if
+                    // its replacement metadata was dropped by the byte budget.
+                    if !catalog.is_dac_only_unchanged(scanned.header.key, stamp) {
+                        changed_misses += 1;
+                        miss_entries.insert(scanned.header.key, meta.map(|meta| (stamp, meta)));
+                    }
+                }
+                records.push(scanned);
+            }
+            Inspection::TempFile => removals.push(path),
+            Inspection::InvalidCkpt => {
+                #[cfg(all(test, unix))]
+                {
+                    misses += 1;
+                }
+                #[cfg(unix)]
+                {
+                    changed_misses += 1;
+                }
+                removals.push(path);
+            }
             Inspection::Unreadable(error) => return Err(error),
+            Inspection::Absent => {}
         }
     }
-    remove_orphans(records)
+    for path in removals {
+        remove(&path)?;
+    }
+    let records = remove_orphans(records)?;
+    #[cfg(unix)]
+    {
+        catalog::cleanup_temp(directory);
+        if catalog.needs_rewrite(records.len(), hits, changed_misses) {
+            let items: Vec<(FileStamp, &str, CompactMetaRef<'_>)> = records
+                .iter()
+                .filter_map(|record| {
+                    let name = record.path.file_name()?.to_str()?;
+                    match miss_entries.get(&record.header.key) {
+                        Some(Some((stamp, meta))) => Some((*stamp, name, meta.as_ref())),
+                        Some(None) => None,
+                        None => catalog
+                            .entry(record.header.key)
+                            .map(|(stamp, meta)| (stamp, name, meta)),
+                    }
+                })
+                .collect();
+            catalog::rewrite(directory, &items);
+        }
+    }
+    #[cfg(all(test, unix))]
+    let stats = ScanCatalogStats { hits, misses };
+    #[cfg(not(all(test, unix)))]
+    let stats = ScanCatalogStats;
+    Ok((records, stats))
 }
 
 pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
@@ -1212,55 +1578,40 @@ pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> 
     Ok(records)
 }
 
-/// What the scan found a `.ckpt` file to be.
+/// Outcome of inspecting a candidate directory entry (`.ckpt` or `.*.tmp`).
 enum Inspection {
-    Record(Scanned),
-    /// The file vanished while the scan ran.
+    /// Satisfied from `.catalog` without opening the `.ckpt` file.
+    #[cfg(unix)]
+    Hit(Scanned),
+    /// Opened and verified directly from the `.ckpt` file on disk.
+    Miss {
+        scanned: Scanned,
+        #[cfg(unix)]
+        stamp: super::catalog::FileStamp,
+        #[cfg(unix)]
+        meta: Option<super::catalog::CompactMeta>,
+    },
+    /// The entry vanished while the scan ran or is not a regular file.
     Absent,
-    /// The file's name or contents fail a record check; the scan deletes it.
-    Invalid,
-    /// The file could not be opened or read; the scan fails and keeps it.
+    /// A temporary `.*.tmp` file; the scan deletes it.
+    TempFile,
+    /// A `.ckpt` whose name or contents fail a record check; the scan deletes it.
+    InvalidCkpt,
+    /// Entry metadata or file contents could not be read; the scan fails and keeps it.
     Unreadable(Error),
 }
 
-fn inspect(
+#[allow(clippy::too_many_arguments)]
+fn validate_decoded_header(
     path: &Path,
     name: &str,
     metadata: &fs::Metadata,
+    header: Header,
     identity: &[u8; 32],
     fingerprint: &[u8; 16],
     page_tokens: u64,
     ranks: &[RankSizes],
-) -> Inspection {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
-        Err(error) => {
-            return Inspection::Unreadable(io_failure(
-                format!("open record file {}", path.display()),
-                error,
-            ));
-        }
-    };
-    let block = match Header::read_metadata(&mut file) {
-        Ok(b) => b,
-        Err(error) => {
-            return if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-            ) {
-                Inspection::Invalid
-            } else {
-                Inspection::Unreadable(io_failure(
-                    format!("read record header of {}", path.display()),
-                    error,
-                ))
-            };
-        }
-    };
-    let Ok(header) = Header::decode(&block) else {
-        return Inspection::Invalid;
-    };
+) -> Option<Scanned> {
     let bytes = metadata.len();
     let belongs_here = header.identity == *identity
         && header.fingerprint == *fingerprint
@@ -1270,15 +1621,123 @@ fn inspect(
     let covers_pages = bytes >= header.row_segment
         && (header.packed.is_none() || bytes <= header.length_with_row());
     if !belongs_here || !named_by_key || !covers_pages {
-        return Inspection::Invalid;
+        return None;
     }
-    Inspection::Record(Scanned {
+    Some(Scanned {
         row: header.row_present(bytes),
         header,
         path: path.to_path_buf(),
         bytes,
         modified: metadata.modified().unwrap_or(UNIX_EPOCH),
     })
+}
+
+/// Open a regular file read-only without following symbolic links or blocking on FIFOs.
+pub fn open_read_nofollow_nonblock(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_with_meta(
+    path: &Path,
+    name: &str,
+    #[cfg(not(unix))] metadata: &fs::Metadata,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    #[cfg(unix)] miss_meta_budget: Option<&std::sync::atomic::AtomicU64>,
+) -> Inspection {
+    let mut file = match open_read_nofollow_nonblock(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Inspection::Absent,
+        Err(error) => {
+            return Inspection::Unreadable(io_failure(
+                format!("open record file {}", path.display()),
+                error,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    let fd_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Inspection::Unreadable(io_failure(
+                format!("inspect record file {}", path.display()),
+                error,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    if !fd_meta.is_file() {
+        return Inspection::Absent;
+    }
+    #[cfg(unix)]
+    let metadata = &fd_meta;
+    let block = match Header::read_metadata(&mut file) {
+        Ok(b) => b,
+        Err(error) => {
+            return if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) {
+                Inspection::InvalidCkpt
+            } else {
+                Inspection::Unreadable(io_failure(
+                    format!("read record header of {}", path.display()),
+                    error,
+                ))
+            };
+        }
+    };
+    let Ok(header) = Header::decode(&block) else {
+        return Inspection::InvalidCkpt;
+    };
+    match validate_decoded_header(
+        path,
+        name,
+        metadata,
+        header,
+        identity,
+        fingerprint,
+        page_tokens,
+        ranks,
+    ) {
+        Some(scanned) => {
+            #[cfg(unix)]
+            let meta = miss_meta_budget.and_then(|used_bytes| {
+                super::catalog::CompactMeta::from_raw(&block).filter(|compact| {
+                    let frame_bytes = compact.encoded_frame_bytes(name.len());
+                    used_bytes
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                            let next = used.checked_add(frame_bytes)?;
+                            (next <= super::catalog::MAX_CATALOG_BYTES).then_some(next)
+                        })
+                        .is_ok()
+                })
+            });
+            Inspection::Miss {
+                scanned,
+                #[cfg(unix)]
+                stamp: super::catalog::FileStamp::from_metadata(metadata),
+                #[cfg(unix)]
+                meta,
+            }
+        }
+        None => Inspection::InvalidCkpt,
+    }
 }
 
 pub(crate) fn remove(path: &Path) -> Result<()> {
@@ -1892,14 +2351,34 @@ mod tests {
             .collect()
     }
 
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new(label: &str) -> Self {
+            static SERIAL: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "flare-record-{label}-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self(path)
+        }
+    }
+    impl std::ops::Deref for Directory {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn scan_keeps_the_valid_tree_and_deletes_everything_else() {
-        let directory = std::env::temp_dir().join(format!(
-            "flare-record-scan-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&directory);
+        let directory = Directory::new("scan");
         let geometry = geometries().remove(0);
         let root = header(&geometry, 200, None);
         let child = header(&geometry, 400, Some(200));
@@ -2058,17 +2537,11 @@ mod tests {
         let file = directory.join("file");
         fs::write(&file, b"").unwrap();
         assert!(crate::testing::directory_lock(&file).is_err());
-        drop(lock);
-        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
     fn scan_prunes_page_only_leaves_left_by_an_incomplete_spill_chain() {
-        let directory = std::env::temp_dir().join(format!(
-            "flare-record-page-only-leaves-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let directory = Directory::new("page-only-leaves");
         let lock = crate::testing::directory_lock(&directory).unwrap();
         let geometry = geometries().remove(0);
         let root = header(&geometry, 64, None);
@@ -2091,18 +2564,9 @@ mod tests {
                 header.row_segment,
             )
         });
-        let records = scan(
-            &lock,
-            &IDENTITY,
-            &FINGERPRINT,
-            geometry[0].page_tokens,
-            &rank_sizes(&geometry),
-        )
-        .unwrap();
+        let records = scan_default(&lock, &geometry).unwrap();
         assert_eq!(names(&records), [file_name(&root.key)]);
         assert!(dead.iter().all(|path| !path.exists()));
-        drop(lock);
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2113,13 +2577,7 @@ mod tests {
             eprintln!("skipping: file modes do not restrict the superuser");
             return;
         }
-        let directory = std::env::temp_dir().join(format!(
-            "flare-record-unreadable-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).unwrap();
+        let directory = Directory::new("unreadable");
         let lock = crate::testing::directory_lock(&directory).unwrap();
         let geometry = geometries().remove(0);
         let root = header(&geometry, 200, None);
@@ -2138,18 +2596,11 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let records = scan(&lock, &IDENTITY, &FINGERPRINT, geometry[0].page_tokens, &rank_sizes(&geometry)).unwrap();
         assert_eq!(names(&records), [file_name(&root.key)]);
-        drop(lock);
-        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
     fn directory_lock_prevents_another_scan_from_deleting_an_active_write() {
-        let directory = std::env::temp_dir().join(format!(
-            "flare-record-lock-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&directory);
+        let directory = Directory::new("lock");
         let geometry = geometries().remove(0);
         let owner = crate::testing::directory_lock(&directory).unwrap();
         assert!(
@@ -2177,8 +2628,6 @@ mod tests {
                 .is_empty()
         );
         assert!(!temporary.exists());
-        drop(next);
-        fs::remove_dir_all(&directory).unwrap();
     }
     #[test]
     fn replication_header_preserves_geometry_and_old_records() {
@@ -2233,10 +2682,6 @@ mod tests {
 
     #[test]
     fn header_eq_implies_same_hash() {
-        use crate::shared::wire::{
-            PackedOffer, PackedUnit,
-            packed_unit::{Kind, Representation},
-        };
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
@@ -2262,50 +2707,14 @@ mod tests {
         assert_ne!(a, c);
         assert_ne!(digest(&a), digest(&c));
 
-        let first_page = a.parent.unwrap().consumed_tokens / a.page_tokens;
-        let mut units = Vec::new();
-        for p in 0..a.tail_pages {
-            for (rank_idx, rank_sizes) in a.ranks.iter().enumerate() {
-                units.push(PackedUnit {
-                    kind: Kind::Page as i32,
-                    logical_index: first_page + u64::from(p),
-                    stored_rank: rank_idx as u32,
-                    representation: Representation::Packet as i32,
-                    profile: vec![0x42; 32],
-                    original_length: rank_sizes.page_record_bytes(),
-                    stored_length: 128,
-                    replicas: Vec::new(),
-                    stored_crc: 11 + p,
-                    original_crc: 22 + p,
-                    raw_xxh3: 0,
-                });
-            }
-        }
-        for (rank_idx, rank_sizes) in a.ranks.iter().enumerate() {
-            units.push(PackedUnit {
-                kind: Kind::Row as i32,
-                logical_index: 0,
-                stored_rank: rank_idx as u32,
-                representation: Representation::Packet as i32,
-                profile: vec![0x42; 32],
-                original_length: rank_sizes.row_record_bytes(),
-                stored_length: 256,
-                replicas: Vec::new(),
-                stored_crc: 33,
-                original_crc: 44,
-                raw_xxh3: 0,
-            });
-        }
-        let packed_layout =
-            packed::Layout::new(PackedOffer { first_page, units }, &a.ranks, first_page, a.tail_pages)
-                .unwrap();
+        let packed = packed_header(&geometry, 512, Some(256)).packed;
         let mut d = a.clone();
-        d.packed = Some(Arc::new(packed_layout.clone()));
+        d.packed = packed.clone();
         assert_ne!(a, d);
         assert_ne!(digest(&a), digest(&d));
 
         let mut e = a.clone();
-        e.packed = Some(Arc::new(packed_layout));
+        e.packed = packed;
         assert_eq!(d, e);
         assert_eq!(digest(&d), digest(&e));
     }
@@ -2336,5 +2745,301 @@ mod tests {
         raw[off + 16..off + 24].copy_from_slice(&full_len.to_le_bytes());
         raw[HEADER_BYTES..].copy_from_slice(&dir);
         assert!(Header::decode(&raw).is_err());
+    }
+
+    fn packed_header(geometry: &[CacheGeometry], consumed_tokens: u64, parent: Option<u64>) -> Header {
+        use crate::shared::wire::{
+            PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+        let base = header(geometry, consumed_tokens, parent);
+        let first_page = parent.map_or(0, |p| p / base.page_tokens);
+        let unit = |kind: Kind, logical_index, stored_rank, original_length, stored_crc, original_crc| {
+            PackedUnit {
+                kind: kind as i32,
+                logical_index,
+                stored_rank: stored_rank as u32,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42; 32],
+                original_length,
+                stored_length: 256,
+                stored_crc,
+                original_crc,
+                ..Default::default()
+            }
+        };
+        let mut units = Vec::new();
+        for offset in 0..u64::from(base.tail_pages) {
+            for (rank_idx, rank_sizes) in base.ranks.iter().enumerate() {
+                units.push(unit(
+                    Kind::Page,
+                    first_page + offset,
+                    rank_idx,
+                    rank_sizes.page_record_bytes(),
+                    11,
+                    22,
+                ));
+            }
+        }
+        for (rank_idx, rank_sizes) in base.ranks.iter().enumerate() {
+            units.push(unit(
+                Kind::Row,
+                0,
+                rank_idx,
+                rank_sizes.row_record_bytes(),
+                33,
+                44,
+            ));
+        }
+        base.with_packed(PackedOffer { first_page, units }).unwrap()
+    }
+
+    fn scan_default(lock: &DirectoryLock, geometry: &[CacheGeometry]) -> Result<Vec<Scanned>> {
+        scan(lock, &IDENTITY, &FINGERPRINT, geometry[0].page_tokens, &rank_sizes(geometry))
+    }
+
+    #[test]
+    fn parallel_scan_handles_large_mixed_v3_v4_directory_deterministically() {
+        let directory = Directory::new("parallel-scan");
+        let lock = crate::testing::directory_lock(&directory).unwrap();
+        let geometry = geometries().remove(0);
+
+        let mut expected = Vec::new();
+        // 100 valid v3 records in 20 chains of length 5
+        for chain in 0u64..20 {
+            let mut prev = None;
+            for step in 1u64..=5 {
+                let tokens = (chain * 10 + step) * 64;
+                let h = header(&geometry, tokens, prev);
+                write_record(&directory, &h, &file_name(&h.key), h.length_with_row());
+                expected.push(h);
+                prev = Some(tokens);
+            }
+        }
+        // 40 valid v4 packed records in 10 chains of length 4
+        for chain in 0u64..10 {
+            let mut prev = None;
+            for step in 1u64..=4 {
+                let tokens = (300 + chain * 10 + step) * 64;
+                let h = packed_header(&geometry, tokens, prev);
+                let path = directory.join(file_name(&h.key));
+                let mut file = File::create(&path).unwrap();
+                file.write_all(&h.packed_metadata().unwrap()).unwrap();
+                file.set_len(h.length_with_row()).unwrap();
+                expected.push(h);
+                prev = Some(tokens);
+            }
+        }
+        assert!(expected.len() >= PARALLEL_SCAN_THRESHOLD * 2);
+
+        let mut deleted = Vec::new();
+        // 12 .tmp files
+        for i in 0u64..12 {
+            let path = directory.join(temporary_name(&key(50_000 + i * 64, i as u8)));
+            fs::write(&path, b"pending").unwrap();
+            deleted.push(path);
+        }
+        // 10 truncated .ckpt files
+        for i in 0u64..10 {
+            let h = header(&geometry, (600 + i) * 64, None);
+            let path = write_record(&directory, &h, &file_name(&h.key), h.row_segment - 1);
+            deleted.push(path);
+        }
+        // 10 bogus-header .ckpt files
+        for i in 0u64..10 {
+            let path = directory.join(format!("bogus-{i}.ckpt"));
+            fs::write(&path, b"not a valid header").unwrap();
+            deleted.push(path);
+        }
+        // 6 wrong-identity .ckpt files
+        for i in 0u64..6 {
+            let mut h = header(&geometry, (700 + i) * 64, None);
+            h.identity = [9; 32];
+            deleted.push(write_record(&directory, &h, &file_name(&h.key), h.length_with_row()));
+        }
+        // 10 cascading orphans (missing root at 800 * 64)
+        for i in 1u64..=10 {
+            let h = header(&geometry, (800 + i) * 64, Some((800 + i - 1) * 64));
+            deleted.push(write_record(&directory, &h, &file_name(&h.key), h.length_with_row()));
+        }
+        // Foreign file, subdirectories, and symlinks (dangling and live) must survive untouched.
+        let foreign = directory.join("README");
+        fs::write(&foreign, b"keep").unwrap();
+        let subdir = directory.join("nested.ckpt");
+        fs::create_dir(&subdir).unwrap();
+        let tmp_subdir = directory.join(".dir.tmp");
+        fs::create_dir(&tmp_subdir).unwrap();
+        #[cfg(unix)]
+        let link = directory.join(file_name(&key(999 * 64, 9)));
+        #[cfg(unix)]
+        symlink("/nonexistent/target.ckpt", &link).unwrap();
+        #[cfg(unix)]
+        let live_link = directory.join(file_name(&key(998 * 64, 8)));
+        #[cfg(unix)]
+        symlink(&foreign, &live_link).unwrap();
+        #[cfg(unix)]
+        let tmp_link = directory.join(".link.tmp");
+        #[cfg(unix)]
+        symlink(&foreign, &tmp_link).unwrap();
+
+        expected.sort_by_key(|h| (h.key.consumed_tokens, h.key.digest));
+        let expected_names: Vec<_> = expected.iter().map(|h| file_name(&h.key)).collect();
+
+        let records = scan_default(&lock, &geometry).unwrap();
+        assert_eq!(names(&records), expected_names);
+        assert_eq!(records.iter().filter(|r| r.header.packed.is_some()).count(), 40);
+        assert_eq!(records.iter().filter(|r| r.header.packed.is_none()).count(), 100);
+        for path in &deleted {
+            assert!(!path.exists(), "{} survived parallel scan", path.display());
+        }
+        assert!(foreign.exists());
+        assert!(subdir.is_dir());
+        assert!(tmp_subdir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(fs::symlink_metadata(&live_link).unwrap().is_symlink());
+            assert!(fs::symlink_metadata(&tmp_link).unwrap().is_symlink());
+        }
+
+        let again = scan_default(&lock, &geometry).unwrap();
+        assert_eq!(again, records);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parallel_scan_preserves_directory_on_unreadable_entry() {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: file modes do not restrict the superuser");
+            return;
+        }
+        let directory = Directory::new("parallel-unreadable");
+        let lock = crate::testing::directory_lock(&directory).unwrap();
+        let geometry = geometries().remove(0);
+
+        let mut preserved = Vec::new();
+        let seed_invalid_siblings = |batch: u64, out: &mut Vec<PathBuf>| {
+            for i in 0u64..8 {
+                let temp = directory.join(temporary_name(&key(
+                    90_000 + batch * 1_000 + i * 64,
+                    i as u8,
+                )));
+                fs::write(&temp, b"pending").unwrap();
+                out.push(temp);
+                let bogus = directory.join(format!("bogus-unreadable-{batch}-{i}.ckpt"));
+                fs::write(&bogus, b"not a valid header").unwrap();
+                out.push(bogus);
+            }
+        };
+        for i in 1u64..=35 {
+            let h = header(&geometry, i * 64, None);
+            preserved.push(write_record(
+                &directory,
+                &h,
+                &file_name(&h.key),
+                h.length_with_row(),
+            ));
+        }
+        seed_invalid_siblings(0, &mut preserved);
+        let blocked = header(&geometry, 100 * 64, None);
+        let blocked_path = write_record(
+            &directory,
+            &blocked,
+            &file_name(&blocked.key),
+            blocked.length_with_row(),
+        );
+        fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o000)).unwrap();
+        preserved.push(blocked_path.clone());
+        seed_invalid_siblings(1, &mut preserved);
+        for i in 36u64..=70 {
+            let h = header(&geometry, i * 64, None);
+            preserved.push(write_record(
+                &directory,
+                &h,
+                &file_name(&h.key),
+                h.length_with_row(),
+            ));
+        }
+
+        let error = scan_default(&lock, &geometry).unwrap_err().to_string();
+        assert!(error.contains(&file_name(&blocked.key)), "{error}");
+        for path in &preserved {
+            assert!(
+                path.exists(),
+                "{} must not be deleted on unreadable scan failure",
+                path.display()
+            );
+        }
+
+        fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn scan_with_progress_reports_exact_totals_across_empty_serial_and_parallel_scans() {
+        struct RecordingObserver {
+            starts: std::sync::Mutex<Vec<(String, usize)>>,
+            advanced: AtomicUsize,
+        }
+        impl ScanObserver for RecordingObserver {
+            fn start(&self, label: &str, total: usize) {
+                self.starts.lock().unwrap().push((label.to_owned(), total));
+            }
+            fn advance(&self, _label: &str, delta: usize) {
+                self.advanced.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+
+        let geometry = geometries().remove(0);
+        let ranks = rank_sizes(&geometry);
+
+        // Empty directory emits no counted progress bar.
+        let empty = Directory::new("progress-empty");
+        let lock = crate::testing::directory_lock(&empty).unwrap();
+        let obs = RecordingObserver {
+            starts: std::sync::Mutex::new(Vec::new()),
+            advanced: AtomicUsize::new(0),
+        };
+        let scanned = scan_with_progress(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &ranks,
+            Some(&obs),
+        )
+        .unwrap();
+        assert!(scanned.is_empty());
+        assert!(obs.starts.lock().unwrap().is_empty());
+        assert_eq!(obs.advanced.load(Ordering::Relaxed), 0);
+
+        // Both serial (10) and parallel (75 >= 64) directories report exact totals.
+        for count in [10usize, 75usize] {
+            let dir = Directory::new(&format!("progress-{count}"));
+            let lock = crate::testing::directory_lock(&dir).unwrap();
+            for i in 1..=count as u64 {
+                let h = header(&geometry, i * 64, None);
+                write_record(&dir, &h, &file_name(&h.key), h.length_with_row());
+            }
+            let obs = RecordingObserver {
+                starts: std::sync::Mutex::new(Vec::new()),
+                advanced: AtomicUsize::new(0),
+            };
+            let scanned = scan_with_progress(
+                &lock,
+                &IDENTITY,
+                &FINGERPRINT,
+                geometry[0].page_tokens,
+                &ranks,
+                Some(&obs),
+            )
+            .unwrap();
+            assert_eq!(scanned.len(), count);
+            assert_eq!(
+                *obs.starts.lock().unwrap(),
+                vec![("scanning disk records".to_owned(), count)]
+            );
+            assert_eq!(obs.advanced.load(Ordering::Relaxed), count);
+        }
     }
 }

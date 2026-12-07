@@ -356,7 +356,11 @@ does not answer within 1 s the previous store text is served.
 
 Recovery per scope removes leftover `.*.tmp` files, validates every `.ckpt` header, layout,
 name and length, sorts parents before children, and deletes orphaned
-descendants. A record that is corrupt in a detectable way is removed; one that cannot be read
+descendants. On Unix, each scope directory also keeps a best-effort `.catalog` metadata
+sidecar (capped at 512 MiB per scope outside `--nvme` accounting, compacted via
+`.catalog.tmp`) so restarts verify cached headers against POSIX inode metadata without
+re-opening unchanged `.ckpt` files; silent media errors with unchanged inode metadata are
+deferred to read time. A record that is corrupt in a detectable way is removed; one that cannot be read
 because of an I/O error fails startup without deletion, so an operator can inspect or move it. If
 the disk fills during a write the manager keeps the non-durable DRAM copies and retries every
 100 ms; puts are refused `BUDGET` until space returns. Never free space by deleting files under a
@@ -393,7 +397,7 @@ in that root under its own name.
 
 | Symptom | Check |
 |---|---|
-| Manager exits at startup | Another manager on the same root or `--name`; a root that cannot do `O_DIRECT`; `the store cannot start its disk threads` (io_uring blocked: run with `--security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json`, Docker's default profile plus the three io_uring calls; disabling seccomp is not needed); a certificate and key that do not match; `--rdma` with TLS. |
+| Manager exits at startup | Another manager on the same root or `--name`; a root that cannot do `O_DIRECT` (`the filesystem refuses direct I/O (O_DIRECT)`); `the store cannot start its disk threads` (io_uring blocked: run with `--security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json`, Docker's default profile plus the three io_uring calls; disabling seccomp is not needed); a certificate and key that do not match; `--rdma` with TLS. |
 | Instances fail to attach the configured pool at startup | The pool address, socket permissions, uid/gid equality, `/dev/shm/selene` mounted at the same path in both containers, `selene_pool_ready`. |
 | `NO_WINDOWS` | `--staging`; `selene_pool_quarantined_bytes`; many large exports at once. |
 | Quarantined bytes do not fall | A hung instance (it will clear when the process exits). |

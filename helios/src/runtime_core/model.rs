@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, thread};
+use std::{collections::HashSet, num::NonZeroU64, thread};
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -56,6 +56,39 @@ pub struct RoceSpec {
     /// Per-rank capacity of the variable-length all-gather area (0 without one).
     pub varlen_bytes: u64,
     pub ctrl_offset: u64,
+    /// True when any captured graph in this rank launches a closed-ring 1-hop collective kernel
+    /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
+    /// (`--roce-ring --roce-proxy`).
+    pub requires_closed_ring_proxy: bool,
+}
+
+/// Returns true when a captured CUDA function symbol is a RoCEnante closed-ring 1-hop
+/// collective kernel (`RoceRing2AllReduceLaunch` for `KIND_RING2_STEP1/2`, or
+/// `_RoceRingScatterGatherLaunch` for `KIND_RING_RS/AG/RSAG`).
+fn is_closed_ring_collective_symbol(symbol: &str) -> bool {
+    symbol.contains("RoceRing2AllReduceLaunch") || symbol.contains("RoceRingScatterGatherLaunch")
+}
+
+pub(super) fn core_uses_closed_ring_collectives(core: &super::format::Core) -> bool {
+    let referenced: HashSet<usize> = core
+        .graphs
+        .iter()
+        .flat_map(|graph| graph.functions.iter().copied())
+        .collect();
+    core.functions
+        .iter()
+        .any(|f| referenced.contains(&f.id) && is_closed_ring_collective_symbol(&f.symbol))
+}
+
+fn bundle_uses_closed_ring_collectives(bundle: &protobuf::wire::BundleIndex) -> bool {
+    bundle.graphs.iter().any(|graph| {
+        graph.functions.iter().any(|&id| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|idx| bundle.functions.get(idx))
+                .is_some_and(|f| is_closed_ring_collective_symbol(&f.symbol))
+        })
+    })
 }
 
 fn roce_spec(
@@ -74,6 +107,7 @@ fn roce_spec(
         pipe_bytes: wire.pipe_bytes,
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
+        requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
@@ -217,6 +251,19 @@ pub fn core_cluster(core: &AuthorizedCore) -> Option<(usize, String)> {
         AuthorizedKind::Payload(payload) => {
             payload.cluster().map(|c| (c.world as usize, c.export_id))
         }
+    }
+}
+
+/// Whether any captured graph in the authorized core invokes a closed-ring 1-hop RoCE
+/// collective kernel (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires
+/// `--roce-ring --roce-proxy` (`Shape::Ring`).
+pub fn core_requires_closed_ring_proxy(core: &AuthorizedCore) -> bool {
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => index
+            .ranks
+            .iter()
+            .any(bundle_uses_closed_ring_collectives),
+        AuthorizedKind::Payload(payload) => payload.requires_closed_ring_proxy(),
     }
 }
 
@@ -757,6 +804,14 @@ impl NativeModel {
             roce,
         };
         unsafe {
+            let phase = progress.phase(
+                if devices.len() == 1 {
+                    "Initialize GPU"
+                } else {
+                    "Initialize GPUs"
+                },
+                None,
+            );
             let before_contexts = if matches!(
                 options.memory_limit,
                 Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
@@ -772,14 +827,6 @@ impl NativeModel {
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
-            let phase = progress.phase(
-                if devices.len() == 1 {
-                    "Initialize GPU"
-                } else {
-                    "Initialize GPUs"
-                },
-                None,
-            );
             for (core, device) in cores.iter().zip(devices) {
                 model.ranks.push(NativeResources::initialize_with_options(
                     core,
@@ -827,8 +874,8 @@ impl NativeModel {
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
                 .flat_map(|table| {
-                    std::iter::once((false, table.planes.weights))
-                        .chain(table.planes.scales.map(|plane| (true, plane)))
+                    std::iter::once((false, &table.planes.weights))
+                        .chain(table.planes.scales.as_ref().map(|plane| (true, plane)))
                 })
                 .filter(|(is_scale, _)| ram || (embedding_table_resident_scales && *is_scale))
                 .try_fold(0u64, |bytes, (_, plane)| {
@@ -869,13 +916,16 @@ impl NativeModel {
             };
             model.check_memory_limit(&cores, options, &initial, embedding_host_bytes)?;
             let (mut gpu_bytes, mut host_bytes, mut payload_bytes) = (0u64, 0u64, 0u64);
-            for allocation in cores.iter().flat_map(|core| &core.allocations) {
-                match allocation.memory {
-                    Memory::Device => gpu_bytes += allocation.nbytes as u64,
-                    Memory::MappedHost => host_bytes += allocation.nbytes as u64,
-                    Memory::Peer => {}
+            for core in &cores {
+                for allocation in &core.allocations {
+                    match allocation.memory {
+                        Memory::Device => gpu_bytes += allocation.nbytes as u64,
+                        Memory::MappedHost => host_bytes += allocation.nbytes as u64,
+                        Memory::Peer => {}
+                    }
+                    payload_bytes += allocation.stored_bytes() as u64;
                 }
-                payload_bytes += allocation.stored_bytes() as u64;
+                payload_bytes = payload_bytes.saturating_add(core.strided_read_bytes());
             }
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
@@ -964,17 +1014,19 @@ impl NativeModel {
                 for (index, _) in &mut engram {
                     for table in &mut index.tables {
                         for plane in table.planes.iter_mut() {
-                            let target = match mapped_files.entry(plane.file) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    *entry.get()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
-                                    *slot.insert(next)
-                                }
-                            };
-                            plane.file = target;
+                            for segment in &mut plane.segments {
+                                let target = match mapped_files.entry(segment.file) {
+                                    std::collections::btree_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        let next = direct_files.len();
+                                        direct_files.push(files.direct_file(segment.file)?);
+                                        *slot.insert(next)
+                                    }
+                                };
+                                segment.file = target;
+                            }
                         }
                     }
                 }
@@ -1044,11 +1096,18 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(options, progress, active, planned.offload_host)?;
+            model.prepare_offload(
+                options,
+                progress,
+                active,
+                planned.offload_host,
+                planned.max_sequence_pages,
+            )?;
             model.prepare_async_transfers(
                 &files,
                 &cores,
                 &planned.async_transfer_host_caps,
+                options.pool_ram_limit.is_none(),
                 progress,
             )?;
         }
@@ -1062,6 +1121,7 @@ impl NativeModel {
         files: &F,
         cores: &[Core],
         planned_host_caps: &[u64],
+        allow_host_pool_stepdown: bool,
         progress: &StartupProgress,
     ) -> Result<()> {
         let total_channels: usize = cores
@@ -1073,14 +1133,81 @@ impl NativeModel {
             return Ok(());
         }
         let phase = progress.phase("Prepare async transfers", None);
+        let planned_host_total: u64 = cores
+            .iter()
+            .enumerate()
+            .map(|(idx, core)| {
+                let cap = planned_host_caps.get(idx).copied().unwrap_or(0);
+                let mut rem = cap;
+                let mut rank_host = 0u64;
+                if let Some(exec) = core.execution.as_ref() {
+                    for ch in &exec.async_transfers {
+                        let bytes = crate::async_transfer::resolve_pool_bytes(
+                            rem,
+                            None,
+                            ch.max_host_pool_bytes,
+                            2 << 20,
+                        );
+                        rem = rem.saturating_sub(bytes);
+                        rank_host = rank_host.saturating_add(bytes);
+                    }
+                }
+                rank_host
+            })
+            .sum();
+        if planned_host_total > 0 {
+            phase.detail(format!(
+                "pinning {:.1} GiB host pool",
+                planned_host_total as f64 / (1u64 << 30) as f64
+            ));
+        } else {
+            phase.detail("mapping extent table");
+        }
         let cluster_rank = self.cluster.as_ref().map(|cluster| cluster.rank);
+        let mut total_extent_bytes = 0u64;
         for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
             let planned_cap = planned_host_caps.get(idx).copied().unwrap_or(0);
             let global_rank = cluster_rank.unwrap_or(idx);
-            unsafe {
-                rank.prepare_async_transfers(files, core, planned_cap, global_rank)?;
+            let rank_extents = unsafe {
+                rank.prepare_async_transfers(
+                    files,
+                    core,
+                    planned_cap,
+                    allow_host_pool_stepdown,
+                    global_rank,
+                )?
+            };
+            total_extent_bytes = total_extent_bytes.saturating_add(rank_extents);
+        }
+        // Start all rank workers concurrently so per-rank fixed I/O buffer registration runs in
+        // parallel while guaranteeing every worker reaches `Running` before tuning graphs launch.
+        phase.detail("starting transfer workers");
+        let handles = self.async_transfer_handles();
+        let mut first_err: Option<crate::Error> = None;
+        std::thread::scope(|scope| {
+            let joins: Vec<_> = handles
+                .iter()
+                .map(|ch| scope.spawn(move || ch.start()))
+                .collect();
+            for j in joins {
+                match j.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        first_err.get_or_insert(err);
+                    }
+                    Err(_) => {
+                        first_err.get_or_insert_with(|| {
+                            crate::Error::execution(
+                                crate::ExecutionError::Manifest,
+                                "async transfer startup thread panicked",
+                            )
+                        });
+                    }
+                }
             }
-            rank.start_async_transfers()?;
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         let (dev_total_mapped, host_total_mapped) = self
             .ranks
@@ -1089,11 +1216,23 @@ impl NativeModel {
             .fold((0u64, 0u64), |(dev, host), s| {
                 (dev + s.device_pool_bytes, host + s.host_pool_bytes)
             });
+        let tier = if total_extent_bytes == 0 || dev_total_mapped >= total_extent_bytes {
+            "VRAM pool resident"
+        } else if host_total_mapped >= total_extent_bytes
+            || dev_total_mapped.saturating_add(host_total_mapped) >= total_extent_bytes
+        {
+            "RAM offload"
+        } else if host_total_mapped > 0 {
+            "RAM + disk offload"
+        } else {
+            "disk offload"
+        };
         phase.finish(format!(
-            "{total_channels} channel{} · {:.2} GiB VRAM pool · {:.2} GiB RAM pool",
+            "{total_channels} channel{} · {:.2} GiB VRAM pool · {:.2} GiB RAM pool · {:.2} GiB extents ({tier})",
             if total_channels == 1 { "" } else { "s" },
             dev_total_mapped as f64 / (1u64 << 30) as f64,
             host_total_mapped as f64 / (1u64 << 30) as f64,
+            total_extent_bytes as f64 / (1u64 << 30) as f64,
         ));
         Ok(())
     }
@@ -1116,6 +1255,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        max_sequence_pages: NonZeroU64,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
@@ -1152,7 +1292,21 @@ impl NativeModel {
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
         let integrated = self.ranks.iter().any(|rank| rank.integrated);
-        let prepared = crate::offload::prepare_with_inputs_budget_with_progress(
+        struct PhaseScanObserver(crate::startup::PhaseReporter);
+        impl crate::offload::ScanObserver for PhaseScanObserver {
+            fn start(&self, label: &str, total: usize) {
+                self.0
+                    .start_progress(total as u64, format!("{label} (0/{total})"));
+            }
+            fn advance(&self, label: &str, delta: usize) {
+                self.0.advance_progress(delta as u64, |done, total| {
+                    format!("{label} ({done}/{total})")
+                });
+            }
+        }
+        let reporter = phase.reporter();
+        let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
+        let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,
             geometry,
@@ -1162,9 +1316,11 @@ impl NativeModel {
                 input_staging: staging,
                 shard,
                 integrated,
+                max_sequence_pages: Some(max_sequence_pages),
             },
             planned_host_budget,
-            |step| phase.detail(step),
+            |step| reporter.step(step),
+            Some(scan_observer),
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
@@ -1487,6 +1643,7 @@ mod tests {
                                     sizing: (owned && dynamic).then_some(wire::Sizing {
                                         capacity: 1,
                                         unit_bytes: 2 << 20,
+                                        minimum: 0,
                                         maximum: 4,
                                     }),
                                     ..Default::default()
@@ -1551,7 +1708,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -1562,7 +1719,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let error = unsafe { model.prepare_offload(&options, &progress, 1, None) }.unwrap_err();
+        let error =
+            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
@@ -1579,6 +1737,7 @@ mod tests {
                 sizing: dynamic.then_some(wire::Sizing {
                     capacity: 1,
                     unit_bytes: 2 << 20,
+                    minimum: 0,
                     maximum: 4,
                 }),
                 ..Default::default()
@@ -1953,7 +2112,8 @@ mod identity_tests {
                                     0,
                                     payload.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                             }]
                         } else {
@@ -2092,6 +2252,7 @@ mod identity_tests {
                 ..Default::default()
             }),
             context: super::super::format::Context::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
         };
         let plain_core = || Core {
@@ -2117,5 +2278,114 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+    }
+
+    #[test]
+    fn roce_spec_detects_closed_ring_collectives_from_captured_graphs_at_same_abi() {
+        use super::super::format::{Allocation, Function, Graph};
+
+        let make_core = |symbols: &[&str], graph_funcs: &[usize]| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 1],
+            allocations: vec![
+                Allocation {
+                    name: "host-0".into(),
+                    nbytes: 65536,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "device-0".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x2000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+            ],
+            modules: vec![],
+            functions: symbols
+                .iter()
+                .enumerate()
+                .map(|(id, sym)| Function {
+                    id,
+                    module: "m0".into(),
+                    symbol: (*sym).into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect(),
+            graphs: vec![Graph {
+                name: "decode_1".into(),
+                flags: 0,
+                resource: "g0".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: graph_funcs.to_vec(),
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let wire = || protobuf::wire::RoceTransport {
+            proxy_abi: 14,
+            world: 4,
+            rank: 0,
+            region_address: 0x1000_0000,
+            region_bytes: 65536,
+            counters_address: 0x2000_0000,
+            counters_bytes: 4096,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            ctrl_offset: 4096,
+            varlen_bytes: 4096,
+        };
+
+        let ring2_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring2_core).unwrap().requires_closed_ring_proxy);
+
+        let ring_sg_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring_scatter_gather_cute_RoceRingScatterGatherLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring_sg_core).unwrap().requires_closed_ring_proxy);
+
+        let mesh_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_twoshot_cute_RoceTwoshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_scatter_gather_cute_RoceScatterGatherLaunch_object_at__0",
+            ],
+            &[0, 1, 2],
+        );
+        assert!(!roce_spec(wire(), &mesh_core).unwrap().requires_closed_ring_proxy);
+
+        // An unreferenced closed-ring function not invoked by any captured graph does not trigger.
+        let unreferenced_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0",
+            ],
+            &[0],
+        );
+        assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
     }
 }

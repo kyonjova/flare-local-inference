@@ -661,7 +661,8 @@ message Engram {
 }
 message EngramTable {
   // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; }
+  // FP8_E4M3_GLOBAL stores raw FP8 E4M3 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`) and a finite positive `global_scale`.
+  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; FP8_E4M3_GLOBAL = 4; }
   uint32 layer = 1;
   uint64 rows = 2;
   uint32 embedding_width = 3;
@@ -786,7 +787,13 @@ message Allocation {
   Sizing sizing = 9;
 }
 enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; DEVICE_POOL = 2; }
-message Sizing { Capacity capacity = 1; uint64 unit_bytes = 2; uint64 maximum = 3; }
+message Sizing {
+  Capacity capacity = 1;
+  uint64 unit_bytes = 2;
+  uint64 maximum = 3;
+  // Minimum required units for runtime-sized allocations; zero means unspecified.
+  uint64 minimum = 4;
+}
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }
 message Function {
