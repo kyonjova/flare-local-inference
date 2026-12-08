@@ -2842,16 +2842,44 @@ pub fn promote(
     target_publisher: Option<&TargetPublisher>,
     key: &ring::signature::Ed25519KeyPair,
 ) -> Result<crate::core::export::Published> {
-    let sources = [source.to_path_buf()];
-    combine(&CombineRequest {
-        sources: &sources,
+    promote_with(
+        source,
         output,
         publishers,
         accepted,
         target_accepted,
         target_publisher,
         key,
-    })
+        &StartupProgress::silent(),
+    )
+}
+
+/// Re-signs a payload core under a fresh identity, reporting verification,
+/// executable decoding, and publication phases to `progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn promote_with(
+    source: &Path,
+    output: &Path,
+    publishers: &[crate::runtime_core::Publisher],
+    accepted: &str,
+    target_accepted: &str,
+    target_publisher: Option<&TargetPublisher>,
+    key: &ring::signature::Ed25519KeyPair,
+    progress: &StartupProgress,
+) -> Result<crate::core::export::Published> {
+    let sources = [source.to_path_buf()];
+    combine_with(
+        &CombineRequest {
+            sources: &sources,
+            output,
+            publishers,
+            accepted,
+            target_accepted,
+            target_publisher,
+            key,
+        },
+        progress,
+    )
 }
 
 struct CombineDeployment {
@@ -2962,6 +2990,16 @@ fn rebuild_compatible(
 /// acceptance must match the signed publisher namespace. Derived initializers keep their signed target
 /// ids and derivations are emitted where the planner proved canonical bytes.
 pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Published> {
+    combine_with(request, &StartupProgress::silent())
+}
+
+/// Combines one or more payload cores under a fresh identity, reporting
+/// source verification, deployment planning, executable decoding, and
+/// publication phases to `progress`.
+pub fn combine_with(
+    request: &CombineRequest<'_>,
+    progress: &StartupProgress,
+) -> Result<crate::core::export::Published> {
     use crate::core::export::{
         self, Destination, PublishDeployment, PublishPayload, PublishRequest,
     };
@@ -2970,6 +3008,14 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
     if request.sources.is_empty() {
         return Err(invalid("combine requires at least one prepared core"));
     }
+    let verify_phase = progress.phase(
+        if request.sources.len() > 1 {
+            "Verify source cores"
+        } else {
+            "Verify source core"
+        },
+        None,
+    );
     // Keep every created source scratch owned by an RAII guard. The guards are
     // declared before `sources` so Windows drops source slices before removing
     // their files, including on an early error in a later source.
@@ -3160,14 +3206,30 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
             }
             let _ = source_index;
         }
+        verify_phase.finish(if sources.len() > 1 {
+            format!("{} sources, {} deployments", sources.len(), entries.len())
+        } else {
+            format!("{} deployments", entries.len())
+        });
         // Derivation planning reads canonical bytes only when another deployment
         // is compared against them. A single deployment's payloads are hashed
         // once, when publication installs them.
-        let canonical_prepared = combine_prepared_ranks(
-            &request.sources[canonical_source_index],
-            sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
-            if entries.len() > 1 { SourceVerification::Hash } else { SourceVerification::Defer },
-        )?;
+        let canonical_prepared = if entries.len() > 1 {
+            let phase = progress.phase("Verify canonical deployment", None);
+            let prepared = combine_prepared_ranks(
+                &request.sources[canonical_source_index],
+                sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
+                SourceVerification::Hash,
+            )?;
+            phase.finish(format!("{} ranks", prepared.len()));
+            prepared
+        } else {
+            combine_prepared_ranks(
+                &request.sources[canonical_source_index],
+                sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
+                SourceVerification::Defer,
+            )?
+        };
         let canonical_entry = (canonical_source_index, canonical_deployment_index);
         let mut deployments = Vec::with_capacity(entries.len());
         let mut deployment_positions: BTreeMap<String, usize> = BTreeMap::new();
@@ -3195,6 +3257,12 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
             } else {
                 Some(canonical_source)
             };
+            let plan_phase = canonical_ref.map(|_| {
+                progress.phase(
+                    &format!("Plan deployment {}", deployment.body.deployment_id),
+                    None,
+                )
+            });
             let independent = if canonical_ref.is_none() {
                 None
             } else {
@@ -3244,6 +3312,10 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                     }
                     exception_payloads.insert(plan.rank, exceptions);
                 }
+            }
+            if let Some(phase) = plan_phase {
+                let derived_targets: usize = plans.iter().map(|plan| plan.recipes.len()).sum();
+                phase.finish(format!("{derived_targets} derivations"));
             }
             for plan in &plans {
                 for recipe in plan.recipes.values() {
@@ -3312,6 +3384,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                     &owner_names,
                     &mut used_paths,
                     exceptions,
+                    progress,
                 )?);
             }
             let mut deployment_payloads = Vec::new();
@@ -3628,13 +3701,22 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
         }
         let staging = unique_staging(request.output, "combined")?;
         fs::create_dir(&staging).map_err(|e| invalid(format!("create combine output: {e}")))?;
-        let result = export::publish(
+        let result = export::publish_with(
             &publish_request,
             request.key,
             Destination::Directory(&staging),
+            progress,
         )
         .map_err(|error| invalid(error.to_string()))
         .and_then(|mut published| {
+            let publish_phase = progress.phase(
+                if request.sources.len() > 1 {
+                    "Publish combined core"
+                } else {
+                    "Publish signed core"
+                },
+                None,
+            );
             let recipes: Vec<derivation::Derivation> = emitted
                 .into_values()
                 .filter(|recipe| !conflicting.contains(&recipe.target))
@@ -3645,6 +3727,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                 .map_err(|e| invalid(format!("publish combined core: {e}")))?;
             sync_parent(request.output)?;
             published.directory = request.output.to_path_buf();
+            publish_phase.finish(format!("{} payloads", published.payloads.len()));
             Ok(published)
         });
         if result.is_err() {
@@ -4925,6 +5008,7 @@ fn unique_relative(
     unreachable!()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_rank(
     source: &CombineSource,
     canonical: Option<&CombineSource>,
@@ -4934,6 +5018,7 @@ fn publish_rank(
     owner_names: &BTreeMap<Vec<u8>, String>,
     used_paths: &mut BTreeSet<String>,
     exceptions: Vec<crate::core::export::PublishPayload>,
+    progress: &StartupProgress,
 ) -> Result<crate::core::export::PublishRank> {
     use crate::core::export::{PublishPayload, PublishRank, PublishResource};
 
@@ -5018,6 +5103,15 @@ fn publish_rank(
     }
     payloads.extend(exceptions);
 
+    let executable_bytes: u64 = rank
+        .resources
+        .iter()
+        .map(|resource| resource.decoded_nbytes)
+        .sum();
+    let decode_phase = progress.phase(
+        &format!("Decode rank {} executables", rank.rank),
+        Some(executable_bytes),
+    );
     let mut resources = Vec::with_capacity(rank.resources.len());
     for resource in &rank.resources {
         let stored = resource
@@ -5040,6 +5134,7 @@ fn publish_rank(
         output
             .sync_all()
             .map_err(|e| invalid(format!("sync executable plaintext: {e}")))?;
+        decode_phase.advance_bytes(resource.decoded_nbytes);
         resources.push(PublishResource {
             kind: wire::ExecutableKind::try_from(resource.kind)
                 .map_err(|_| invalid("unknown executable kind"))?,
@@ -5047,6 +5142,7 @@ fn publish_rank(
             nbytes: resource.decoded_nbytes,
         });
     }
+    decode_phase.finish(format!("{executable_bytes} plaintext bytes"));
     Ok(PublishRank {
         body,
         payloads,
@@ -7121,6 +7217,175 @@ mod tests {
             let plaintext = authorized.open_resource(resource, &stored).unwrap();
             assert!(!plaintext.is_empty());
         }
+    }
+
+    #[test]
+    fn promote_with_reports_verification_executable_decode_and_publication_phases() {
+        let scratch = Scratch::new("promote-progress");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let rank0_weights: Vec<u8> = (0..8).collect();
+        let rank1_weights: Vec<u8> = (8..16).collect();
+        let col0: Vec<u8> = (16..24).collect();
+        let col1: Vec<u8> = (24..32).collect();
+        let source = publish_source(
+            &scratch,
+            "promote-progress-source",
+            2,
+            &[rank0_weights.as_slice(), rank1_weights.as_slice()],
+            &[col0.as_slice(), col1.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
+        );
+        let source_meta = Metadata::open(&source).unwrap();
+        let source_verified = protect::verify(
+            &source_meta.envelope,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        let expected_exec_bytes: Vec<u64> = source_verified
+            .ranks()
+            .iter()
+            .map(|rank| {
+                rank.resources
+                    .iter()
+                    .map(|resource| resource.decoded_nbytes)
+                    .sum()
+            })
+            .collect();
+
+        let (progress, observation) = StartupProgress::observed();
+        let output = scratch.join("promoted");
+        let published = promote_with(
+            &source,
+            &output,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+            &progress,
+        )
+        .unwrap();
+
+        let phases = observation.completed_phases();
+        let labels: Vec<&str> = phases.iter().map(|phase| phase.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Verify source core",
+                "Decode rank 0 executables",
+                "Decode rank 1 executables",
+                "Validate core publication",
+                "Verify frontend payloads",
+                "Compress and publish rank 0 executables",
+                "Verify and publish rank 0 data",
+                "Compress and publish rank 1 executables",
+                "Verify and publish rank 1 data",
+                "Verify and publish shared data",
+                "Sign and publish core metadata",
+                "Publish signed core",
+            ]
+        );
+        assert_eq!(phases[0].detail, "1 deployments");
+        for (rank_index, expected) in expected_exec_bytes.iter().enumerate() {
+            let phase = &phases[1 + rank_index];
+            assert_eq!(phase.total, Some(*expected));
+            assert_eq!(phase.completed, *expected);
+            assert_eq!(phase.detail, format!("{expected} plaintext bytes"));
+        }
+        assert_eq!(
+            phases.last().unwrap().detail,
+            format!("{} payloads", published.payloads.len())
+        );
+    }
+
+    #[test]
+    fn combine_with_reports_multi_deployment_planning_and_publication_phases() {
+        let scratch = Scratch::new("combine-progress");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let full: Vec<u8> = (0..16).collect();
+        let half0: Vec<u8> = (0..8).collect();
+        let half1: Vec<u8> = (8..16).collect();
+        let col_full: Vec<u8> = (16..32).collect();
+        let col0: Vec<u8> = (16..24).collect();
+        let col1: Vec<u8> = (24..32).collect();
+        let tp1 = publish_source(
+            &scratch,
+            "combine-tp1",
+            1,
+            &[full.as_slice()],
+            &[col_full.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
+        );
+        let tp2 = publish_source(
+            &scratch,
+            "combine-tp2",
+            2,
+            &[half0.as_slice(), half1.as_slice()],
+            &[col0.as_slice(), col1.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
+        );
+
+        let (progress, observation) = StartupProgress::observed();
+        let output = scratch.join("combined");
+        let published = combine_with(
+            &CombineRequest {
+                sources: &[tp1, tp2],
+                output: &output,
+                publishers: std::slice::from_ref(&publisher),
+                accepted: "example",
+                target_accepted: "example",
+                target_publisher: None,
+                key: &key,
+            },
+            &progress,
+        )
+        .unwrap();
+
+        let phases = observation.completed_phases();
+        let labels: Vec<&str> = phases.iter().map(|phase| phase.label.as_str()).collect();
+        assert_eq!(labels[0], "Verify source cores");
+        assert_eq!(phases[0].detail, "2 sources, 2 deployments");
+        assert_eq!(labels[1], "Verify canonical deployment");
+        assert!(labels.contains(&"Plan deployment sm120-tp2"));
+        assert!(labels.contains(&"Decode rank 0 executables"));
+        assert!(labels.contains(&"Decode rank 1 executables"));
+        assert!(labels.contains(&"Validate core publication"));
+        assert_eq!(labels.last(), Some(&"Publish combined core"));
+        assert_eq!(
+            phases.last().unwrap().detail,
+            format!("{} payloads", published.payloads.len())
+        );
     }
 
     fn publish_split_owner_source(
