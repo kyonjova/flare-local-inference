@@ -252,49 +252,75 @@ def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
     assert first.id in storage._preparation_pools
 
 
-def test_pool_memory_snapshot_uses_unfiltered_snapshot_and_filters_pool_and_device(monkeypatch):
-    from ignition.preparation.core_storage import _pool_memory_snapshot
+def test_transient_pin_check_snapshots_without_mempool_id_and_filters_pool(monkeypatch):
+    from types import SimpleNamespace
 
     calls = []
-    segments = [
-        {"device": 0, "segment_pool_id": (0, 331), "address": 0x1000, "blocks": []},
-        {"device": 1, "segment_pool_id": (0, 331), "address": 0x2000, "blocks": []},
-        {"device": 0, "segment_pool_id": (0, 332), "address": 0x3000, "blocks": []},
-    ]
 
-    def fake_snapshot(*args, **kwargs):
+    def snapshot(*args, **kwargs):
         calls.append((args, kwargs))
-        return segments
+        assert args == ()
+        assert kwargs == {"include_traces": False}
+        return [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 610),
+                "blocks": [{"address": 0x1000, "requested_size": 64, "state": "active_allocated"}],
+            },
+            {
+                "device": 1,
+                "segment_pool_id": (0, 611),
+                "blocks": [{"address": 0x2000, "requested_size": 64, "state": "active_allocated"}],
+            },
+            {
+                "device": 0,
+                "segment_pool_id": (0, 611),
+                "blocks": [{"address": 0x3000, "requested_size": 0, "state": "inactive"}],
+            },
+        ]
 
-    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
 
-    matched = _pool_memory_snapshot((0, 331), device=0)
+    storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 611)))
     assert calls == [((), {"include_traces": False})]
-    assert [segment["address"] for segment in matched] == [0x1000]
-
-    matched_all_devices = _pool_memory_snapshot((0, 331))
-    assert [segment["address"] for segment in matched_all_devices] == [0x1000, 0x2000]
 
 
-@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
-                    reason="requires an explicitly assigned CUDA device")
-def test_pool_memory_snapshot_preserves_high_pool_id_refcount_cuda():
-    import sys
-    from ignition.preparation.core_storage import _pool_memory_snapshot
+def test_scratch_pool_release_backing_snapshots_without_mempool_id_and_filters_pool(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.core_storage import ScratchPool
 
-    torch.cuda.set_device(0)
-    torch.empty(1, device="cuda")
-    pools = []
-    while not pools or pools[-1].id[1] <= 256:
-        pools.append(torch.cuda.MemPool())
-    pool = pools[-1]
-    pid = pool.id
-    assert pid[1] > 256
-    with torch.cuda.use_mem_pool(pool):
-        tensor = torch.empty(256, device="cuda")
-        before = sys.getrefcount(pid[1])
-        segments = _pool_memory_snapshot(pid, device=0)
-        after = sys.getrefcount(pid[1])
-        assert segments
-        assert after == before
-        del tensor
+    calls = []
+    unmapped = []
+
+    def snapshot(*args, **kwargs):
+        calls.append((args, kwargs))
+        assert args == ()
+        assert kwargs == {"include_traces": False}
+        return [
+            {"device": 0, "segment_pool_id": (0, 610), "address": 0x100000},
+            {"device": 1, "segment_pool_id": (0, 611), "address": 0x200000},
+            {"device": 0, "segment_pool_id": (0, 611), "address": 0x300000},
+        ]
+
+    class FakeCuda:
+        def call(self, name, addr, size):
+            assert name == "cuMemUnmap"
+            unmapped.append((addr.value, size.value))
+
+    scratch = ScratchPool.__new__(ScratchPool)
+    scratch.pool_id = (0, 611)
+    scratch.unbacked = []
+    scratch.storage = SimpleNamespace(
+        device=0,
+        cuda=FakeCuda(),
+        mappings={0x300000: SimpleNamespace(nbytes=0x200000)},
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
+
+    scratch.release_backing()
+    assert calls == [((), {"include_traces": False})]
+    assert unmapped == [(0x300000, 0x200000)]
+    assert scratch.unbacked == [(0x300000, 0x200000)]

@@ -15,14 +15,14 @@ import os
 from .runtime_core import _Cuda
 
 
-def _pool_memory_snapshot(pool_id, *, device=None):
-    """Return allocator segments for ``pool_id`` via the unfiltered snapshot path.
+def _pool_memory_snapshot(device, pool_id):
+    """Return allocator segments for one CUDA MemPool without passing mempool_id to PyTorch.
 
-    PyTorch 2.14.1's ``THCPModule_memorySnapshot`` wraps borrowed ``PyTuple_GetItem``
-    elements in owning ``THPObjectPtr`` locals, issuing an extra ``Py_DECREF`` on
-    each tuple entry. Passing ``mempool_id=None`` only passes immortal ``(0, 0, False)``
-    and avoids use-after-free heap corruption once MemPool IDs exceed CPython's
-    0..256 small-int cache.
+    PyTorch's THCPModule_memorySnapshot wraps borrowed PyTuple_GetItem pointers in
+    THPObjectPtr, decrementing the refcount of each tuple element on exit. Passing a
+    mempool_id whose integer exceeds CPython's immortal small-int range (>256) causes
+    a refcount underflow and pymalloc freelist corruption. Querying with mempool_id=None
+    passes immortal zeros and avoids the underflow while filtering yields the same segments.
     """
     import torch
 
@@ -30,8 +30,7 @@ def _pool_memory_snapshot(pool_id, *, device=None):
     return [
         segment
         for segment in torch.cuda.memory_snapshot(include_traces=False)
-        if tuple(segment["segment_pool_id"]) == target
-        and (device is None or segment["device"] == device)
+        if segment["device"] == device and tuple(segment["segment_pool_id"]) == target
     ]
 
 
@@ -81,6 +80,7 @@ class CoreStorage:
                 raise ValueError(f"device window {base:#x}+{extent:#x} must start at or above "
                                  f"{self.EXTERNAL_FLOOR:#x} and be nonempty")
             self.DEVICE_BASE, self.RESERVATION_BYTES = base, extent
+        previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
@@ -133,16 +133,23 @@ class CoreStorage:
         self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
-        # WDDM retains its low allocation pool; export rejects retained storage below the floor.
-        if self.integrated and os.name != "nt":
-            self._reserve_low_window()
-        allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_allocate", "flare_core_free")
-        self._allocator = allocator
-        self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
-        self.pool = torch.cuda.MemPool(allocator.allocator())
-        self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+        # Bind self.device so driver calls in _reserve_low_window and MemPool creation
+        # run against self.device's CUDA context on both integrated and discrete GPUs.
+        torch.cuda.set_device(self.device)
+        try:
+            # WDDM retains its low allocation pool; export rejects retained storage below the floor.
+            if self.integrated and os.name != "nt":
+                self._reserve_low_window()
+            allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_allocate", "flare_core_free")
+            self._allocator = allocator
+            self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
+            self.pool = torch.cuda.MemPool(allocator.allocator())
+            self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+        finally:
+            if previous_device is not None and previous_device != self.device:
+                torch.cuda.set_device(previous_device)
         self._preparation_pools = {self.pool.id}
         self._weight_arenas = []
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
@@ -303,7 +310,7 @@ class CoreStorage:
         def active_blocks():
             return [
                 (block["address"], block["requested_size"], block["state"])
-                for segment in _pool_memory_snapshot(pool_id, device=self.device)
+                for segment in _pool_memory_snapshot(self.device, pool_id)
                 for block in segment["blocks"]
                 if block["state"] != "inactive"
             ]
@@ -732,7 +739,7 @@ class ScratchPool:
         torch.cuda.synchronize(self.storage.device)
         mappings = self.storage.mappings
         try:
-            for segment in _pool_memory_snapshot(self.pool_id, device=self.storage.device):
+            for segment in _pool_memory_snapshot(self.storage.device, self.pool_id):
                 address = segment["address"]
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
