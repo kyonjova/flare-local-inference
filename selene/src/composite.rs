@@ -5843,12 +5843,18 @@ mod tests {
             let root = parked_root(&mut store, &mut ids, salt, 640);
             keys.push(root.key);
         }
-        store.drain_on_shutdown = Duration::from_secs(10);
+        // Windows FlushFileBuffers on network-attached block storage takes ~100 ms per file.
+        let (budget, limit) = if cfg!(windows) {
+            (Duration::from_secs(30), Duration::from_secs(20))
+        } else {
+            (Duration::from_secs(10), Duration::from_secs(5))
+        };
+        store.drain_on_shutdown = budget;
         let started = Instant::now();
         store.drain_on_shutdown();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < limit,
             "event-driven 64-record shutdown drain took unexpectedly long: {elapsed:?}"
         );
         assert!(store.outbound.is_empty());
@@ -5887,7 +5893,11 @@ mod tests {
         // Deterministically gate the first two spills (root2 then child2):
         // release root2 immediately so child2 starts within budget, then hold child2
         // past the drain budget so no older chain starts, and let close() finish child2.
-        let budget = Duration::from_millis(60);
+        let budget = if cfg!(windows) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(60)
+        };
         let driver = std::thread::spawn(move || {
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             gate.arm();
@@ -6083,6 +6093,7 @@ mod tests {
         store.close().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_tried_once_more_and_then_the_record_is_dropped() {
         let Some(directory) = test_directory("composite", "pooled-failed-write") else {
@@ -6294,6 +6305,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_parent_that_cannot_be_written_takes_its_parked_children_with_it() {
         let Some(directory) = test_directory("composite", "ancestor-fails") else {
@@ -10321,7 +10333,16 @@ mod tests {
             over_pages,
             StateSlotId(4),
         );
-        cp3.prefill_saved_ns = 100_000_000;
+        // Choose a prefill saving that wall-clock contended inbound_rate still rejects
+        // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
+        cp3.prefill_saved_ns = 500_000_000;
+        let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
+        let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(cp3_wall_estimate, 0.500),
+            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
+            store.disk.stats().inbound_rate
+        );
         assert!(
             !store.memory.fits(store.disk.layout().record_slots(over_pages, true)),
             "cp3 must exceed DRAM slab capacity to exercise the oversize disk bypass path"

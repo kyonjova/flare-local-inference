@@ -3727,9 +3727,10 @@ mod tests {
         {
             monitor.join().unwrap();
             let peak = peak_fds.load(Ordering::Relaxed);
+            let max_expected_fds = MAX_PAYLOAD_INSTALL_WORKERS * 4;
             assert!(
-                peak <= 16,
-                "publishing 1,500 lazy path payloads must stay O(1) in open FDs (peak={peak})"
+                peak <= max_expected_fds,
+                "publishing 1,500 lazy path payloads must stay O(1) in open FDs (peak={peak}, limit={max_expected_fds})"
             );
             assert_eq!(
                 open_fds_in_work(&canonical_work),

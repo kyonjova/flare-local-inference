@@ -83,10 +83,54 @@ impl Core {
     }
 
     /// Total source bytes read from storage by `strided_initializers`.
+    #[cfg(test)]
     pub(super) fn strided_read_bytes(&self) -> u64 {
         let mut total = 0u64;
         for strided in &self.strided_initializers {
             let bytes = (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
+            total = total.saturating_add(bytes);
+        }
+        total
+    }
+
+    /// Preliminary source-byte estimate for `strided_initializers` that populate allocations in
+    /// `memory`, used to size I/O plans and detect non-empty tiers before chunk collection.
+    ///
+    /// Single-tier initializers count their full record span (`record_count * record_stride`);
+    /// mixed-tier initializers count only the bytes of fields targeting `memory` so each tier's
+    /// sizing estimate stays bounded to its own fields. Exact progress totals and summaries come
+    /// from the planned chunks rather than this estimate.
+    pub(super) fn strided_read_bytes_for(&self, memory: Memory) -> u64 {
+        let mut total = 0u64;
+        for strided in &self.strided_initializers {
+            let mut matching_field_bytes = 0u64;
+            let mut has_match = false;
+            let mut has_other = false;
+            for field in &strided.fields {
+                match self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == field.allocation)
+                    .map(|a| a.memory)
+                {
+                    Some(m) if m == memory => {
+                        has_match = true;
+                        matching_field_bytes = matching_field_bytes.saturating_add(
+                            (field.inner_count.max(1) as u64).saturating_mul(field.nbytes as u64),
+                        );
+                    }
+                    Some(_) => has_other = true,
+                    None => {}
+                }
+            }
+            if !has_match {
+                continue;
+            }
+            let bytes = if has_other {
+                (strided.record_count as u64).saturating_mul(matching_field_bytes)
+            } else {
+                (strided.record_count as u64).saturating_mul(strided.record_stride as u64)
+            };
             total = total.saturating_add(bytes);
         }
         total
@@ -106,7 +150,7 @@ pub(super) struct Reservation {
     pub nbytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Memory {
     #[default]
     Device,

@@ -4,7 +4,7 @@ TLA+ models, Rust observed-edge conformance tests, Kani sequential proofs, and s
 
 ## Run the check
 
-Prerequisites: Java 11+ (CI in `.github/workflows/helios-lifecycle.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
+Prerequisites: Java 11+ (CI in `.github/workflows/formal-verification.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
 
 ```sh
 python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
@@ -405,7 +405,7 @@ cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run all Kani proofs (matches `.github/workflows/helios-lifecycle.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib

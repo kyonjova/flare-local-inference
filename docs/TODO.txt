@@ -250,13 +250,15 @@
     address collision; and format-4 and format-6 container loading. See
     windows.md#serve-a-prepared-core.
 
-[ ] Qualify the selene test suite on Windows (cargo test --locked --release
-    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
-    test stalls on ARM64. See windows.md.
+[ ] Qualify the selene test suite on Windows ARM64 (cargo test --locked
+    --release --manifest-path selene/Cargo.toml) and investigate the cache
+    read-ahead test stalls on ARM64; Windows x86_64 selene passes in
+    .github/workflows/rust-cpu.yml under --test-threads=1. See windows.md.
 
-[ ] Run the Helios release tests on Windows (cargo test --locked --release
-    --manifest-path helios/Cargo.toml --features runtime-core,server) to
-    qualify the full test suite on a Windows host.
+[ ] Run the Helios release tests on Windows ARM64 (cargo test --locked
+    --release --manifest-path helios/Cargo.toml --features runtime-core,server)
+    to qualify the full test suite on an ARM64 Windows host; Windows x86_64
+    Helios passes in .github/workflows/rust-cpu.yml.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
     inference, flare-app.exe on a machine without the development environment,
@@ -269,14 +271,11 @@
     Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
     to check device numbering, download selection, and compatibility filtering.
 
-[ ] Run .github/workflows/release.yml on GitHub-hosted runners through
-    workflow_dispatch; it has never run there. The run must establish that
-    ubuntu-24.04-arm provides Docker for the clean-container check, that both
-    Windows images provide the Visual Studio components, Windows SDK
-    10.0.26100.0, Clang, and winget that scripts/setup_windows.ps1 and
-    flare-winui/build.ps1 expect, that the x64 desktop links, and that a hosted
-    Windows session can open the desktop window. Close when one dispatched run
-    passes on all four runners. See packaging-and-release.md#binary-releases.
+[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
+    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
+    emitted by b12x kernels, and re-enable
+    tests/preparation/test_core_snapshot.py and
+    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
 
 [ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
     Windows desktop archive redistributes the Windows App SDK and Visual C++

@@ -1708,7 +1708,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     WorkerExit::Drained(ok)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cuda_tests {
     use super::*;
     use crate::{

@@ -55,10 +55,13 @@ cargo test --locked --release --manifest-path helios/Cargo.toml --features runti
 cargo test --locked --release --manifest-path flare-cli/Cargo.toml
 ```
 
-The `Native serving` GitHub Actions workflow builds and runs CPU tests on Linux
-and Windows; GPU tests remain ignored without explicit hardware and cores. Not
-qualified on Windows: the `selene` test suite, whose cache read-ahead tests can
-stall on ARM64; report `selene` failures separately from CLI and Helios results.
+The `Rust CPU tests` GitHub Actions workflow (`.github/workflows/rust-cpu.yml`)
+builds and runs CPU crate tests on Linux (x86_64, ARM64) and Windows x86_64
+(running `selene` with `--test-threads=1` and `helios` with `--test-threads=4`
+on Windows); GPU tests remain ignored on Windows without explicit hardware and
+cores. Not qualified on Windows ARM64: the `selene` test suite, whose cache
+read-ahead tests can stall on ARM64; report ARM64 `selene` failures separately
+from CLI and Helios results.
 
 ## Serve a prepared core
 

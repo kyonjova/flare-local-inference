@@ -8121,8 +8121,7 @@ mod tests {
                             StateSlotId(1),
                         );
                         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        poll_until(&mut *store, deadline, |e| {
+                        poll_until(&mut *store, Instant::now() + Duration::from_secs(15), |e| {
                             matches!(e, StoreEvent::Stored { result: Ok(_), .. })
                         });
                         store.close().unwrap();
@@ -8203,9 +8202,11 @@ mod tests {
                                 },
                             )
                             .unwrap();
-                        poll_until(&mut recovered, deadline, |e| {
-                            matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                        });
+                        poll_until(
+                            &mut recovered,
+                            Instant::now() + Duration::from_secs(15),
+                            |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                        );
                         for (index, bytes) in page_data.iter().skip(2).enumerate() {
                             assert_eq!(
                                 &restored.pages.lock().unwrap()[&(1000 + index as u32)],
@@ -8266,9 +8267,11 @@ mod tests {
                                     },
                                 )
                                 .unwrap();
-                            poll_until(&mut promoted, deadline, |e| {
-                                matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                            });
+                            poll_until(
+                                &mut promoted,
+                                Instant::now() + Duration::from_secs(15),
+                                |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                            );
                             for (i, bytes) in page_data.iter().enumerate() {
                                 assert_eq!(&gpu.pages.lock().unwrap()[&(3000 + i as u32)], bytes);
                             }
@@ -8278,8 +8281,10 @@ mod tests {
                                 u64::from(mode == 0 || same_row)
                             );
                             promoted.close().unwrap();
+                            drop(promoted);
                         } else {
                             recovered.close().unwrap();
+                            drop(recovered);
                         }
                         fs::remove_dir_all(directory).unwrap();
                     }

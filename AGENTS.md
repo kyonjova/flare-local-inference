@@ -86,7 +86,7 @@ For serving-only Rust changes, rebuild Flare and load a compatible core (`flare-
 
 `ignition debug-serve` (native, `--direct`, or `--eager`) is strictly diagnostic ([development without core export](docs/cli-design.md#development-without-core-export); native `debug-serve` requires Heliopause's `qualification` feature). Never use it for production serving or comparative runtime benchmarks—benchmark exported cores through `flare run`.
 
-Run Python tests and Rust crate suites (matching `.github/workflows/native-serving.yml`; `--target-dir flare-cli/target` shares build outputs):
+Run Python tests and Rust crate suites (matching `.github/workflows/rust-cpu.yml`; `--target-dir flare-cli/target` shares build outputs):
 
 ```sh
 .venv/bin/python -m pytest tests/cli -q
