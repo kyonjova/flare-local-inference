@@ -269,6 +269,56 @@ pub fn propose_capacity(stream: &mut RankStream, local: (u64, u64)) -> Result<(u
     Ok(agreed)
 }
 
+fn encode_device_pools(pools: &[u64]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(pools.len() * 8);
+    for &size in pools {
+        bytes.extend_from_slice(&size.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_device_pools(bytes: &[u8], expected_len: usize) -> Result<Vec<u64>> {
+    let expected_bytes = expected_len
+        .checked_mul(8)
+        .ok_or_else(|| failure("rendezvous device pool count overflow"))?;
+    if bytes.len() != expected_bytes {
+        return Err(failure("rendezvous device pool sizes are malformed"));
+    }
+    Ok(bytes
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect())
+}
+
+/// Rank zero: agree on the elementwise minimum byte size of every runtime-sized `DEVICE_POOL`
+/// allocation across all ranks, then broadcast the agreed vector to each peer.
+pub fn agree_device_pools(peers: &mut [RankStream], local: &[u64]) -> Result<Vec<u64>> {
+    let mut agreed = local.to_vec();
+    for peer in peers.iter_mut() {
+        let remote = decode_device_pools(&read_frame(peer)?, local.len())?;
+        for (dst, src) in agreed.iter_mut().zip(remote) {
+            *dst = (*dst).min(src);
+        }
+    }
+    let encoded = encode_device_pools(&agreed);
+    for peer in peers.iter_mut() {
+        write_frame(peer, &encoded)?;
+    }
+    Ok(agreed)
+}
+
+/// A peer: propose this rank's local `DEVICE_POOL` sizes and receive the cluster-wide minimum.
+pub fn propose_device_pools(stream: &mut RankStream, local: &[u64]) -> Result<Vec<u64>> {
+    write_frame(stream, &encode_device_pools(local))?;
+    let agreed = decode_device_pools(&read_frame(stream)?, local.len())?;
+    if agreed.iter().zip(local).any(|(&a, &l)| a > l) {
+        return Err(failure(
+            "rank zero agreed on a larger device pool than this rank can back",
+        ));
+    }
+    Ok(agreed)
+}
+
 /// Rank zero: collect every peer's transport record and send all of them, in rank order, to each.
 pub fn share_records(peers: &mut [RankStream], local: Vec<u8>) -> Result<Vec<Vec<u8>>> {
     let mut records = vec![local];
@@ -496,5 +546,47 @@ mod tests {
             .err()
             .expect("stalled peer must time out instead of hanging");
         assert!(error.to_string().contains("rendezvous read failed"), "{error}");
+    }
+
+    #[test]
+    fn device_pools_agree_on_elementwise_minimum_and_reject_oversize_or_mismatch() {
+        use super::super::rank_stream::test_pair;
+
+        // 3-rank agreement takes elementwise minimum across all pools, including zero sizes.
+        let (r0_p1, mut p1) = test_pair().unwrap();
+        let (r0_p2, mut p2) = test_pair().unwrap();
+        let mut peers = vec![r0_p1, r0_p2];
+        let zero = std::thread::spawn(move || {
+            agree_device_pools(&mut peers, &[64 << 30, 8 << 30, 0]).unwrap()
+        });
+        let h1 = std::thread::spawn(move || {
+            propose_device_pools(&mut p1, &[48 << 30, 12 << 30, 4 << 30]).unwrap()
+        });
+        let h2 = std::thread::spawn(move || {
+            propose_device_pools(&mut p2, &[56 << 30, 6 << 30, 0]).unwrap()
+        });
+        let expected = vec![48 << 30, 6 << 30, 0];
+        assert_eq!(zero.join().unwrap(), expected);
+        assert_eq!(h1.join().unwrap(), expected);
+        assert_eq!(h2.join().unwrap(), expected);
+
+        // Peer rejects rank-zero answer exceeding what the peer proposed.
+        let (mut root, mut peer) = test_pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = read_frame(&mut root).unwrap();
+            write_frame(&mut root, &encode_device_pools(&[64 << 30])).unwrap();
+        });
+        let err = propose_device_pools(&mut peer, &[32 << 30]).unwrap_err();
+        assert!(err.to_string().contains("larger device pool"), "{err}");
+        sender.join().unwrap();
+
+        // Rank zero rejects mismatched pool vector length.
+        let (mut root, mut peer) = test_pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            write_frame(&mut peer, &encode_device_pools(&[16 << 30, 8 << 30])).unwrap();
+        });
+        let err = agree_device_pools(std::slice::from_mut(&mut root), &[16 << 30]).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err}");
+        sender.join().unwrap();
     }
 }

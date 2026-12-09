@@ -5,7 +5,7 @@
 """Preparation storage whose virtual addresses can be reserved by native restore."""
 
 import ctypes as C
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
 import json
@@ -13,6 +13,25 @@ import mmap
 import os
 
 from .runtime_core import _Cuda
+
+
+def _pool_memory_snapshot(device, pool_id):
+    """Return allocator segments for one CUDA MemPool without passing mempool_id to PyTorch.
+
+    PyTorch's THCPModule_memorySnapshot wraps borrowed PyTuple_GetItem pointers in
+    THPObjectPtr, decrementing the refcount of each tuple element on exit. Passing a
+    mempool_id whose integer exceeds CPython's immortal small-int range (>256) causes
+    a refcount underflow and pymalloc freelist corruption. Querying with mempool_id=None
+    passes immortal zeros and avoids the underflow while filtering yields the same segments.
+    """
+    import torch
+
+    target = tuple(pool_id)
+    return [
+        segment
+        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        if segment["device"] == device and tuple(segment["segment_pool_id"]) == target
+    ]
 
 
 @dataclass
@@ -61,11 +80,25 @@ class CoreStorage:
                 raise ValueError(f"device window {base:#x}+{extent:#x} must start at or above "
                                  f"{self.EXTERNAL_FLOOR:#x} and be nonempty")
             self.DEVICE_BASE, self.RESERVATION_BYTES = base, extent
+        previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
-        self._persistent_total_bytes = properties.total_memory
+        if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
+            # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
+            # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
+            # allocations and [40 GiB, 48 GiB) for host VMM reservations.
+            self.EXTERNAL_FLOOR = 0x900000000
+            self.DEVICE_BASE = 0x0c00000000
+            self.RESERVATION_BYTES = 48 << 30
+        self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
         self._retention_pool = None
+        self._warmup_pool = None
+        self._cublas_workspace_pool = None
+        self._retained_pool = None
+        self._retained_storage_depth = 0
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -77,7 +110,8 @@ class CoreStorage:
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
-        self._context_tokens = []
+        self._enter_stacks = []
+        self._device_constant_scope = None
         from .tensor_metadata import NumericStorage
 
         self.numeric_storage = NumericStorage()
@@ -86,27 +120,38 @@ class CoreStorage:
         self.library.flare_core_error.restype = C.c_char_p
         self.library.flare_core_snapshot.restype = C.c_void_p
         self.library.flare_core_initialize_window.argtypes = [
-            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64]
-        if self.library.flare_core_initialize_window(rank, world, device, *window):
+            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64, C.c_uint64]
+        if self.library.flare_core_initialize_window(rank, world, device, *window, self.EXTERNAL_FLOOR):
             raise self.error or RuntimeError("cannot initialize native core allocator")
         layout = self._snapshot()
         self.granularity = layout["granularity"]
         gpudirect = C.c_int()
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
-        self.gpudirect = bool(gpudirect.value)
+        self.gpudirect = bool(gpudirect.value) and not self.integrated
+        self._host_vmm = bool(layout["host_vmm"])
+        self._host_reserved = bool(layout["host_reserved"])
+        self._host_error = layout["host_error"]
         self.HOST_BASE = layout["host_base"]
+        self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
-        # WDDM retains its low allocation pool; export rejects retained storage below the floor.
-        if self.integrated and os.name != "nt":
-            self._reserve_low_window()
-        allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_allocate", "flare_core_free")
-        self._allocator = allocator
-        self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
-        self.pool = torch.cuda.MemPool(allocator.allocator())
-        self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+        # Bind self.device so driver calls in _reserve_low_window and MemPool creation
+        # run against self.device's CUDA context on both integrated and discrete GPUs.
+        torch.cuda.set_device(self.device)
+        try:
+            # WDDM retains its low allocation pool; export rejects retained storage below the floor.
+            if self.integrated and os.name != "nt":
+                self._reserve_low_window()
+            allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_allocate", "flare_core_free")
+            self._allocator = allocator
+            self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
+            self.pool = torch.cuda.MemPool(allocator.allocator())
+            self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+        finally:
+            if previous_device is not None and previous_device != self.device:
+                torch.cuda.set_device(previous_device)
         self._preparation_pools = {self.pool.id}
         self._weight_arenas = []
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
@@ -219,6 +264,7 @@ class CoreStorage:
                     import torch
 
                     torch.cuda.synchronize(self.device)
+                    self._assert_no_pinned_transient_allocations(self._retention_pool)
                     retired_pool = True
                 self._retire_retention_pool()
                 if self.error is not None:
@@ -255,17 +301,55 @@ class CoreStorage:
         del pool
         torch.cuda.empty_cache()
 
+    def _assert_no_pinned_transient_allocations(self, pool):
+        import gc
+        import torch
+
+        pool_id = getattr(pool, "id", None)
+        if pool_id is None:
+            return
+
+        def active_blocks():
+            return [
+                (block["address"], block["requested_size"], block["state"])
+                for segment in _pool_memory_snapshot(self.device, pool_id)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            ]
+
+        pinned = active_blocks()
+        if pinned:
+            gc.collect()
+            torch.cuda.synchronize(self.device)
+            pinned = active_blocks()
+        if pinned:
+            total = sum(size for _, size, _ in pinned)
+            sample = ", ".join(
+                f"{addr:#x} ({size} B, {state})" for addr, size, state in pinned[:4]
+            )
+            raise RuntimeError(
+                f"CoreStorage.transient() exited with {len(pinned)} pinned allocation(s) "
+                f"totalling {total} bytes ({sample}); persistent device constants must "
+                "allocate through CoreStorage persistent storage"
+            )
+
     @contextmanager
-    def transient(self):
+    def transient(self, *, allow_pinned: bool = False):
         """Route allocations through a core-backed transient pool.
 
         Outside physical retention, the pool is destroyed on exit so its cached
         segments return to the device. Inside physical retention, contexts share
         one pool that is retired before retained backing is released.
+
+        Normal exit asserts that no allocation remains pinned in the transient
+        pool unless ``allow_pinned=True`` is requested outside physical retention
+        (for retired-pool tuning fixtures whose owners release them explicitly).
         """
         import torch
 
         shared = self._retention_scope
+        if shared and allow_pinned:
+            raise ValueError("pinned transient allocations are forbidden inside retain_transient_backing()")
         if shared:
             pool = self._retention_pool
             if pool is None:
@@ -275,22 +359,88 @@ class CoreStorage:
         else:
             pool = torch.cuda.MemPool(self._allocator.allocator())
             self._preparation_pools.add(pool.id)
+        failed = False
         try:
             with torch.cuda.use_mem_pool(pool, device=self.device):
                 yield
+        except BaseException:
+            failed = True
+            raise
         finally:
-            torch.cuda.synchronize(self.device)
-            if not shared:
-                del pool
-                torch.cuda.empty_cache()
-                # Returned segments may reopen low addresses that later library allocations would take.
-                self.seal_low_window()
+            try:
+                torch.cuda.synchronize(self.device)
+                if not failed and not allow_pinned:
+                    self._assert_no_pinned_transient_allocations(pool)
+            finally:
+                if not shared:
+                    del pool
+                    torch.cuda.empty_cache()
+                    # Returned segments may reopen low addresses that later library allocations would take.
+                    self.seal_low_window()
 
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
         self._preparation_pools.add(pool.pool.id)
         return pool
+
+    def warmup_pool(self):
+        """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
+        import torch
+
+        pool = getattr(self, "_warmup_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._warmup_pool = pool
+            self._preparation_pools.add(pool.id)
+        return pool
+
+    def cublas_workspace_pool(self):
+        """Dedicated core-backed preparation pool for per-stream cuBLAS workspaces.
+
+        Placing capture-stream and persistent side-stream cuBLAS workspaces in a preparation pool
+        outside ``graph_pool`` lets ``unused_ranges()`` and export trimming exclude inactive
+        ``CUDACachingAllocator`` tail slack beyond each live workspace (e.g., ``1 MiB`` cuBLASLt
+        or ``8 MiB`` SM80/SM89 workspaces inside larger allocator segments) and lets export prune
+        entire ``32 MiB`` SM90+/SM120 workspace segments for streams whose captured graphs never
+        invoke cuBLAS, while keeping a pool ID distinct from ``self.pool`` so
+        ``torch.cuda.use_mem_pool`` never nests on the same pool ID.
+        """
+        pool = getattr(self, "_cublas_workspace_pool", None)
+        if pool is None:
+            import torch
+
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._preparation_pools.add(pool.id)
+            self._cublas_workspace_pool = pool
+        return pool
+
+    @contextmanager
+    def retained_storage(self):
+        """Route retained mutable allocations into a core-backed pool outside ``transient()``.
+
+        Intended to escape an enclosing ``transient()`` scope on the preparation thread. Re-entering
+        ``retained_storage()`` while already active is a no-op, so do not nest ``transient()``
+        inside ``retained_storage()`` and expect an inner ``retained_storage()`` to re-enter the
+        retained pool.
+        """
+        import torch
+
+        depth = getattr(self, "_retained_storage_depth", 0)
+        if depth > 0:
+            yield
+            return
+        pool = getattr(self, "_retained_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._retained_pool = pool
+            self._preparation_pools.add(pool.id)
+        self._retained_storage_depth = depth + 1
+        try:
+            with torch.cuda.use_mem_pool(pool, device=self.device):
+                yield
+        finally:
+            self._retained_storage_depth -= 1
 
     def packed_weights(self):
         """Own aligned immutable weight storage until graph users have drained."""
@@ -333,23 +483,47 @@ class CoreStorage:
             self._device_cursor += capacity
         return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
 
+    def _device_constant_allocator_cm(self):
+        try:
+            from b12x._lib.device_constants import (
+                DeviceConstantScope,
+                persistent_constant_allocator,
+            )
+        except ImportError:
+            return None
+        from .persistent import persistent_empty
+
+        scope = getattr(self, "_device_constant_scope", None)
+        if scope is None:
+            scope = DeviceConstantScope(persistent_empty)
+            self._device_constant_scope = scope
+        return persistent_constant_allocator(None, scope=scope)
+
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
             self.cuda.call("cuCtxSynchronize")
+            scope = getattr(self, "_device_constant_scope", None)
+            if scope is not None:
+                scope.clear()
             if self._persistent_arena is not None:
                 self._persistent_arena.close()
             self._persistent_closed = True
 
     def host_allocate(self, name, shape, dtype):
+        if self._host_error:
+            raise RuntimeError(self._host_error)
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
         extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
-        region_type = WindowsHostRegion if os.name == "nt" else HostRegion
         if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
-        region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
-                             lock=self.integrated)
+        if self._host_vmm:
+            region = HostVmmRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                   reserved=self._host_reserved)
+        else:
+            region = HostRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                lock=self.integrated)
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
@@ -357,15 +531,17 @@ class CoreStorage:
         self.host_regions.append(region)
         return region
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
         if not 0 < units <= maximum or shape[0] > maximum:
             raise ValueError("dynamic storage exceeds its virtual extent")
+        if type(minimum) is not int or not 0 <= minimum <= maximum:
+            raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
         extent = (maximum * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         nbytes = (units * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         address = self._device_cursor
@@ -373,11 +549,11 @@ class CoreStorage:
             raise MemoryError("dynamic storage address range exhausted")
         region = DeviceRegion(self.cuda, address, nbytes, self.device)
         region.name, region.group = name, group
-        region.unit_bytes, region.maximum, region.extent = unit_bytes, maximum, extent
+        region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
         self.dynamic_regions.append(region)
         self._device_cursor += extent
-        return _tensor_from_pointer(address, shape=shape, dtype=dtype,
-                                    device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
+        return tensor_from_pointer(address, shape=shape, dtype=dtype,
+                                   device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""
@@ -391,21 +567,30 @@ class CoreStorage:
     def __enter__(self):
         from .persistent import _ACTIVE_STORAGE
 
-        self._scope.__enter__()
-        self.numeric_storage.__enter__()
-        self._context_tokens.append(_ACTIVE_STORAGE.set(self))
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._scope)
+            stack.enter_context(self.numeric_storage)
+            token = _ACTIVE_STORAGE.set(self)
+            stack.callback(_ACTIVE_STORAGE.reset, token)
+            constant_cm = self._device_constant_allocator_cm()
+            if constant_cm is not None:
+                stack.enter_context(constant_cm)
+        except BaseException:
+            stack.close()
+            raise
+        stacks = getattr(self, "_enter_stacks", None)
+        if stacks is None:
+            stacks = []
+            self._enter_stacks = stacks
+        stacks.append(stack)
         return self
 
     def __exit__(self, kind, value, traceback):
-        from .persistent import _ACTIVE_STORAGE
-
-        try:
-            self._scope.__exit__(kind, value, traceback)
-        finally:
-            try:
-                self.numeric_storage.__exit__(kind, value, traceback)
-            finally:
-                _ACTIVE_STORAGE.reset(self._context_tokens.pop())
+        stacks = getattr(self, "_enter_stacks", None)
+        stack = stacks.pop() if stacks else None
+        if stack is not None:
+            stack.__exit__(kind, value, traceback)
         native_error = self.error if kind is None else None
         if (self._persistent_arena is not None and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):
@@ -428,7 +613,7 @@ class HostRegion:
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         self.cuda, self.address, self.extent = cuda, address, extent
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -452,7 +637,7 @@ class HostRegion:
             cuda.call("cuMemHostGetDevicePointer_v2", C.byref(gpu), C.c_void_p(address), C.c_uint(0))
             if gpu.value != address:
                 raise RuntimeError("mapped host storage requires identical CPU and CUDA addresses")
-            views = [_tensor_from_pointer(address, shape=shape, dtype=dtype, device=device, nbytes=self.nbytes)
+            views = [tensor_from_pointer(address, shape=shape, dtype=dtype, device=device, nbytes=self.nbytes)
                      for device in (torch.device("cpu"), torch.device("cuda", device))]
             self.host_view, self.device_view = views
         except BaseException:
@@ -481,25 +666,30 @@ class _Access(C.Structure):
     _fields_ = [("location", _Location), ("flags", C.c_int)]
 
 
-class WindowsHostRegion:
+class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
-    def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
-        import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
-
-        self.cuda, self.address = cuda, address
+    def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
+        self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
+        supported = C.c_int()
+        cuda.call("cuDeviceGetAttribute", C.byref(supported), C.c_int(141), C.c_int(device))
+        if not supported.value:
+            raise RuntimeError("mapped core storage requires host-backed CUDA VMM")
+        import torch
+        from .persistent import tensor_from_pointer
+
         numa = C.c_int()
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
         properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
         granularity = C.c_size_t()
         cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
         self.extent = -(-extent // granularity.value) * granularity.value
-        pointer = C.c_uint64()
-        cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
-                  C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
+        pointer = C.c_uint64(address)
+        if not self.reserved:
+            cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
+                      C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
         mapped = False
         try:
             if pointer.value != address:
@@ -515,12 +705,13 @@ class WindowsHostRegion:
             cuda.call("cuMemSetAccess", pointer, C.c_size_t(self.extent), access, C.c_size_t(2))
             C.memset(address, 0, self.extent)
             self.host_view, self.device_view = [
-                _tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
+                tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
                 for location in (torch.device("cpu"), torch.device("cuda", device))]
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
-            cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
+            if not self.reserved:
+                cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
             raise
         self.closed = False
 
@@ -528,7 +719,8 @@ class WindowsHostRegion:
         if not self.closed:
             self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
-            self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
+            if not self.reserved:
+                self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
             self.closed = True
 
 
@@ -576,7 +768,7 @@ class ScratchPool:
         torch.cuda.synchronize(self.storage.device)
         mappings = self.storage.mappings
         try:
-            for segment in torch.cuda.memory_snapshot(self.pool_id, include_traces=False):
+            for segment in _pool_memory_snapshot(self.storage.device, self.pool_id):
                 address = segment["address"]
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
@@ -610,6 +802,9 @@ class DeviceRegion:
             return
         cuda, device = self.cuda, self.device
         address, size = self.address + self.nbytes, nbytes - self.nbytes
+        import torch
+
+        stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
         properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
                                  (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
@@ -623,7 +818,7 @@ class DeviceRegion:
                 cuda.call("cuMemRelease", handle)
             access = _Access(_Location(1, device), 3)
             cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(size), C.byref(access), C.c_size_t(1))
-            cuda.call("cuMemsetD8_v2", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size))
+            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))

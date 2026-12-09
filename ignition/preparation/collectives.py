@@ -8,11 +8,38 @@ import json
 import pickle
 import struct
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+
+@dataclass(frozen=True)
+class _CollectiveTuningHeader:
+    """Lightweight readiness descriptor exchanged during progress polling."""
+
+    key: object
+    ranks: tuple[int, ...]
+    step: object
+
+
+def _all_gather_pickled(group, value, packet, received):
+    data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
+    outgoing = memoryview(packet.numpy())
+    incoming = [memoryview(buf.numpy()) for buf in received]
+    capacity = len(outgoing) - 8
+    struct.pack_into("<Q", outgoing, 0, len(data))
+    if len(data) <= capacity:
+        outgoing[8:8 + len(data)] = data
+    dist.all_gather(received, packet, group=group)
+    sizes = [struct.unpack_from("<Q", buf, 0)[0] for buf in incoming]
+    if any(size > capacity for size in sizes):
+        states = [None] * len(received)
+        dist.all_gather_object(states, value, group=group)
+        return states
+    return [pickle.loads(buf[8:8 + size]) for buf, size in zip(incoming, sizes, strict=True)]
 
 
 def host_identity():
@@ -50,10 +77,31 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
-    # Each host uses the GID index native serving discovers for it.
+    # Each host uses the HCAs and per-device GID indices native serving discovers for it.
+    import inspect
+
+    roce_devices = getattr(flare_heliopause, "roce_devices", None)
+    gid_kwargs: dict[str, object]
+    if roce_devices is None:
+        gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
+    else:
+        devices = roce_devices()
+        if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
+            gid_kwargs = {
+                "hca_names": [name for name, _ in devices],
+                "gid_indices": [gid for _, gid in devices],
+            }
+        else:
+            distinct = sorted({gid for _, gid in devices})
+            if len(distinct) > 1:
+                raise RuntimeError(
+                    f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
+                    "update the pinned FlashInfer dependency to a revision supporting per-HCA gid_indices"
+                )
+            gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
-                             gid_index=flare_heliopause.roce_gid_index(),
+                             **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
@@ -89,103 +137,85 @@ def warmup_wait(runtime, coordinator):
         runtime.spin_limit = limit
 
 
-def create_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=None, element_bytes=2,
-                              collective_tuning="static"):
-    """Allocate one b12x IPC channel for the largest hidden activation.
-
-    Every rank supplies identical capacities before preparing graph variants.
-    The bootstrap retains the runtime until every native rank worker drains.
-    """
-    from b12x.comm.pcie import AllReduce
-
-    if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
-        raise ValueError("all-reduce capacities must be positive integers")
-    if element_bytes not in (2, 4):
-        raise ValueError("all-reduce storage must use two- or four-byte elements")
-    if collective_tuning not in ("static", "runtime"):
-        raise ValueError("collective_tuning must be static or runtime")
-    nbytes = max_tokens * hidden_size * element_bytes
-    if nbytes % 16:
-        raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
-    return AllReduce.from_exchange_group(exchange_group=group, device=device, single_channel=True,
-                                         max_size=nbytes, eager_buffer_bytes=nbytes, ipc=ipc,
-                                         joint=collective_tuning == "runtime")
+def _blocked_operation(state, default_ranks):
+    for index in (5, 3, 4, 1):
+        value = state[index]
+        if value:
+            ranks = (getattr(value, "ranks", default_ranks) if index in (5, 3) else
+                     getattr(value[0], "ranks", default_ranks) if index == 4 else value[0][1])
+            return index, tuple(ranks)
+    return None, None
 
 
-def create_all_gather_runtime(group, device, *, max_rows, columns, ipc=None):
-    """Allocate b12x staging for serial BF16 column gathers in prepared graphs."""
-    from b12x.comm.pcie import DcpAllToAll
-
-    world_size = dist.get_world_size(group)
-    if (world_size < 2 or type(max_rows) is not int or max_rows <= 0
-            or type(columns) is not int or columns <= 0 or columns % (world_size * 64)):
-        raise ValueError("column gathers require positive rows and 64-column-aligned rank partitions")
-    return DcpAllToAll.from_exchange_group(exchange_group=group, device=device,
-        max_batch_size=max_rows, total_heads=columns // 64, head_dim=64, stream_affine=False, ipc=ipc)
-
-
-# Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
-VARLEN_BANK_BYTES = 4 << 20
-
-
-def create_varlen_gather_runtime(group, device, *, ipc=None):
-    """Allocate b12x staging for PreparedVarlenGather on one host: a single row of VARLEN_BANK_BYTES."""
-    return create_all_gather_runtime(group, device, max_rows=1, columns=VARLEN_BANK_BYTES // 2, ipc=ipc)
-
-
-def create_result_broadcast_runtime(group, device, *, layouts, ipc=None):
-    """Allocate one local PCIe channel covering every declared result payload.
-
-    Layouts describe captured operation fields, independently of request-slot storage.
-    RoCE callers retain their existing variable-payload transport.
-    """
-    from ignition.components.collectives import packed_broadcast_layout
-
-    sizes = [packed_broadcast_layout(layout.values())[1] for layout in layouts]
-    if not sizes or min(sizes) <= 0:
-        raise ValueError("result broadcasts require nonempty payload layouts")
-    # Gather warps copy 512-byte segments. Use one segment per rank per row
-    # so short results transfer fewer rows while large results keep every
-    # copying lane active. All payload sizes share the same channel storage.
-    max_rows = (max(sizes) + 511) // 512
-    return create_all_gather_runtime(group, device, max_rows=max_rows,
-        columns=256 * dist.get_world_size(group), ipc=ipc)
+def _rank_can_advance(states, all_ranks, rank, state):
+    operation, local_ranks = _blocked_operation(state, all_ranks)
+    if operation is None:
+        return not state[0]
+    if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
+        return True
+    members = [peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks]
+    if any(peer[0] for peer in members):
+        return True
+    if not all(peer[operation] for peer in members):
+        return False
+    if operation == 5:
+        return not any(
+            peer[5] is None
+            or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
+            or getattr(peer[5], "step", None) != getattr(state[5], "step", None)
+            or tuple(peer[5].ranks) != local_ranks
+            for peer in members
+        )
+    if operation == 3:
+        return not any(peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
+                       for peer in members)
+    if operation == 4:
+        return not any({tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
+                       for peer in members)
+    if any(tuple(ranks) != local_ranks for _, ranks in state[1]):
+        return True
+    return not any(peer[1] != state[1] for peer in members)
 
 
-def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=None, element_bytes=2):
-    """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
-    from b12x.comm.pcie import DmaAllReduce
+def _describe_rank_state(state):
+    if state[0]:
+        return "done"
+    if state[5] is not None:
+        return (f"collective_tuning(key={getattr(state[5], 'key', None)!r}, "
+                f"step={getattr(state[5], 'step', None)!r}, ranks={getattr(state[5], 'ranks', None)!r})")
+    if state[3] is not None:
+        return f"cache(ranks={getattr(state[3], 'ranks', None)!r})"
+    if state[4]:
+        keys = [getattr(item, "key", None) for item in state[4][:3]]
+        return f"tuning(keys={keys!r}, count={len(state[4])}, ranks={getattr(state[4][0], 'ranks', None)!r})"
+    if state[1]:
+        return f"collective(pending={state[1]!r})"
+    return "running"
 
-    if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
-        raise ValueError("all-reduce capacities must be positive integers")
-    if element_bytes not in (2, 4):
-        raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
+
+def _format_deadlock(all_ranks, states):
+    grouped = {}
+    for rank, state in zip(all_ranks, states, strict=True):
+        grouped.setdefault(_describe_rank_state(state), []).append(rank)
+    return "; ".join(f"ranks {tuple(ranks)}: {label}" for label, ranks in grouped.items())
 
 
 def _tuning_results(contributions):
-    """Forward finalist shards in rank order and select ordinary race winners."""
+    """Select the fastest completed candidate for each sharded tuning race."""
     races = {}
     for item in contributions:
         races.setdefault(item.key, []).append(item)
     results = []
     for key in sorted(races):
-        members = races[key]
-        policy = getattr(members[0], "finalist_policy", None)
-        if any(getattr(item, "finalist_policy", None) != policy for item in members):
-            raise ValueError("sharded finalist policies differ across ranks")
-        if policy is not None:
-            results.extend(members)
-        else:
-            completed = [item for item in members if item.assignment is not None]
-            if not completed:
-                raise RuntimeError(f"no rank completed a candidate of tuning race {key!r}")
-            results.append(min(completed, key=lambda item: (item.latency_us, item.candidate_index)))
+        completed = [item for item in races[key] if item.assignment is not None]
+        if not completed:
+            raise RuntimeError(f"no rank completed a candidate of tuning race {key!r}")
+        results.append(min(completed, key=lambda item: (item.latency_us, item.candidate_index)))
     return tuple(results)
 
 
 def _selected_plan_catalog(requests):
-    from b12x.preparation.types import _CompositePlan
+    from b12x.preparation import is_composite_plan, plan_variants
     from .tuning_shards import portable_declaration
 
     by_name = {request.name: request for request in requests}
@@ -200,17 +230,18 @@ def _selected_plan_catalog(requests):
 
     entries = []
 
-    def selected(plan, key):
-        if isinstance(plan, _CompositePlan):
-            for count, child in plan.variants.items():
-                selected(child, (key, count))
+    def selected(plan, key, name, variant=()):
+        if is_composite_plan(plan):
+            for count, child in plan_variants(plan).items():
+                selected(child, (key, count), name, (*variant, count))
         else:
             config = plan.selection.config
-            entries.append((plan, key, plan.contract.config_payload(config), config))
+            entries.append((plan, key, (name, variant, plan.component_id),
+                            plan.contract.config_payload(config), config))
 
     for request in requests:
         if request.collective is None:
-            selected(request.plan, identity(request.name))
+            selected(request.plan, identity(request.name), request.name)
     return entries
 
 
@@ -221,9 +252,8 @@ class CollectivePreparation:
     coordinator releases a collective only after all group members report the
     same declaration. When the session shards tuning, it also relays b12x's
     two exchanges: every rank's cached selections, which b12x reconciles in
-    rank order, and candidate results. Ordinary races use the fastest result;
-    finalist races retain every shard for b12x to consolidate. It is unused
-    after graph handoff.
+    rank order, and candidate results, selecting the fastest result for each
+    race. It is unused after graph handoff.
     """
 
     def __init__(self, group, *, timeout=timedelta(minutes=2)):
@@ -241,23 +271,38 @@ class CollectivePreparation:
         self.local_ranks = self.hosts.count(host_identity())
         self._progress_packet = torch.zeros(2048, dtype=torch.uint8, device="cpu")
         self._progress_received = list(torch.empty((len(self.ranks), 2048), dtype=torch.uint8, device="cpu").unbind())
+        self._subgroup_packets = {}
 
     def _exchange_progress(self, value):
-        data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
-        outgoing = memoryview(self._progress_packet.numpy())
-        incoming = [memoryview(packet.numpy()) for packet in self._progress_received]
-        capacity = len(outgoing) - 8
-        struct.pack_into("<Q", outgoing, 0, len(data))
-        if len(data) <= capacity:
-            outgoing[8:8 + len(data)] = data
-        dist.all_gather(self._progress_received, self._progress_packet, group=self.group)
-        sizes = [struct.unpack_from("<Q", packet, 0)[0] for packet in incoming]
-        if any(size > capacity for size in sizes):
-            states = [None] * len(self.ranks)
-            dist.all_gather_object(states, value, group=self.group)
-            return states
-        return [pickle.loads(packet[8:8 + size])
-                for packet, size in zip(incoming, sizes, strict=True)]
+        return _all_gather_pickled(self.group, value, self._progress_packet, self._progress_received)
+
+    def _pack_collective_tuning(self, requirement):
+        if requirement is None:
+            return None
+        ranks = tuple(getattr(requirement, "ranks", ()))
+        control_groups = getattr(self, "control_groups", None)
+        if control_groups and ranks in control_groups:
+            return _CollectiveTuningHeader(
+                getattr(requirement, "key", None),
+                ranks,
+                getattr(requirement, "step", None),
+            )
+        return requirement
+
+    def _exchange_subgroup_payload(self, value, ranks):
+        group = self.control_groups[ranks]
+        packets = getattr(self, "_subgroup_packets", None)
+        if packets is None:
+            packets = {}
+            self._subgroup_packets = packets
+        buffers = packets.get(ranks)
+        if buffers is None:
+            packet = torch.zeros(2048, dtype=torch.uint8, device="cpu")
+            received = list(torch.empty((len(ranks), 2048), dtype=torch.uint8, device="cpu").unbind())
+            buffers = (packet, received)
+            packets[ranks] = buffers
+        packet, received = buffers
+        return tuple(_all_gather_pickled(group, value, packet, received))
 
     def register_group(self, ranks, group):
         """Retain a control subgroup used by hybrid TP/DCP collective barriers."""
@@ -346,7 +391,7 @@ class CollectivePreparation:
             # The session's agreed records, which b12x's own cross-rank reconciliation sets, take
             # precedence over the rank's file. Saving a newly tuned key reloads that file, so
             # replacing only the loaded records would restore the rank's own choices.
-            cache._agreed_records = dict(records[0])
+            cache.set_agreed_records(records[0])
 
     def agree_selections(self, selections):
         """Fail before compilation when ranks selected different kernels for the same request."""
@@ -372,32 +417,54 @@ class CollectivePreparation:
                                f"{differing[:3]}; preparing again adopts rank zero's tuning decisions")
 
     def reconcile_selections(self, requests):
-        """Choose one actual configuration for matching declarations across ranks.
+        """Choose one actual configuration for matching requests or declarations across ranks.
 
         Unsharded remainder components in unequal catalogs (or catalogs on
         heterogeneous hardware) still need matching scratch layouts before
-        compiled forwards are shared.
+        compiled forwards are shared. Matching by request name first ensures
+        rank-divergent declarations for the same request adopt rank zero's
+        configuration, while portable declaration matching covers shared plans
+        whose request names differ across ranks.
         """
         entries = _selected_plan_catalog(requests)
-        local = {}
-        for _, key, payload, config in entries:
-            local.setdefault(key, {}).setdefault(payload, config)
+        local = [(decl_key, name_key, payload, config)
+                 for _, decl_key, name_key, payload, config in entries]
         gathered = [None] * len(self.ranks)
         dist.all_gather_object(gathered, local, group=self.group)
-        chosen, participants = {}, {}
-        for catalog in gathered:
-            for key, values in catalog.items():
-                chosen.setdefault(key, next(iter(values.items())))
-                participants[key] = participants.get(key, 0) + 1
-        common = {key for key, count in participants.items() if count > 1}
-        changed = any(payload != chosen[key][0]
-                      for catalog in gathered for key, values in catalog.items() if key in common
-                      for payload in values)
+        chosen_decl, decl_participants = {}, {}
+        chosen_name, name_participants = {}, {}
+        for rank_entries in gathered:
+            seen_decl, seen_name = set(), set()
+            for decl_key, name_key, payload, config in rank_entries:
+                chosen_decl.setdefault(decl_key, (payload, config))
+                if decl_key not in seen_decl:
+                    seen_decl.add(decl_key)
+                    decl_participants[decl_key] = decl_participants.get(decl_key, 0) + 1
+                chosen_name.setdefault(name_key, (payload, config))
+                if name_key not in seen_name:
+                    seen_name.add(name_key)
+                    name_participants[name_key] = name_participants.get(name_key, 0) + 1
+        common_decl = {key for key, count in decl_participants.items() if count > 1}
+        common_name = {key for key, count in name_participants.items() if count > 1}
+
+        def target_for(decl_key, name_key):
+            if name_key in common_name:
+                return chosen_name[name_key]
+            if decl_key in common_decl:
+                return chosen_decl[decl_key]
+            return None
+
+        changed = any(
+            (target := target_for(decl_key, name_key)) is not None and payload != target[0]
+            for rank_entries in gathered
+            for decl_key, name_key, payload, _ in rank_entries
+        )
         configs = {}
-        for plan, key, payload, _ in entries:
-            if key in common and payload != chosen[key][0]:
-                config = chosen[key][1]
-                if plan in configs and plan.contract.config_payload(configs[plan]) != chosen[key][0]:
+        for plan, decl_key, name_key, payload, _ in entries:
+            target = target_for(decl_key, name_key)
+            if target is not None and payload != target[0]:
+                target_payload, config = target
+                if plan in configs and plan.contract.config_payload(configs[plan]) != target_payload:
                     raise ValueError("one plan has conflicting rank-shared configurations")
                 configs[plan] = config
         return configs, changed
@@ -406,18 +473,26 @@ class CollectivePreparation:
         if progress.ready_cache is not None or progress.ready_tuning:
             raise ValueError("collective preparation does not shard tuning candidates")
         pending = tuple((item.key, item.ranks) for item in progress.ready_collectives)
-        local = (pending, progress.ready_collective_tuning)
+        local_tuning = progress.ready_collective_tuning
+        local = (pending, self._pack_collective_tuning(local_tuning))
         states = self._exchange_progress(local)
         self._remember_operation_ranks(states)
         if not all(item[0] or item[1] is not None for item in states):
             return None
         if all(item[1] is not None for item in states):
-            local = states[self._local_index()][1]
-            members = self._members(states, local.ranks)
+            local_entry = states[self._local_index()][1]
+            local_ranks = tuple(local_entry.ranks)
+            members = self._members(states, local_ranks)
             values = tuple(item[1] for item in members)
-            if any(getattr(item, "key", None) != getattr(local, "key", None) or item.ranks != local.ranks
-                   for item in values):
+            if any(
+                getattr(item, "key", None) != getattr(local_entry, "key", None)
+                or getattr(item, "step", None) != getattr(local_entry, "step", None)
+                or tuple(item.ranks) != local_ranks
+                for item in values
+            ):
                 return None
+            if isinstance(local_entry, _CollectiveTuningHeader):
+                return self._exchange_subgroup_payload(local_tuning, local_ranks)
             return values
         local = states[self._local_index()][0]
         ranks = local[0][1]
@@ -451,10 +526,11 @@ class CollectivePreparation:
                 except Exception as exc:  # noqa: BLE001 - Every rank must receive preparation failures.
                     error = exc
                 pending = () if state is None else tuple((item.key, item.ranks) for item in state.ready_collectives)
+                local_tuning = None if state is None else state.ready_collective_tuning
                 local = (state is not None and state.done, pending,
                          None if error is None else f"{type(error).__name__}: {error}",
                          None if state is None else state.ready_cache, () if state is None else tuple(state.ready_tuning),
-                         None if state is None else state.ready_collective_tuning)
+                         self._pack_collective_tuning(local_tuning))
                 states = self._exchange_progress(local)
                 self._remember_operation_ranks(states)
                 failures = [(rank, item[2]) for rank, item in zip(self.ranks, states, strict=True) if item[2] is not None]
@@ -464,66 +540,70 @@ class CollectivePreparation:
                     return job.result()
                 authorization = {"collective_key": None}
                 local = states[self._local_index()]
-                operation, local_ranks = None, None
-                for index in (5, 3, 4, 1):
-                    value = local[index]
-                    if value:
-                        operation = index
-                        local_ranks = (getattr(value, "ranks", self.ranks) if index in (5, 3) else
-                                       getattr(value[0], "ranks", self.ranks) if index == 4 else value[0][1])
-                        break
+                operation, local_ranks = _blocked_operation(local, self.ranks)
                 if operation is None:
                     if local[0]:
                         for item in states:
-                            for index in (5, 3, 4, 1):
-                                value = item[index]
-                                if value:
-                                    ranks = (getattr(value, "ranks", self.ranks) if index in (5, 3) else
-                                             getattr(value[0], "ranks", self.ranks) if index == 4 else value[0][1])
-                                    if self._global_rank() in ranks:
-                                        raise RuntimeError("a rank finished before its peer's collective declaration")
+                            peer_operation, ranks = _blocked_operation(item, self.ranks)
+                            if peer_operation is not None and self._global_rank() in ranks:
+                                raise RuntimeError("a rank finished before its peer's collective declaration")
+                        if not any(_rank_can_advance(states, self.ranks, rank, item)
+                                   for rank, item in zip(self.ranks, states, strict=True)):
+                            raise RuntimeError(
+                                f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
                     continue
                 members = self._members(states, local_ranks)
                 def busy(item):
                     return item[1] or item[3] is not None or item[4] or item[5] is not None
                 if any(item[0] for item in members) and any(busy(item) for item in members):
                     raise RuntimeError("a rank finished before its peer's collective declaration")
-                if not all(item[operation] for item in members):
-                    continue
-                if operation == 5:
-                    if any(item[5] is None or getattr(item[5], "key", None) != getattr(local[5], "key", None)
-                           or item[5].ranks != local_ranks for item in members):
-                        continue
-                    authorization = {"collective_tuning": tuple(item[5] for item in members)}
-                elif operation == 3:
-                    if any(item[3] is None or getattr(item[3], "ranks", self.ranks) != local_ranks for item in members):
-                        continue
-                    # Each operation reconciles its own group's cached selections, first rank first.
-                    authorization = {"cache": tuple(item[3] for item in members)}
-                elif operation == 4:
+                ready = all(item[operation] for item in members)
+                if ready and operation == 5:
+                    if not any(
+                        item[5] is None
+                        or getattr(item[5], "key", None) != getattr(local[5], "key", None)
+                        or getattr(item[5], "step", None) != getattr(local[5], "step", None)
+                        or tuple(item[5].ranks) != local_ranks
+                        for item in members
+                    ):
+                        if isinstance(local[5], _CollectiveTuningHeader):
+                            authorization = {
+                                "collective_tuning": self._exchange_subgroup_payload(local_tuning, local_ranks)
+                            }
+                        else:
+                            authorization = {"collective_tuning": tuple(item[5] for item in members)}
+                elif ready and operation == 3:
+                    if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
+                               for item in members):
+                        # Each operation reconciles its own group's cached selections, first rank first.
+                        authorization = {"cache": tuple(item[3] for item in members)}
+                elif ready and operation == 4:
                     contributions = [item[4] for item in members]
-                    if any({getattr(contribution, "ranks", self.ranks) for contribution in group} != {local_ranks}
-                           for group in contributions):
-                        continue
-                    races = [sorted(contribution.key for contribution in group) for group in contributions]
-                    if any(keys != races[0] for keys in races[1:]):
-                        reference = set(races[0])
-                        counts = dict(zip(local_ranks, map(len, races), strict=True))
-                        differences = {}
-                        for rank, keys in zip(local_ranks[1:], races[1:], strict=True):
-                            missing, extra = reference - set(keys), set(keys) - reference
-                            if missing or extra:
-                                differences[rank] = {"missing": len(missing), "extra": len(extra),
-                                                     "examples": sorted(missing | extra)[:2]}
-                        raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
-                    results = _tuning_results(contribution for group in contributions for contribution in group)
-                    authorization = {"tuning": results[0] if len(results) == 1 else results}
-                else:
+                    if not any({tuple(getattr(contribution, "ranks", self.ranks)) for contribution in group} != {local_ranks}
+                               for group in contributions):
+                        races = [sorted(contribution.key for contribution in group) for group in contributions]
+                        if any(keys != races[0] for keys in races[1:]):
+                            reference = set(races[0])
+                            counts = dict(zip(local_ranks, map(len, races), strict=True))
+                            differences = {}
+                            for rank, keys in zip(local_ranks[1:], races[1:], strict=True):
+                                missing, extra = reference - set(keys), set(keys) - reference
+                                if missing or extra:
+                                    differences[rank] = {"missing": len(missing), "extra": len(extra),
+                                                         "examples": sorted(missing | extra)[:2]}
+                            raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
+                        results = _tuning_results(contribution for group in contributions for contribution in group)
+                        authorization = {"tuning": results[0] if len(results) == 1 else results}
+                elif ready:
                     if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
                         raise ValueError("collective declaration mixes incompatible control groups")
-                    if any(item[1] != local[1] for item in members):
-                        continue
-                    authorization = {"collective_key": local[1][0][0]}
+                    if not any(item[1] != local[1] for item in members):
+                        authorization = {"collective_key": local[1][0][0]}
+                if authorization == {"collective_key": None} and not any(
+                        _rank_can_advance(states, self.ranks, rank, item)
+                        for rank, item in zip(self.ranks, states, strict=True)):
+                    raise RuntimeError(
+                        f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
         except BaseException as failure:
             try:
                 if job is not None:

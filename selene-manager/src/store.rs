@@ -26,12 +26,23 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::time::SystemTime;
 
 // Stay above NO_PROGRESS (3 s) so a stalled blocking put is cleaned up before its waiter expires.
 const PUT_INFLIGHT_WAIT: Duration = Duration::from_secs(5);
+const PUT_WRITEBACK_WAIT: Duration = Duration::from_secs(5);
+const MAX_WRITEBACK_WAITERS: usize = 1024;
+const MAX_INFLIGHT_WAITERS: usize = 1024;
+/// Bounded prefix of `writeback_waiters` scanned on wakeup so a blocked large
+/// head does not starve smaller satisfiable requests behind it.
+const WRITEBACK_WAKE_SCAN: usize = 32;
 
 pub const OPEN_GETS: usize = 4;
 pub const MAX_CHAIN: usize = flare_selene::shared::MAX_CHAIN_NODES as usize;
@@ -66,6 +77,7 @@ pub struct Location {
     pub memory: Option<Arc<Extent>>,
     pub disk: Option<Arc<DiskExtent>>,
     pub durable: bool,
+    pub invalidated: bool,
     pub writing: bool,
     /// The disk job currently transforming these bytes, so a stale completion is ignored.
     pub job: Option<u64>,
@@ -83,6 +95,12 @@ enum PublishTarget {
 }
 
 impl Location {
+    /// Whether this record lost its only backing (post-rename `dir_sync` invalidation)
+    /// and remains anchored in the tree solely until outstanding pins clear.
+    fn is_dead(&self) -> bool {
+        self.invalidated
+    }
+
     /// Whether a disk job is writing or truncating this record's file.
     ///
     /// Removing the record then would strand the job's completion, so removal
@@ -145,15 +163,35 @@ struct PlannedGrant {
 }
 
 impl PlannedGrant {
+    fn read_prefix(self) -> usize {
+        (self.record_offset % 4096) as usize
+    }
+    fn read_length(self) -> usize {
+        usize::try_from(self.length)
+            .unwrap_or(usize::MAX)
+            .saturating_add(self.read_prefix())
+    }
+
     fn window(
         self,
         transfer: u64,
         index: u32,
         region: Region,
         offset: u64,
-        hold: Arc<Extent>,
+        hold: WindowHold,
+        header: &Header,
     ) -> WindowGrant {
+        let packed = header.packed.as_ref().map(|p| {
+            let first = self.page_first.saturating_sub(p.offer().first_page) as usize;
+            flare_selene::shared::wire::PackedWindow {
+                units: p
+                    .units(first, self.pages as usize, self.row)
+                    .expect("planned range")
+                    .to_vec(),
+            }
+        });
         WindowGrant {
+            packed,
             transfer,
             index,
             record: self.record,
@@ -406,6 +444,8 @@ enum Job {
         _temporary: Arc<DiskExtent>,
     },
     Finish {
+        namespace: NamespaceId,
+        key: Key,
         connection: u64,
         transfer: u64,
         final_extent: Arc<DiskExtent>,
@@ -442,6 +482,8 @@ fn finish_record(
     Some((
         task,
         Job::Finish {
+            namespace: put.namespace,
+            key: put.header.key,
             connection,
             transfer,
             final_extent,
@@ -473,6 +515,7 @@ pub struct Metrics {
     put_writeback_waits: u64,
     put_inflight_waits: u64,
     put_inflight_expired: u64,
+    pub put_coalesced: u64,
     put_inflight_wait_max: Duration,
     shutdown_unflushed: Option<(u64, u64)>,
     pub retry_inflight: u64,
@@ -493,6 +536,8 @@ pub struct Metrics {
 
 #[derive(Clone, Debug)]
 pub struct EntryData {
+    pub packed: bool,
+    pub required_profiles: Vec<Vec<u8>>,
     pub key: Key,
     pub parent: Option<Key>,
     pub bucket: [u8; 16],
@@ -504,8 +549,15 @@ pub struct EntryData {
     pub bytes: u64,
 }
 
+struct WritebackWaiter {
+    pending: PendingPut,
+    arena_bytes: Option<usize>,
+    last_wake_epoch: u64,
+}
+
 struct PendingPut {
     inflight_since: Option<Instant>,
+    writeback_since: Option<Instant>,
     longest_inflight_wait: Duration,
     connection: u64,
     transfer: u64,
@@ -533,6 +585,7 @@ pub struct PutRequest {
     pub descendant_row: bool,
     pub next_child: Option<Key>,
     pub row: bool,
+    pub packed: Option<flare_selene::shared::wire::PackedOffer>,
 }
 
 pub struct GetRequest {
@@ -566,13 +619,21 @@ pub struct Store {
     reserved_peak: u64,
     writeback: HashSet<(NamespaceId, Key)>,
     pending_former_tips: HashSet<(NamespaceId, Key)>,
+    pending_invalidated: HashSet<(NamespaceId, Key)>,
     retired_records: Vec<(NamespaceId, Key, Location)>,
     pending_puts: HashMap<u64, VecDeque<PendingPut>>,
+    writeback_waiters: VecDeque<WritebackWaiter>,
+    writeback_wake_cursor: usize,
+    writeback_wake_remaining: usize,
+    writeback_wake_epoch: u64,
+    inflight_waiters: VecDeque<PendingPut>,
     pending_gets: HashMap<u64, VecDeque<PendingGet>>,
     put_order: VecDeque<u64>,
     get_order: VecDeque<u64>,
     catalogs: HashMap<NamespaceId, tokio::sync::mpsc::UnboundedSender<proto::CatalogEvent>>,
     read_backlog: VecDeque<(NamespaceId, u64, DiskJob)>,
+    wakeup: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<StoreCommand>>>,
+    window_released: Arc<AtomicBool>,
     _name_lock: File,
 }
 
@@ -624,22 +685,33 @@ fn put_ref(sessions: &HashMap<u64, Session>, connection: u64, transfer: u64) -> 
 
 impl Store {
     pub fn open(config: Config) -> Result<Self> {
+        Self::open_with_direct_probe(config, disk::probe_direct_io)
+    }
+
+    fn open_with_direct_probe(
+        config: Config,
+        probe_direct: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         config.validate()?;
         let memory = usize::try_from(config.memory)
             .map_err(|_| invalid("--memory is too large for this host"))?;
         let staging = usize::try_from(config.staging)
             .map_err(|_| invalid("--staging is too large for this host"))?;
         let name_lock = crate::local::lock_pool(&config.name, &config.socket)?;
+        let wakeup: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<StoreCommand>>> =
+            Arc::new(std::sync::OnceLock::new());
         let mut writers = Vec::new();
         if config.root.is_some() {
             for _ in 0..WRITEBACK_WORKERS {
-                writers.push(Self::disk_thread(&config, "manager-writeback").map_err(|error| {
-                    invalid(format!(
-                        "the store cannot start its disk threads: {error}. The manager needs \
-                         io_uring: allow io_uring_setup, io_uring_enter and io_uring_register in \
-                         the container's seccomp profile"
-                    ))
-                })?);
+                writers.push(
+                    Self::disk_thread(&config, &wakeup, "manager-writeback").map_err(|error| {
+                        invalid(format!(
+                            "the store cannot start its disk threads: {error}. The manager needs \
+                             io_uring: allow io_uring_setup, io_uring_enter and io_uring_register in \
+                             the container's seccomp profile"
+                        ))
+                    })?,
+                );
             }
         }
         let lock = config
@@ -650,6 +722,9 @@ impl Store {
                     .map_err(|error| step_error("lock the root", root, invalid(error.to_string())))
             })
             .transpose()?;
+        if let Some(root) = &config.root {
+            probe_direct(root).map_err(|error| step_error("probe direct I/O", root, error))?;
+        }
         let recovered = match (&config.root, &lock) {
             (Some(root), Some(_)) => disk::recover(root, &config.name)
                 .map_err(|error| step_error("recover", root, error))?,
@@ -698,22 +773,31 @@ impl Store {
             reserved_peak: 0,
             writeback: HashSet::new(),
             pending_former_tips: HashSet::new(),
+            pending_invalidated: HashSet::new(),
             retired_records: Vec::new(),
             pending_puts: HashMap::new(),
+            writeback_waiters: VecDeque::new(),
+            writeback_wake_cursor: 0,
+            writeback_wake_remaining: 0,
+            writeback_wake_epoch: 0,
+            inflight_waiters: VecDeque::new(),
             pending_gets: HashMap::new(),
             put_order: VecDeque::new(),
             get_order: VecDeque::new(),
             catalogs: HashMap::new(),
             read_backlog: VecDeque::new(),
+            wakeup,
+            window_released: Arc::new(AtomicBool::new(false)),
         };
         let mut recovered_age = Vec::new();
         for recovered in recovered {
             let mut namespace = store.new_namespace(recovered.descriptor)?;
             let id = namespace.descriptor.namespace_id();
-            for (header, row, extent) in recovered.records {
-                let modified = fs::metadata(&extent.path)?
-                    .modified()
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+            for record in recovered.records {
+                let header = record.header;
+                let row = record.row;
+                let modified = record.modified;
+                let extent = record.extent;
                 recovered_age.push((modified, id, header.key));
                 let bytes = header.length(row);
                 namespace
@@ -730,6 +814,7 @@ impl Store {
                             memory: None,
                             disk: Some(extent),
                             durable: false,
+                            invalidated: false,
                             writing: false,
                             job: None,
                             retry: Instant::now(),
@@ -788,11 +873,39 @@ impl Store {
         &self.metrics
     }
 
-    fn disk_thread(_config: &Config, name: &str) -> Result<DiskThread> {
+    pub(crate) fn set_wakeup(&self, commands: tokio::sync::mpsc::Sender<StoreCommand>) {
+        let _ = self.wakeup.set(commands);
+    }
+
+    fn window_release_signal(&self) -> WindowReleaseSignal {
+        WindowReleaseSignal {
+            pending: Arc::clone(&self.window_released),
+            commands: Arc::clone(&self.wakeup),
+        }
+    }
+
+    fn notify_wakeup(&self) {
+        if let Some(tx) = self.wakeup.get() {
+            let _ = tx.try_send(StoreCommand::Tick);
+        }
+    }
+
+    fn disk_thread(
+        _config: &Config,
+        wakeup: &Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<StoreCommand>>>,
+        name: &str,
+    ) -> Result<DiskThread> {
+        let slot = wakeup.clone();
+        let on_reply: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(tx) = slot.get() {
+                let _ = tx.try_send(StoreCommand::Tick);
+            }
+        });
         #[cfg(any(test, feature = "test-support"))]
-        let worker = DiskThread::start_with_faults(name, _config.faults.clone());
+        let worker =
+            DiskThread::start_with_faults_and_wakeup(name, _config.faults.clone(), on_reply);
         #[cfg(not(any(test, feature = "test-support")))]
-        let worker = DiskThread::start(name);
+        let worker = DiskThread::start_with_wakeup(name, on_reply);
         worker.map_err(|e| invalid(e.to_string()))
     }
 
@@ -804,8 +917,8 @@ impl Store {
             .map(|root| root.join(descriptor.name()));
         let (disk, reads) = if directory.is_some() {
             (
-                Some(Self::disk_thread(&self.config, "manager-write")?),
-                Some(Self::disk_thread(&self.config, "manager-read")?),
+                Some(Self::disk_thread(&self.config, &self.wakeup, "manager-write")?),
+                Some(Self::disk_thread(&self.config, &self.wakeup, "manager-read")?),
             )
         } else {
             (None, None)
@@ -885,7 +998,11 @@ impl Store {
             .get(&id)
             .and_then(|namespace| namespace.tree.node(&key))
             .is_some_and(|node| {
-                node.ready && node.children() == 0 && !node.pinned() && !node.location.disk_busy()
+                node.ready
+                    && node.children() == 0
+                    && !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
             });
         if !eligible {
             return 0;
@@ -893,7 +1010,9 @@ impl Store {
         let removed = self.namespaces.get_mut(&id).and_then(|namespace| {
             namespace
                 .tree
-                .remove(&key, |node| node.location.disk_busy())
+                .remove(&key, |node| {
+                    node.location.disk_busy() || node.location.reading()
+                })
                 .ok()
         });
         let Some(nodes) = removed else {
@@ -927,6 +1046,7 @@ impl Store {
                 }
             }
             self.delta(id, CatalogKind::Removed, node.key);
+            self.wake_inflight_waiters(id, node.key);
         }
         count
     }
@@ -945,6 +1065,7 @@ impl Store {
             namespace
                 .tree
                 .nodes()
+                .filter(|node| !node.location.is_dead())
                 .map(|node| Self::entry(namespace, node.key))
                 .collect(),
         )
@@ -952,7 +1073,13 @@ impl Store {
 
     fn entry(namespace: &Namespace, key: Key) -> EntryData {
         let node = &namespace.tree[&key];
+        let header = &node.location.header;
         EntryData {
+            packed: header.packed.is_some(),
+            required_profiles: header
+                .packed
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.required_profiles(node.row)),
             key,
             parent: node.parent,
             bucket: node.bucket,
@@ -971,7 +1098,14 @@ impl Store {
         let namespace = &self.namespaces[&id];
         let event = match kind {
             CatalogKind::Added => proto::CatalogEvent::Added(Self::entry(namespace, key)),
-            CatalogKind::Changed => proto::CatalogEvent::Changed(Self::entry(namespace, key)),
+            CatalogKind::Changed => {
+                let node = &namespace.tree[&key];
+                if node.location.is_dead() {
+                    proto::CatalogEvent::Removed(key)
+                } else {
+                    proto::CatalogEvent::Changed(Self::entry(namespace, key))
+                }
+            }
             CatalogKind::Removed => proto::CatalogEvent::Removed(key),
         };
         if sender.send(event).is_err() {
@@ -1074,6 +1208,7 @@ impl Store {
     ) {
         self.queue_put(PendingPut {
             inflight_since: None,
+            writeback_since: None,
             longest_inflight_wait: Duration::ZERO,
             connection,
             transfer,
@@ -1238,6 +1373,12 @@ impl Store {
             .pending_puts
             .get(&connection)
             .is_some_and(|queue| queue.iter().any(|pending| pending.transfer == transfer))
+            || self.writeback_waiters.iter().any(|waiter| {
+                waiter.pending.connection == connection && waiter.pending.transfer == transfer
+            })
+            || self.inflight_waiters.iter().any(|pending| {
+                pending.connection == connection && pending.transfer == transfer
+            })
             || self
                 .pending_gets
                 .get(&connection)
@@ -1260,7 +1401,7 @@ impl Store {
             && pending
                 .inflight_since
                 .is_some_and(|start| start.elapsed() >= PUT_INFLIGHT_WAIT);
-        if owns_pin || expired {
+        if owns_pin || expired || self.inflight_waiters.len() >= MAX_INFLIGHT_WAITERS {
             if expired {
                 self.metrics.put_inflight_expired += 1;
             }
@@ -1272,7 +1413,341 @@ impl Store {
             self.metrics.put_inflight_waits += 1;
             pending.inflight_since = Some(Instant::now());
         }
-        self.queue_put(pending);
+        self.inflight_waiters.push_back(pending);
+    }
+
+    fn wait_for_writeback(&mut self, mut pending: PendingPut, arena_bytes: Option<usize>) {
+        let expired = pending
+            .writeback_since
+            .is_some_and(|start| start.elapsed() >= PUT_WRITEBACK_WAIT);
+        if expired || self.writeback_waiters.len() >= MAX_WRITEBACK_WAITERS {
+            self.metrics.retry_budget += 1;
+            self.reject_put(&pending.events, proto::Reason::Budget as u8);
+            return;
+        }
+        if pending.writeback_since.is_none() {
+            pending.writeback_since = Some(Instant::now());
+        }
+        self.metrics.put_writeback_waits += 1;
+        self.writeback_waiters.push_back(WritebackWaiter {
+            pending,
+            arena_bytes,
+            last_wake_epoch: self.writeback_wake_epoch,
+        });
+    }
+
+    fn take_inflight_waiters(&mut self, id: NamespaceId, key: Key) -> Vec<PendingPut> {
+        if self.inflight_waiters.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = VecDeque::with_capacity(self.inflight_waiters.len());
+        let mut matched = Vec::new();
+        while let Some(pending) = self.inflight_waiters.pop_front() {
+            if pending.request.namespace == id && pending.request.key == key {
+                matched.push(pending);
+            } else {
+                remaining.push_back(pending);
+            }
+        }
+        self.inflight_waiters = remaining;
+        matched
+    }
+
+    fn filter_writeback_waiters(
+        &mut self,
+        mut keep: impl FnMut(&HashMap<u64, Session>, &WritebackWaiter) -> bool,
+    ) -> Vec<WritebackWaiter> {
+        if self.writeback_waiters.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = VecDeque::with_capacity(self.writeback_waiters.len());
+        let mut removed = Vec::new();
+        let old_cursor = self.writeback_wake_cursor;
+        let mut removed_before_cursor = 0usize;
+        for (old_idx, waiter) in self.writeback_waiters.drain(..).enumerate() {
+            if keep(&self.sessions, &waiter) {
+                remaining.push_back(waiter);
+            } else {
+                if old_idx < old_cursor {
+                    removed_before_cursor += 1;
+                }
+                removed.push(waiter);
+            }
+        }
+        self.writeback_waiters = remaining;
+        if self.writeback_waiters.is_empty() {
+            self.writeback_wake_cursor = 0;
+            self.writeback_wake_remaining = 0;
+        } else {
+            self.writeback_wake_cursor =
+                old_cursor.saturating_sub(removed_before_cursor) % self.writeback_waiters.len();
+            self.writeback_wake_remaining =
+                self.writeback_wake_remaining.min(self.writeback_waiters.len());
+        }
+        removed
+    }
+
+    /// Recheck role promotion, fork count, and descendant coverage for a waiter
+    /// after its key is published. Resolves directly to `Present` (updating
+    /// manager recency) only when the committed record fully covers the offer;
+    /// otherwise returns `false` so the caller requeues it through `begin_put`.
+    fn try_resolve_present(&mut self, id: NamespaceId, pending: &mut PendingPut) -> bool {
+        if !self.sessions.contains_key(&pending.connection) {
+            return true;
+        }
+        let present = self.namespaces.get(&id).is_some_and(|namespace| {
+            namespace.tree.node(&pending.request.key).is_some_and(|node| {
+                put_offer_coverage(namespace, Some(node), &pending.request).present
+            })
+        });
+        if !present {
+            return false;
+        }
+        if let Some(start) = pending.inflight_since.take() {
+            pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
+        }
+        let parent = self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&pending.request.key))
+            .and_then(|n| n.parent);
+        self.reused(id, pending.request.key);
+        if let Some(parent) = parent {
+            self.reused(id, parent);
+        }
+        self.metrics.put_coalesced += 1;
+        self.put_present(pending);
+        true
+    }
+
+    fn resolve_published_waiters(&mut self, id: NamespaceId, key: Key) {
+        for mut pending in self.take_inflight_waiters(id, key) {
+            if !self.try_resolve_present(id, &mut pending) {
+                self.queue_put(pending);
+            }
+        }
+        for mut waiter in self.filter_writeback_waiters(|_, w| {
+            !(w.pending.request.namespace == id && w.pending.request.key == key)
+        }) {
+            if !self.try_resolve_present(id, &mut waiter.pending) {
+                self.queue_put(waiter.pending);
+            }
+        }
+    }
+
+    fn wake_inflight_waiters(&mut self, id: NamespaceId, key: Key) {
+        for pending in self.take_inflight_waiters(id, key) {
+            self.queue_put(pending);
+        }
+    }
+
+    fn clean_arena_victims(&self) -> Vec<(NamespaceId, Key, usize, usize)> {
+        let mut victims = Vec::new();
+        for (&id, namespace) in &self.namespaces {
+            for node in namespace.tree.ordered() {
+                if !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
+                    && Self::memory_evictable(node, true)
+                    && let Some(extent) = &node.location.memory
+                {
+                    victims.push((id, node.key, extent.offset(), extent.capacity()));
+                }
+            }
+        }
+        victims.sort_by_key(|&(id, key, ..)| {
+            (self.namespaces[&id].tree[&key].accessed(), key.consumed_tokens)
+        });
+        victims
+    }
+
+    fn can_satisfy_writeback_waiter(
+        &self,
+        waiter: &WritebackWaiter,
+        spans: &mut Option<Vec<(usize, usize)>>,
+    ) -> bool {
+        match waiter.arena_bytes {
+            Some(bytes) => {
+                if self.memory.can_allocate(bytes) {
+                    return true;
+                }
+                let spans = spans.get_or_insert_with(|| {
+                    self.clean_arena_victims()
+                        .into_iter()
+                        .map(|(_, _, off, cap)| (off, cap))
+                        .collect()
+                });
+                self.memory.coalescing_block(bytes, spans).is_some()
+            }
+            None => true,
+        }
+    }
+
+    fn start_dirty_writebacks(&mut self) {
+        let idle = self.writers.iter().filter(|w| w.is_idle()).count();
+        for _ in 0..idle {
+            let Some((id, key)) = self.oldest(|id, node| {
+                node.location.memory.is_some()
+                    && !node.location.durable
+                    && !self.writeback.contains(&(id, node.key))
+                    && self.writable_ancestor(id, node.key, false).is_some()
+            }) else {
+                break;
+            };
+            self.request_writeback(id, key);
+        }
+    }
+
+    fn wake_writeback_waiters(&mut self, all: bool) {
+        if self.writeback_waiters.is_empty() {
+            self.writeback_wake_cursor = 0;
+            self.writeback_wake_remaining = 0;
+            return;
+        }
+        if all {
+            self.writeback_wake_cursor = 0;
+            self.writeback_wake_remaining = 0;
+            while let Some(waiter) = self.writeback_waiters.pop_front() {
+                self.queue_put(waiter.pending);
+            }
+            return;
+        }
+        self.writeback_wake_epoch = self.writeback_wake_epoch.wrapping_add(1);
+        if self.writeback_wake_epoch == 0 {
+            self.writeback_wake_epoch = 1;
+        }
+        self.writeback_wake_remaining = self.writeback_waiters.len();
+        self.scan_writeback_waiters_step();
+    }
+
+    fn scan_writeback_waiters_step(&mut self) {
+        if self.writeback_waiters.is_empty() || self.writeback_wake_remaining == 0 {
+            self.writeback_wake_remaining = 0;
+            if self.writeback_waiters.is_empty() {
+                self.writeback_wake_cursor = 0;
+            }
+            return;
+        }
+        let len = self.writeback_waiters.len();
+        let start = self.writeback_wake_cursor % len;
+        let scan_budget = len.min(WRITEBACK_WAKE_SCAN).min(self.writeback_wake_remaining);
+        let epoch = self.writeback_wake_epoch;
+        let mut spans = None;
+        let mut ready = None;
+        let mut checked = 0usize;
+        let mut advanced = 0usize;
+        while advanced < len && checked < scan_budget {
+            let idx = (start + advanced) % len;
+            advanced += 1;
+            if self.writeback_waiters[idx].last_wake_epoch == epoch {
+                continue;
+            }
+            self.writeback_waiters[idx].last_wake_epoch = epoch;
+            checked += 1;
+            if self.can_satisfy_writeback_waiter(&self.writeback_waiters[idx], &mut spans) {
+                ready = Some(idx);
+                break;
+            }
+        }
+        if let Some(index) = ready {
+            let waiter = self.writeback_waiters.remove(index).unwrap();
+            self.writeback_wake_cursor = if self.writeback_waiters.is_empty() {
+                0
+            } else {
+                index % self.writeback_waiters.len()
+            };
+            self.queue_put(waiter.pending);
+        } else {
+            self.writeback_wake_cursor = (start + advanced) % len;
+        }
+        self.writeback_wake_remaining = if advanced == len {
+            0
+        } else {
+            self.writeback_wake_remaining
+                .saturating_sub(checked)
+                .min(self.writeback_waiters.len())
+        };
+        if self.writeback_wake_remaining > 0 {
+            self.notify_wakeup();
+        }
+        if self.config.root.is_some()
+            && !self.writeback_waiters.is_empty()
+            && ready != Some(0)
+        {
+            self.start_dirty_writebacks();
+        }
+    }
+
+    fn expire_waiters(&mut self) {
+        let now = Instant::now();
+        if !self.inflight_waiters.is_empty() {
+            let mut remaining = VecDeque::with_capacity(self.inflight_waiters.len());
+            let mut expired = Vec::new();
+            let mut wake = Vec::new();
+            while let Some(pending) = self.inflight_waiters.pop_front() {
+                if !self.sessions.contains_key(&pending.connection) {
+                    continue;
+                }
+                if pending
+                    .inflight_since
+                    .is_some_and(|start| now.saturating_duration_since(start) >= PUT_INFLIGHT_WAIT)
+                {
+                    let id = pending.request.namespace;
+                    let key = pending.request.key;
+                    let still_blocked = self.namespaces.get(&id).is_some_and(|ns| {
+                        ns.inflight.contains(&key)
+                            || ns
+                                .tree
+                                .node(&key)
+                                .is_some_and(|node| node.pinned() || node.location.disk_busy())
+                    });
+                    if still_blocked {
+                        expired.push(pending);
+                    } else {
+                        wake.push(pending);
+                    }
+                } else {
+                    remaining.push_back(pending);
+                }
+            }
+            self.inflight_waiters = remaining;
+            for pending in expired {
+                self.metrics.put_inflight_expired += 1;
+                self.metrics.retry_inflight += 1;
+                self.reject_put(&pending.events, proto::Reason::Inflight as u8);
+            }
+            for pending in wake {
+                self.queue_put(pending);
+            }
+        }
+        if !self.writeback_waiters.is_empty() {
+            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
+            let is_expired = |pending: &PendingPut| {
+                pending.writeback_since.is_some_and(|start| {
+                    now.saturating_duration_since(start) >= PUT_WRITEBACK_WAIT
+                })
+            };
+            let mut expired = Vec::new();
+            let mut wake = Vec::new();
+            for waiter in self.filter_writeback_waiters(|sessions, w| {
+                any_writes && sessions.contains_key(&w.pending.connection) && !is_expired(&w.pending)
+            }) {
+                if !self.sessions.contains_key(&waiter.pending.connection) {
+                    continue;
+                }
+                if is_expired(&waiter.pending) {
+                    // Route expired waiters through normal single-Put dispatch with their
+                    // deadline preserved so each gets one real admission/eviction attempt
+                    // before rejecting with `Budget`.
+                    expired.push(waiter.pending);
+                } else {
+                    wake.push(waiter.pending);
+                }
+            }
+            for pending in expired.into_iter().chain(wake) {
+                self.queue_put(pending);
+            }
+        }
     }
 
     fn put_present(&mut self, pending: &PendingPut) {
@@ -1332,56 +1807,17 @@ impl Store {
             return;
         }
         let initial_old = self.namespaces[&id].tree.node(&request.key).cloned();
-        let role = initial_old.as_ref().map_or(request.capture_role, |old| {
-            old.location
-                .header
-                .capture_role()
-                .merge(request.capture_role)
-        });
-        // A legacy peer can only commit a header with zero role bits.
-        let wire_role = if request.capture_role == CaptureRole::Legacy {
-            CaptureRole::Legacy
-        } else {
-            role
-        };
-        let children = initial_old
+        if initial_old
             .as_ref()
-            .map_or(0, |node| {
-                let additional = request.next_child.is_some_and(|child| {
-                    self.namespaces[&id]
-                        .tree
-                        .node(&child)
-                        .is_none_or(|n| n.parent != Some(node.key))
-                });
-                node.children().saturating_add(u32::from(additional))
-            })
-            .max(request.child_paths);
-        let needs_row = |parent: Option<Key>| {
-            parent.is_none()
-                || wire_role != CaptureRole::Endpoint
-                || children > 1
-                || ((children == 0 || !request.descendant_row)
-                    && !self.namespaces[&id].tree.covered_endpoint(
-                        request.key,
-                        parent,
-                        role,
-                        children,
-                        |node| node.ready,
-                    ))
-        };
-        let present = if let Some(node) = &initial_old {
-            if node.bucket != request.bucket {
-                self.reject_put(&pending.events, proto::Reason::Invalid as u8);
-                return;
-            }
-            let covers_role = node.location.header.capture_role() == role;
-            (node.location.memory.is_some() || node.location.disk.is_some())
-                && (!request.row
-                    || (node.row && covers_role)
-                    || (!node.row && !needs_row(node.parent)))
-        } else {
-            false
-        };
+            .is_some_and(|node| node.bucket != request.bucket)
+        {
+            self.reject_put(&pending.events, proto::Reason::Invalid as u8);
+            return;
+        }
+        let coverage = put_offer_coverage(&self.namespaces[&id], initial_old.as_ref(), &request);
+        let role = coverage.role;
+        let wire_role = coverage.wire_role;
+        let present = coverage.present;
         if !present
             && initial_old
                 .as_ref()
@@ -1402,16 +1838,7 @@ impl Store {
             self.put_present(&pending);
             return;
         }
-        let initial_bucket = match &initial_old {
-            Some(node) => {
-                if node.bucket != request.bucket {
-                    self.reject_put(&pending.events, proto::Reason::Invalid as u8);
-                    return;
-                }
-                node.bucket
-            }
-            None => request.bucket,
-        };
+        let initial_bucket = request.bucket;
         let ancestors = if request.ancestor_keys.is_empty() {
             request.published_parent.as_slice()
         } else {
@@ -1437,7 +1864,8 @@ impl Store {
             self.reject_put_detail(&pending.events, proto::Reason::Invalid as u8, PUT_UNLINKED);
             return;
         }
-        let mut row = request.row && needs_row(initial_parent);
+        let mut row =
+            request.row && coverage.needs_row(&self.namespaces[&id], &request, initial_parent);
         let initial_first =
             initial_parent.map_or(0, |parent| parent.consumed_tokens / descriptor.page_tokens);
         let Some(initial_tail) = request
@@ -1475,8 +1903,18 @@ impl Store {
             initial_parent,
             initial_bucket,
             initial_tail,
-        ) {
-            Ok(header) => header.with_capture_role(wire_role),
+        )
+        .and_then(|header| {
+            let header = header.with_capture_role(wire_role);
+            apply_packed_offer(
+                header,
+                request.packed.as_ref(),
+                initial_first,
+                initial_tail,
+                row,
+            )
+        }) {
+            Ok(header) => header,
             Err(_) => {
                 self.reject_put(&pending.events, proto::Reason::Invalid as u8);
                 return;
@@ -1488,8 +1926,19 @@ impl Store {
             None,
             initial_bucket,
             request.chain_pages,
-        ) {
-            Ok(header) => header.with_capture_role(wire_role),
+        )
+        .and_then(|header| {
+            let header = header.with_capture_role(wire_role);
+            let root_packed = request.packed.as_ref().filter(|o| o.first_page == 0);
+            apply_packed_offer(
+                header,
+                root_packed,
+                0,
+                request.chain_pages,
+                request.row,
+            )
+        }) {
+            Ok(header) => header,
             Err(_) => {
                 self.reject_put(&pending.events, proto::Reason::Invalid as u8);
                 return;
@@ -1502,7 +1951,12 @@ impl Store {
         // root there is no disk to stream to, so a record whose own extent
         // cannot fit the arena can never be stored. Whether it fits beside
         // what else must stay resident is a capacity question.
-        if rootless && child_header.length(row).max(4096).next_power_of_two() > arena_bytes {
+        let Some(extent) = child_header.length(row).max(4096).checked_next_power_of_two() else {
+            self.metrics.oversize += 1;
+            self.reject_put(&pending.events, proto::Reason::Oversize as u8);
+            return;
+        };
+        if rootless && extent > arena_bytes {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
@@ -1517,7 +1971,6 @@ impl Store {
         // its mandatory two-window staging hold. Only the record's own charge
         // can make it OVERSIZE; a shortage caused by what else must stay
         // resident is a Budget refusal.
-        let extent = child_header.length(row).max(4096).next_power_of_two();
         let charge = if extent <= arena_bytes {
             extent
         } else {
@@ -1580,8 +2033,8 @@ impl Store {
                         .values()
                         .any(|job| matches!(job, Job::Write { .. })) =>
                     {
-                        self.metrics.put_writeback_waits += 1;
-                        self.queue_put(pending);
+                        let needed = child_header.length(row) as usize;
+                        self.wait_for_writeback(pending, Some(needed));
                         return;
                     }
                     None => {
@@ -1622,14 +2075,14 @@ impl Store {
             drop(memory);
             for key in &pins {
                 let _ = self.namespaces.get_mut(&id).unwrap().tree.unpin(key);
+                self.wake_inflight_waiters(id, *key);
             }
             if self
                 .jobs
                 .values()
                 .any(|job| matches!(job, Job::Write { .. }))
             {
-                self.metrics.put_writeback_waits += 1;
-                self.queue_put(pending);
+                self.wait_for_writeback(pending, None);
             } else {
                 self.metrics.retry_budget += 1;
                 self.reject_put(&pending.events, proto::Reason::Budget as u8);
@@ -1718,8 +2171,11 @@ impl Store {
             events: pending.events,
             outbox: VecDeque::new(),
         };
-        let namespace = self.namespaces.get_mut(&id).unwrap();
-        namespace.inflight.insert(request.key);
+        self.namespaces
+            .get_mut(&id)
+            .unwrap()
+            .inflight
+            .insert(request.key);
         if parent.is_some() {
             self.metrics.put_links_linked += 1;
         } else {
@@ -1752,6 +2208,7 @@ impl Store {
             parent,
             record_bytes: length,
             windows: put.grants.len(),
+            packed: header.packed.is_some(),
         })));
         self.sessions.get_mut(&connection).unwrap().ops.insert(
             transfer,
@@ -1760,6 +2217,7 @@ impl Store {
                 operation: Operation::Put(Box::new(put)),
             },
         );
+        self.wake_writeback_waiters(false);
     }
 
     fn oldest(
@@ -1798,26 +2256,40 @@ impl Store {
         if bytes.max(4096).checked_next_power_of_two()? > self.memory.capacity() {
             return None;
         }
+        if require_durable {
+            if let Some(extent) = self.memory.allocate(bytes) {
+                return Some(extent);
+            }
+            // Only evict clean (durable) arena copies if releasing them can actually
+            // coalesce a contiguous buddy block of the required allocation class.
+            let victims = self.clean_arena_victims();
+            let spans: Vec<(usize, usize)> =
+                victims.iter().map(|&(_, _, off, cap)| (off, cap)).collect();
+            if let Some((block_offset, block_size)) = self.memory.coalescing_block(bytes, &spans) {
+                if block_size > 0 {
+                    let block_end = block_offset + block_size;
+                    for (id, key, off, cap) in victims {
+                        if off >= block_offset && off + cap <= block_end {
+                            if !self.evict_memory(id, key) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(extent) = self.memory.allocate(bytes) {
+                    return Some(extent);
+                }
+            }
+            self.start_dirty_writebacks();
+            return None;
+        }
         loop {
             if let Some(extent) = self.memory.allocate(bytes) {
                 return Some(extent);
             }
             let Some((id, key)) = self.oldest(|_, node| {
-                Self::memory_evictable(node, require_durable)
-                    && (require_durable || !excluded.contains(&node.key))
+                Self::memory_evictable(node, false) && !excluded.contains(&node.key)
             }) else {
-                if require_durable {
-                    let idle = self.writers.iter().filter(|w| w.is_idle()).count();
-                    for _ in 0..idle {
-                        let Some((id, key)) = self.oldest(|id, node| {
-                            node.location.memory.is_some()
-                                && !node.location.durable
-                                && !self.writeback.contains(&(id, node.key))
-                                && self.writable_ancestor(id, node.key, false).is_some()
-                        }) else { break };
-                        self.request_writeback(id, key);
-                    }
-                }
                 return None;
             };
             if !self.evict_memory(id, key) {
@@ -1867,16 +2339,21 @@ impl Store {
             return false;
         }
         if node.location.disk.is_some() {
-            let old = node.location.bytes;
-            node.location.memory = None;
-            node.location.bytes = node.location.header.length(node.row);
-            self.charged = self.charged - old + node.location.bytes;
-            self.delta(id, CatalogKind::Changed, key);
+            self.release_arena(id, key);
             return true;
         }
         let removed = self.evict_accounted(id, key);
         self.metrics.evictions += removed;
         removed != 0
+    }
+
+    fn release_arena(&mut self, id: NamespaceId, key: Key) {
+        let node = &mut self.namespaces.get_mut(&id).unwrap().tree[&key];
+        let bytes = node.location.header.length(node.row);
+        node.location.memory = None;
+        self.charged = self.charged - node.location.bytes + bytes;
+        node.location.bytes = bytes;
+        self.delta(id, CatalogKind::Changed, key);
     }
 
     /// The physical requirement for this Put shape. A record whose
@@ -1964,6 +2441,16 @@ impl Store {
                             && counts.get(&(id, node.key)).is_some_and(|&n| n > 0)))
             });
             let Some((id, key)) = candidate else {
+                // Releasing clean arena buddy slack on durable interior nodes can
+                // reclaim charged budget without waiting for dirty writebacks.
+                if let Some((id, key)) = self.oldest(|_, node| {
+                    node.location.durable
+                        && node.location.memory.is_some()
+                        && node.location.bytes > node.location.header.length(node.row)
+                }) {
+                    self.release_arena(id, key);
+                    continue;
+                }
                 if let Some((id, key)) = self.oldest(|id, node| {
                     !node.location.durable
                         && node.children() == 0
@@ -2071,9 +2558,10 @@ impl Store {
             } else {
                 put.hold_slots.iter().position(Option::is_none)
             };
-            (index, plan, memory, hold, hold_unit, slot)
+            let packed = put.header.packed.is_some();
+            (index, plan, memory, hold, hold_unit, slot, packed)
         };
-        let (index, plan, memory, hold, hold_unit, slot) = prepared;
+        let (index, plan, memory, hold, hold_unit, slot, packed) = prepared;
         if memory.is_none() && slot.is_none() {
             // Both hold slots are still live; retry once one is released.
             return false;
@@ -2093,7 +2581,7 @@ impl Store {
                 (Region::Staging, hold, slot.unwrap() * hold_unit)
             }
         };
-        let result = self.local.offset(region, &extent, within, plan.length);
+        let result = self.local.offset(region, &extent, within, plan.length, packed);
         match result {
             Ok(offset) => {
                 if let Some((put, progress)) = put_mut(&mut self.sessions, connection, transfer) {
@@ -2103,9 +2591,14 @@ impl Store {
                         put.hold_slots[slot] = Some(HoldSlot { index, job: None });
                     }
                     put.windows.granted.insert(index, plan);
-                    put.outbox.push_back(Ok(PutAnswer::Grant(
-                        plan.window(transfer, index, region, offset, extent),
-                    )));
+                    put.outbox.push_back(Ok(PutAnswer::Grant(plan.window(
+                        transfer,
+                        index,
+                        region,
+                        offset,
+                        WindowHold::new(extent),
+                        &put.header,
+                    ))));
                     *progress = Instant::now();
                 }
                 true
@@ -2118,6 +2611,17 @@ impl Store {
     }
 
     fn fail_put(&mut self, connection: u64, transfer: u64, reason: u8, error: io::Error) {
+        self.fail_put_without_waking(connection, transfer, reason, error);
+        self.settle_put(connection, transfer);
+    }
+
+    fn fail_put_without_waking(
+        &mut self,
+        connection: u64,
+        transfer: u64,
+        reason: u8,
+        error: io::Error,
+    ) {
         self.metrics.puts_error += 1;
         if let Some((put, _)) = put_mut(&mut self.sessions, connection, transfer) {
             put.terminal = true;
@@ -2127,19 +2631,6 @@ impl Store {
                 reason,
                 detail: error.to_string(),
             })));
-            if !put.finished && put.pending == 0 {
-                put.finished = true;
-                let id = put.namespace;
-                let pins = std::mem::take(&mut put.pins);
-                let key = put.header.key;
-                let reservation = put.reservation;
-                let namespace = self.namespaces.get_mut(&id).unwrap();
-                for key in &pins {
-                    let _ = namespace.tree.unpin(key);
-                }
-                namespace.inflight.remove(&key);
-                self.charged = self.charged.saturating_sub(reservation);
-            }
         }
     }
 
@@ -2177,7 +2668,12 @@ impl Store {
                     return progressed;
                 }
             };
-            let Some(table) = metadata.get(4096..4096 + header.tail_pages as usize * 8) else {
+            let sum_count = if header.packed.is_some() {
+                0
+            } else {
+                header.tail_pages as usize
+            };
+            let Some(table) = metadata.get(4096..4096 + sum_count * 8) else {
                 self.fail_get(
                     connection,
                     transfer,
@@ -2219,7 +2715,7 @@ impl Store {
         enum Next {
             Stop,
             Fail(proto::Reason, io::Error),
-            Lease { memory: Arc<Extent> },
+            Lease { memory: Arc<Extent>, packed: bool },
             Read { file: Arc<File> },
         }
         let action = {
@@ -2245,6 +2741,7 @@ impl Store {
                     } else {
                         Next::Lease {
                             memory: memory.clone(),
+                            packed: record.header.packed.is_some(),
                         }
                     }
                 } else if let Some(file) = &record.file {
@@ -2260,12 +2757,13 @@ impl Store {
                 self.fail_get(connection, transfer, reason as u8, error);
                 return false;
             }
-            Next::Lease { memory } => {
+            Next::Lease { memory, packed } => {
                 let offset = match self.local.offset(
                     Region::Arena,
                     &memory,
                     plan.record_offset as usize,
                     plan.length,
+                    packed,
                 ) {
                     Ok(offset) => offset,
                     Err(error) => {
@@ -2273,6 +2771,7 @@ impl Store {
                         return false;
                     }
                 };
+                let release = self.window_release_signal();
                 let Some((get, progress)) = get_mut(&mut self.sessions, connection, transfer)
                 else {
                     return false;
@@ -2284,13 +2783,14 @@ impl Store {
                     position as u32,
                     Region::Arena,
                     offset,
-                    memory,
+                    WindowHold::with_release(memory, release),
+                    &get.records[plan.record as usize].header,
                 ))));
                 *progress = Instant::now();
                 return true;
             }
             Next::Read { file } => {
-                let length = usize::try_from(plan.length).unwrap_or(usize::MAX);
+                let length = plan.read_length();
                 // Restore windows are transient staging traffic: reads do not
                 // grow the durable set, so they are bounded by the staging
                 // region alone and never by the NVMe budget.
@@ -2330,7 +2830,7 @@ impl Store {
             file,
             span: Span {
                 address: extent.bytes().as_ptr() as usize,
-                offset: plan.record_offset,
+                offset: plan.record_offset - plan.read_prefix() as u64,
                 length: extent.bytes().len(),
             },
         };
@@ -2471,11 +2971,16 @@ impl Store {
             return Ok(());
         };
         let plan = prepared.plan;
-        if page_xxh3.len() != plan.pages as usize
-            || (plan.row && row_xxh3.is_none())
-            || (!plan.row && row_xxh3.is_some())
-            || plan.pages > 64
-        {
+        let is_packed = prepared.header.packed.is_some();
+        let bad_shape = if is_packed {
+            !page_xxh3.is_empty() || row_xxh3.is_some() || plan.pages > 64
+        } else {
+            page_xxh3.len() != plan.pages as usize
+                || (plan.row && row_xxh3.is_none())
+                || (!plan.row && row_xxh3.is_some())
+                || plan.pages > 64
+        };
+        if bad_shape {
             self.abort_put_window(connection, transfer, index);
             self.fail_put(
                 connection,
@@ -2506,34 +3011,56 @@ impl Store {
             return Ok(());
         };
         let bytes = data.bytes();
-        let page_bytes = prepared.header.page_record_bytes() as usize;
         let mut verified = Vec::with_capacity(page_xxh3.len());
-        for (position, hash) in page_xxh3.iter().enumerate() {
-            let start = position * page_bytes;
-            if flare_selene::shared::record::checksum(&bytes[start..start + page_bytes]) != *hash {
+        if let Some(packed) = &prepared.header.packed {
+            let first = if plan.pages == 0 {
+                packed.page_count()
+            } else {
+                plan.page_first.saturating_sub(packed.offer().first_page) as usize
+            };
+            let ok = packed
+                .units(first, plan.pages as usize, plan.row)
+                .is_some_and(|units| flare_selene::shared::packed::verify_units(units, bytes).is_ok());
+            if !ok {
                 self.abort_put_window(connection, transfer, index);
                 self.fail_put(
                     connection,
                     transfer,
                     proto::Reason::Invalid as u8,
-                    invalid("page checksum"),
+                    invalid("packed window checksum"),
                 );
                 return Ok(());
             }
-            verified.push(*hash);
-        }
-        if plan.row {
-            let row_bytes = prepared.header.row_record_bytes() as usize;
-            let start = bytes.len() - row_bytes;
-            if flare_selene::shared::record::checksum(&bytes[start..]) != row_xxh3.unwrap() {
-                self.abort_put_window(connection, transfer, index);
-                self.fail_put(
-                    connection,
-                    transfer,
-                    proto::Reason::Invalid as u8,
-                    invalid("row checksum"),
-                );
-                return Ok(());
+        } else {
+            let page_bytes = prepared.header.page_record_bytes() as usize;
+            for (position, hash) in page_xxh3.iter().enumerate() {
+                let start = position * page_bytes;
+                if flare_selene::shared::record::checksum(&bytes[start..start + page_bytes]) != *hash
+                {
+                    self.abort_put_window(connection, transfer, index);
+                    self.fail_put(
+                        connection,
+                        transfer,
+                        proto::Reason::Invalid as u8,
+                        invalid("page checksum"),
+                    );
+                    return Ok(());
+                }
+                verified.push(*hash);
+            }
+            if plan.row {
+                let row_bytes = prepared.header.row_record_bytes() as usize;
+                let start = bytes.len() - row_bytes;
+                if flare_selene::shared::record::checksum(&bytes[start..]) != row_xxh3.unwrap() {
+                    self.abort_put_window(connection, transfer, index);
+                    self.fail_put(
+                        connection,
+                        transfer,
+                        proto::Reason::Invalid as u8,
+                        invalid("row checksum"),
+                    );
+                    return Ok(());
+                }
             }
         }
         {
@@ -2542,15 +3069,22 @@ impl Store {
             };
             put.windows.granted.remove(&index);
             // The slot stays occupied until the chunk write drains.
-            for (position, hash) in verified.iter().enumerate() {
-                let relative =
-                    (plan.page_first - u64::from(prepared.first_page)) as usize + position;
-                put.windows.pages[relative] = Some(*hash);
-                put.windows.pages_filled += 1;
-            }
-            if plan.row {
-                put.windows.row = row_xxh3;
-                put.windows.row_filled = true;
+            if is_packed {
+                put.windows.pages_filled += plan.pages;
+                if plan.row {
+                    put.windows.row_filled = true;
+                }
+            } else {
+                for (position, hash) in verified.iter().enumerate() {
+                    let relative =
+                        (plan.page_first - u64::from(prepared.first_page)) as usize + position;
+                    put.windows.pages[relative] = Some(*hash);
+                    put.windows.pages_filled += 1;
+                }
+                if plan.row {
+                    put.windows.row = row_xxh3;
+                    put.windows.row_filled = true;
+                }
             }
             *progress = Instant::now();
         }
@@ -2658,10 +3192,13 @@ impl Store {
                 )
             } else {
                 let header_page_segment = put.header.page_segment as usize;
+                let end = put.commit_bytes.len().saturating_add(metadata.len());
+                let align_ok = metadata.len().is_multiple_of(4096)
+                    || (put.header.packed.is_some() && end == header_page_segment);
                 if metadata_offset as usize != put.commit_bytes.len()
                     || metadata.is_empty()
-                    || !metadata.len().is_multiple_of(4096)
-                    || put.commit_bytes.len() + metadata.len() > header_page_segment
+                    || !align_ok
+                    || end > header_page_segment
                     || !(metadata_offset as usize).is_multiple_of(4096)
                 {
                     Action::Fail(proto::Reason::Invalid, invalid("commit offset or length"))
@@ -2673,18 +3210,17 @@ impl Store {
                         Action::Fail(proto::Reason::Invalid, error)
                     } else {
                         if let Some(memory) = &mut put.memory {
-                            let checksum_segment =
-                                put.commit_bytes[4096..header_page_segment].to_vec();
                             let bytes = Arc::get_mut(memory).unwrap().bytes_mut();
-                            bytes[..4096].copy_from_slice(&put.commit_bytes[..4096]);
-                            bytes[4096..header_page_segment].copy_from_slice(&checksum_segment);
+                            bytes[..header_page_segment]
+                                .copy_from_slice(&put.commit_bytes[..header_page_segment]);
                             put.committed = true;
                             Action::Publish
                         } else {
                             match Arena::new(header_page_segment.next_power_of_two()) {
                                 Ok(arena) => {
                                     let mut metadata = arena.allocate(header_page_segment).unwrap();
-                                    metadata.bytes_mut().copy_from_slice(&put.commit_bytes);
+                                    metadata.bytes_mut()[..header_page_segment]
+                                        .copy_from_slice(&put.commit_bytes[..header_page_segment]);
                                     put.metadata = Some(Arc::new(metadata));
                                     put.commit_bytes = Vec::new();
                                     put.committed = true;
@@ -2786,6 +3322,7 @@ impl Store {
             memory,
             disk,
             durable: false,
+            invalidated: false,
             writing: false,
             job: None,
             retry: Instant::now(),
@@ -2796,10 +3333,19 @@ impl Store {
         let inserted = {
             let namespace = self.namespaces.get_mut(&id).unwrap();
             let inserted = if replace {
+                let needs_reparent = namespace.tree.node(&key).is_some_and(|node| {
+                    node.parent != header.parent || node.tail_pages != header.tail_pages as usize
+                });
+                if needs_reparent && header.parent.is_none() {
+                    namespace
+                        .tree
+                        .reparent_to_root(&key, header.tail_pages as usize);
+                }
                 let node = namespace.tree.node_mut(&key).unwrap();
                 let old = std::mem::replace(&mut node.location, location);
                 rescan = old.durable;
                 node.row = row;
+                self.pending_invalidated.remove(&(id, key));
                 self.retired_records.push((id, key, old));
                 true
             } else {
@@ -2823,6 +3369,12 @@ impl Store {
             inserted
         };
         if !inserted {
+            self.wake_inflight_waiters(id, key);
+            for pin in &pins {
+                if *pin != key {
+                    self.wake_inflight_waiters(id, *pin);
+                }
+            }
             self.fail_put(
                 connection,
                 transfer,
@@ -2870,6 +3422,12 @@ impl Store {
             },
             key,
         );
+        self.resolve_published_waiters(id, key);
+        for pin in pins {
+            if pin != key {
+                self.wake_inflight_waiters(id, pin);
+            }
+        }
     }
 
     /// Whether a block for `length` bytes fits in the whole staging region, which
@@ -2906,11 +3464,14 @@ impl Store {
             self.pending_former_tips.insert((id, parent));
             return;
         }
+        let mut freed_arena = false;
         if let Some(extent) = node.location.memory.as_mut().and_then(Arc::get_mut) {
+            let before = extent.capacity() as u64;
             extent.truncate(node.location.header.row_segment as usize);
             let bytes = extent.capacity() as u64;
             self.charged -= node.location.bytes - bytes;
             node.location.bytes = bytes;
+            freed_arena = bytes < before;
         }
         node.row = false;
         let action = self
@@ -2922,6 +3483,9 @@ impl Store {
         action.1 += node.location.header.row_record_bytes();
         self.metrics.compactions += 1;
         self.delta(id, CatalogKind::Changed, parent);
+        if freed_arena {
+            self.wake_writeback_waiters(false);
+        }
     }
 
     fn begin_get(&mut self, pending: PendingGet) {
@@ -2959,7 +3523,7 @@ impl Store {
                 )
         }) || grants.iter().any(|grant| {
             records[grant.record as usize].memory.is_none()
-                && !self.staging_can_ever_hold(usize::try_from(grant.length).unwrap_or(usize::MAX))
+                && !self.staging_can_ever_hold(grant.read_length())
         });
         if unservable {
             self.metrics.gets_error += 1;
@@ -3012,6 +3576,25 @@ impl Store {
         };
         let mut get = get;
         get.outbox.push_back(Ok(GetAnswer::Leased {
+            packed: get
+                .records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    r.header.packed.as_ref().map(|p| {
+                        let skip = if i == 0 {
+                            request.skip_pages as usize
+                        } else {
+                            0
+                        };
+                        let row = i + 1 == get.records.len() && request.row;
+                        flare_selene::shared::wire::PackedOffer {
+                            first_page: p.offer().first_page + skip as u64,
+                            units: p.units(skip, p.page_count() - skip, row).unwrap().to_vec(),
+                        }
+                    })
+                })
+                .collect(),
             transfer,
             windows: get.grants.len(),
         }));
@@ -3044,6 +3627,7 @@ impl Store {
             let node = namespace
                 .tree
                 .node(key)
+                .filter(|node| !node.location.is_dead())
                 .ok_or_else(|| invalid("Get key missing"))?;
             if index > 0 {
                 let previous = request.keys[index - 1];
@@ -3246,7 +3830,7 @@ impl Store {
                 }
             }
             ReadKind::Window { grant } => {
-                let plan = {
+                let (plan, packed) = {
                     let Some((get, _)) = get_mut(&mut self.sessions, connection, transfer) else {
                         return;
                     };
@@ -3255,10 +3839,16 @@ impl Store {
                     let Some(plan) = get.grants.get(grant as usize) else {
                         return;
                     };
-                    *plan
+                    (*plan, get.records[plan.record as usize].header.packed.is_some())
                 };
                 let extent = Arc::new(extent);
-                let offset = match self.local.offset(Region::Staging, &extent, 0, plan.length) {
+                let offset = match self.local.offset(
+                    Region::Staging,
+                    &extent,
+                    plan.read_prefix(),
+                    plan.length,
+                    packed,
+                ) {
                     Ok(offset) => offset,
                     Err(error) => {
                         self.fail_get(connection, transfer, proto::Reason::Invalid as u8, error);
@@ -3271,7 +3861,8 @@ impl Store {
                         grant,
                         Region::Staging,
                         offset,
-                        extent,
+                        WindowHold::new(extent),
+                        &get.records[plan.record as usize].header,
                     ))));
                     *progress = Instant::now();
                 }
@@ -3335,8 +3926,12 @@ impl Store {
 
     fn release_pins(&mut self, id: NamespaceId, pins: VecDeque<Key>) {
         let namespace = self.namespaces.get_mut(&id).unwrap();
+        for key in &pins {
+            let _ = namespace.tree.unpin(key);
+        }
+        self.prune_invalidated();
         for key in pins {
-            let _ = namespace.tree.unpin(&key);
+            self.wake_inflight_waiters(id, key);
         }
     }
 
@@ -3345,6 +3940,7 @@ impl Store {
     fn cancel(&mut self, connection: u64, transfer: u64) {
         // A Begin that has not reached dispatch yet must be withdrawn too.
         let mut removed_pending = false;
+        let mut removed_writeback_waiter = false;
         if let Some(queue) = self.pending_puts.get_mut(&connection) {
             if let Some(index) = queue.iter().position(|put| put.transfer == transfer) {
                 queue.remove(index);
@@ -3354,6 +3950,24 @@ impl Store {
                 self.pending_puts.remove(&connection);
                 self.put_order.retain(|id| *id != connection);
             }
+        }
+        if !removed_pending
+            && !self
+                .filter_writeback_waiters(|_, w| {
+                    !(w.pending.connection == connection && w.pending.transfer == transfer)
+                })
+                .is_empty()
+        {
+            removed_pending = true;
+            removed_writeback_waiter = true;
+        }
+        if !removed_pending
+            && let Some(index) = self.inflight_waiters.iter().position(|pending| {
+                pending.connection == connection && pending.transfer == transfer
+            })
+        {
+            self.inflight_waiters.remove(index);
+            removed_pending = true;
         }
         if let Some(queue) = self.pending_gets.get_mut(&connection) {
             if let Some(index) = queue.iter().position(|get| get.transfer == transfer) {
@@ -3367,6 +3981,9 @@ impl Store {
         }
         if removed_pending {
             self.metrics.cancels += 1;
+            if removed_writeback_waiter {
+                self.wake_writeback_waiters(false);
+            }
             return;
         }
         let Some(open) = self
@@ -3408,8 +4025,16 @@ impl Store {
     fn close_operations(&mut self, connection: u64) {
         self.pending_gets.remove(&connection);
         self.pending_puts.remove(&connection);
+        let removed_wb = !self
+            .filter_writeback_waiters(|_, waiter| waiter.pending.connection != connection)
+            .is_empty();
+        self.inflight_waiters
+            .retain(|pending| pending.connection != connection);
         self.get_order.retain(|id| *id != connection);
         self.put_order.retain(|id| *id != connection);
+        if removed_wb {
+            self.wake_writeback_waiters(false);
+        }
         let Some(session) = self.sessions.get_mut(&connection) else {
             return;
         };
@@ -3479,6 +4104,7 @@ impl Store {
                 }
             }
         }
+        let removed_any = !remove.is_empty();
         for (connection, transfer) in remove {
             if let Some(session) = self.sessions.get_mut(&connection) {
                 session.ops.remove(&transfer);
@@ -3486,6 +4112,9 @@ impl Store {
         }
         self.sessions
             .retain(|_, session| !session.closed || !session.ops.is_empty());
+        if removed_any {
+            self.wake_writeback_waiters(false);
+        }
     }
 
     fn settle_terminal_puts(&mut self) {
@@ -3518,6 +4147,7 @@ impl Store {
         for (namespace, pins) in pins {
             self.release_pins(namespace, pins);
         }
+        let before_retired = self.retired_records.len();
         self.retired_records.retain(|(id, key, location)| {
             let replaced = location.disk.is_none()
                 || self.namespaces[id]
@@ -3531,6 +4161,9 @@ impl Store {
                 false
             }
         });
+        if self.retired_records.len() < before_retired {
+            self.wake_writeback_waiters(false);
+        }
     }
 
     fn disk_events(&mut self) {
@@ -3546,6 +4179,8 @@ impl Store {
         if !completions.is_empty() {
             self.disk_progress = Instant::now();
         }
+        let mut write_or_compact_done = false;
+        let mut unblocked_keys = Vec::new();
         for completion in completions {
             let failed = completion.result.is_err();
             if failed {
@@ -3569,6 +4204,9 @@ impl Store {
             {
                 let removed = self.evict_accounted(id, key);
                 self.metrics.evictions += removed;
+                if removed > 0 {
+                    write_or_compact_done = true;
+                }
             }
             self.metrics.nvme_seconds += completion.elapsed.as_secs_f64();
             match job {
@@ -3592,6 +4230,7 @@ impl Store {
                         // The record this write belonged to was replaced. The replacement owns
                         // the key's file now, so the stale completion must not touch either the
                         // node or that path.
+                        write_or_compact_done = true;
                         continue;
                     }
                     node.location.job = None;
@@ -3617,7 +4256,15 @@ impl Store {
                         .unwrap()
                         .tree
                         .unpin(&key);
-                    self.refresh_durability(namespace, Some(key));
+                    if failed && completion.invalidated {
+                        if !self.invalidate_disk_record(namespace, key) {
+                            self.refresh_durability(namespace, Some(key));
+                        }
+                    } else {
+                        self.refresh_durability(namespace, Some(key));
+                    }
+                    write_or_compact_done = true;
+                    unblocked_keys.push((namespace, key));
                 }
                 Job::Chunk {
                     connection,
@@ -3641,6 +4288,8 @@ impl Store {
                     self.settle_put(connection, transfer);
                 }
                 Job::Finish {
+                    namespace,
+                    key,
                     connection,
                     transfer,
                     final_extent,
@@ -3652,13 +4301,22 @@ impl Store {
                         *progress = Instant::now();
                     }
                     if failed {
-                        self.fail_put(
+                        self.fail_put_without_waking(
                             connection,
                             transfer,
                             proto::Reason::Io as u8,
                             invalid("streaming disk write failed"),
                         );
-                        self.settle_put(connection, transfer);
+                        // Release pins and in-flight state before invalidation so a
+                        // disk-only predecessor can be retired before waking waiters.
+                        let released = self.settle_put_state(connection, transfer);
+                        if completion.invalidated {
+                            self.invalidate_disk_record(namespace, key);
+                            write_or_compact_done = true;
+                        }
+                        if let Some((id, pins, put_key)) = released {
+                            self.wake_put_released(id, pins, put_key);
+                        }
                     } else {
                         final_extent.keep();
                         self.publish_put(connection, transfer, Some(final_extent));
@@ -3670,20 +4328,18 @@ impl Store {
                         .get_mut(&namespace)
                         .and_then(|namespace| namespace.tree.node_mut(&key))
                     else {
+                        write_or_compact_done = true;
                         continue;
                     };
                     if node.location.job != Some(completion.id.0) {
                         // The record was replaced; its successor owns this path.
+                        write_or_compact_done = true;
                         continue;
                     }
                     node.location.job = None;
                     node.location.writing = false;
                     if !failed {
-                        let bytes = node.location.bytes - node.location.header.row_segment;
-                        node.location.bytes -= bytes;
-                        self.charged -= bytes;
-                        node.location.memory = None;
-                        self.delta(namespace, CatalogKind::Changed, key);
+                        self.release_arena(namespace, key);
                     } else {
                         node.row = true;
                         self.delta(namespace, CatalogKind::Changed, key);
@@ -3695,6 +4351,8 @@ impl Store {
                         .tree
                         .unpin(&key);
                     self.refresh_durability(namespace, Some(key));
+                    write_or_compact_done = true;
+                    unblocked_keys.push((namespace, key));
                 }
                 Job::GetRead {
                     namespace,
@@ -3715,34 +4373,228 @@ impl Store {
                 }
             }
         }
+        for (namespace, key) in unblocked_keys {
+            self.wake_inflight_waiters(namespace, key);
+        }
+        if write_or_compact_done {
+            self.schedule_writeback();
+            if self
+                .writeback_waiters
+                .front()
+                .is_some_and(|w| !self.can_satisfy_writeback_waiter(w, &mut None))
+                && self.config.root.is_some()
+            {
+                self.start_dirty_writebacks();
+            }
+            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
+            self.wake_writeback_waiters(!any_writes);
+        }
     }
 
     fn settle_put(&mut self, connection: u64, transfer: u64) {
+        if let Some((id, pins, key)) = self.settle_put_state(connection, transfer) {
+            self.wake_put_released(id, pins, key);
+        }
+    }
+
+    fn settle_put_state(
+        &mut self,
+        connection: u64,
+        transfer: u64,
+    ) -> Option<(NamespaceId, VecDeque<Key>, Key)> {
         let released = {
-            let Some((put, _)) = put_mut(&mut self.sessions, connection, transfer) else {
-                return;
-            };
+            let (put, _) = put_mut(&mut self.sessions, connection, transfer)?;
             if !put.terminal || put.finished || put.pending > 0 {
-                return;
+                return None;
             }
             put.finished = true;
             put.blocked.clear();
-            Some((
+            (
                 put.namespace,
                 std::mem::take(&mut put.pins),
                 put.header.key,
                 put.reservation,
-            ))
+            )
         };
-        let Some((id, pins, key, reservation)) = released else {
-            return;
-        };
+        let (id, pins, key, reservation) = released;
         let namespace = self.namespaces.get_mut(&id).unwrap();
-        for key in &pins {
-            let _ = namespace.tree.unpin(key);
+        for pin in &pins {
+            let _ = namespace.tree.unpin(pin);
         }
         namespace.inflight.remove(&key);
         self.charged = self.charged.saturating_sub(reservation);
+        Some((id, pins, key))
+    }
+
+    fn wake_put_released(&mut self, id: NamespaceId, pins: VecDeque<Key>, key: Key) {
+        self.wake_inflight_waiters(id, key);
+        for pin in pins {
+            if pin != key {
+                self.wake_inflight_waiters(id, pin);
+            }
+        }
+        self.wake_writeback_waiters(false);
+    }
+
+    fn descendants_deepest_first(&self, id: NamespaceId, root: Key) -> Vec<Key> {
+        let Some(namespace) = self.namespaces.get(&id) else {
+            return Vec::new();
+        };
+        let mut descendants = Vec::new();
+        for node in namespace.tree.nodes() {
+            if node.key == root || node.key.consumed_tokens <= root.consumed_tokens {
+                continue;
+            }
+            let mut cursor = node.parent;
+            while let Some(parent) = cursor {
+                if parent == root {
+                    descendants.push(node.key);
+                    break;
+                }
+                if parent.consumed_tokens < root.consumed_tokens {
+                    break;
+                }
+                cursor = namespace.tree.node(&parent).and_then(|n| n.parent);
+            }
+        }
+        descendants.sort_unstable_by_key(|key| (std::cmp::Reverse(key.consumed_tokens), key.digest));
+        descendants
+    }
+
+    fn has_dead_ancestor(&self, id: NamespaceId, key: Key) -> bool {
+        let Some(namespace) = self.namespaces.get(&id) else {
+            return false;
+        };
+        let mut cursor = Some(key);
+        while let Some(current) = cursor {
+            let Some(node) = namespace.tree.node(&current) else {
+                break;
+            };
+            if node.location.is_dead() {
+                return true;
+            }
+            cursor = node.parent;
+        }
+        false
+    }
+
+    /// Invalidates on-disk metadata after a failed write that already renamed over
+    /// and unlinked the destination path (`reply.invalidated == true`). Returns
+    /// `true` when durability was rescanned across the namespace.
+    fn invalidate_disk_record(&mut self, id: NamespaceId, key: Key) -> bool {
+        for (scope, retired_key, prior) in &mut self.retired_records {
+            if *scope == id && *retired_key == key {
+                prior.disk = None;
+            }
+        }
+        let Some(has_memory) = self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&key))
+            .filter(|node| node.location.disk.is_some())
+            .map(|node| node.location.memory.is_some())
+        else {
+            return false;
+        };
+        self.writeback.remove(&(id, key));
+        self.pending_former_tips.remove(&(id, key));
+        if has_memory {
+            // Keep the valid in-memory copy alive, clear its deleted disk handle, and
+            // recompute chain-closed durability for this node and its descendants.
+            let node = self
+                .namespaces
+                .get_mut(&id)
+                .unwrap()
+                .tree
+                .node_mut(&key)
+                .unwrap();
+            node.location.disk = None;
+            node.location.retry = Instant::now() + Duration::from_millis(100);
+            self.refresh_durability(id, None);
+            return true;
+        }
+        // Disk-only record: its only backing file was removed by the failed publish.
+        {
+            let namespace = self.namespaces.get_mut(&id).unwrap();
+            let node = namespace.tree.node_mut(&key).unwrap();
+            node.location.disk = None;
+            node.location.durable = false;
+            node.location.invalidated = true;
+            self.charged = self.charged.saturating_sub(node.location.bytes);
+            node.location.bytes = 0;
+            namespace.tree.drop_row(&key);
+        }
+        // Prune evictable broken descendants bottom-up; pinned/active descendants stay
+        // indexed until unpinned with `durable = false`.
+        let _ = self.evict_subtree(id, key);
+        if self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&key))
+            .is_some()
+        {
+            // Still anchored by a pin, pinned descendant, or live RAM reader hold:
+            // unadvertise immediately and track the subtree for deferred pruning.
+            self.pending_invalidated.insert((id, key));
+            self.delta(id, CatalogKind::Removed, key);
+        }
+        self.refresh_durability(id, None);
+        true
+    }
+
+    /// Evicts evictable descendants of `root` deepest-first, then `root` itself.
+    fn evict_subtree(&mut self, id: NamespaceId, root: Key) -> u64 {
+        let mut removed = 0u64;
+        for child in self.descendants_deepest_first(id, root) {
+            removed += self.evict_accounted(id, child);
+        }
+        if self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&root))
+            .is_some()
+        {
+            removed += self.evict_accounted(id, root);
+        }
+        removed
+    }
+
+    fn prune_invalidated(&mut self) {
+        if self.pending_invalidated.is_empty() {
+            return;
+        }
+        let roots: Vec<(NamespaceId, Key)> = self.pending_invalidated.iter().copied().collect();
+        let mut refreshed = HashSet::new();
+        let mut freed = false;
+        for (id, root) in roots {
+            let still_dead = self
+                .namespaces
+                .get(&id)
+                .and_then(|ns| ns.tree.node(&root))
+                .is_some_and(|node| node.location.is_dead());
+            if !still_dead {
+                self.pending_invalidated.remove(&(id, root));
+                continue;
+            }
+            if self.evict_subtree(id, root) > 0 {
+                refreshed.insert(id);
+                freed = true;
+            }
+            if self
+                .namespaces
+                .get(&id)
+                .and_then(|ns| ns.tree.node(&root))
+                .is_none()
+            {
+                self.pending_invalidated.remove(&(id, root));
+            }
+        }
+        for id in refreshed {
+            self.refresh_durability(id, None);
+        }
+        if freed {
+            self.wake_writeback_waiters(false);
+        }
     }
 
     fn pump_reads(&mut self) {
@@ -3874,6 +4726,7 @@ impl Store {
         let key = node.key;
         if namespace.inflight.contains(&key)
             || (!allow_pending_prune && self.pending_former_tips.contains(&(id, key)))
+            || node.location.memory.is_none()
             || node.location.disk_busy()
             || node.location.retry > Instant::now()
         {
@@ -3889,18 +4742,16 @@ impl Store {
             return;
         };
         if node.location.durable {
-            if node.location.memory.is_none()
-                || (!node.pinned() && !node.location.reading() && self.evict_memory(id, target))
-            {
-                self.writeback.remove(&(id, target));
-            }
+            // Retain the clean arena copy as cheaply evictable so subsequent Gets can
+            // hit RAM directly until an allocation class actually needs the buddy block.
+            self.writeback.remove(&(id, target));
             return;
         }
         let Some(key) = self.writable_ancestor(id, target, reason != "eviction") else {
             return;
         };
         let node = &namespace.tree[&key];
-        let Some(worker) = self.writers.iter().find(|worker| worker.is_idle()) else {
+        let Some(writer) = self.writers.iter().find(|w| w.is_idle()) else {
             return;
         };
         let Some(memory) = node.location.memory.clone() else {
@@ -3911,37 +4762,43 @@ impl Store {
             return;
         };
         let length = node.location.header.length(node.row);
+        let path = namespace.path(key).unwrap();
         let task = DiskJob::write_record(
             JobId(job),
             temporary.path.clone(),
             0,
             &memory.bytes()[..length as usize],
-            Some((namespace.path(key).unwrap(), length)),
+            Some((path, length)),
         );
-        if worker.submit(task).is_ok() {
-            self.job_counter = job;
-            self.jobs.insert(
-                job,
-                Job::Write {
-                    namespace: id,
-                    key,
-                    reason: if key == target { reason } else { "dependency" },
-                    _memory: memory,
-                    _temporary: temporary,
-                },
-            );
-            let tree = &mut self.namespaces.get_mut(&id).unwrap().tree;
-            tree.pin(&key).expect("writeback holds a resident record");
-            let location = &mut tree[&key].location;
-            location.writing = true;
-            location.job = Some(job);
+        if writer.submit(task).is_err() {
+            return;
+        }
+        self.job_counter = job;
+        self.jobs.insert(
+            job,
+            Job::Write {
+                namespace: id,
+                key,
+                reason: if key == target { reason } else { "dependency" },
+                _memory: memory,
+                _temporary: temporary,
+            },
+        );
+        let tree = &mut self.namespaces.get_mut(&id).unwrap().tree;
+        tree.pin(&key).expect("writeback holds a resident record");
+        let location = &mut tree[&key].location;
+        location.writing = true;
+        location.job = Some(job);
+    }
+
+    fn schedule_writeback(&mut self) {
+        for (id, key) in self.writeback.iter().copied().collect::<Vec<_>>() {
+            self.write_ancestor(id, key, "eviction");
         }
     }
 
     fn schedule(&mut self) {
-        for (id, key) in self.writeback.iter().copied().collect::<Vec<_>>() {
-            self.write_ancestor(id, key, "eviction");
-        }
+        self.schedule_writeback();
         let connections: Vec<u64> = self.sessions.keys().copied().collect();
         for connection in connections {
             let ops: Vec<(u64, NamespaceId)> = self.sessions[&connection]
@@ -4009,10 +4866,12 @@ impl Store {
             self.disk_progress = now;
         }
         self.timeouts();
+        self.expire_waiters();
         if self.config.max_age.is_zero() {
             return;
         }
         let ids: Vec<_> = self.namespaces.keys().copied().collect();
+        let mut expired_any = false;
         for id in ids {
             let keys = self.namespaces.get_mut(&id).unwrap().tree.expired(|node| {
                 !node.pinned() && !node.location.disk_busy() && !node.location.reading()
@@ -4022,7 +4881,13 @@ impl Store {
                 let tier = usize::from(node.location.disk.is_some());
                 let removed = self.evict_accounted(id, key);
                 self.metrics.expired[tier] += removed;
+                if removed > 0 {
+                    expired_any = true;
+                }
             }
+        }
+        if expired_any {
+            self.wake_writeback_waiters(false);
         }
     }
 
@@ -4110,7 +4975,7 @@ impl Store {
             }
             for queue in &mut targets {
                 for _ in 0..queue.len() {
-                    if !self.writers.iter().any(DiskThread::is_idle) {
+                    if !self.writers.iter().any(|w| w.is_idle()) {
                         break;
                     }
                     let (id, key) = queue.pop_front().unwrap();
@@ -4138,7 +5003,11 @@ impl Store {
         for (&id, ns) in &self.namespaces {
             for key in &ns.undurable {
                 // A page-only record is worth writing only as a dependency of a row.
-                if let Some(node) = ns.tree.node(key).filter(|n| n.row) {
+                if let Some(node) = ns
+                    .tree
+                    .node(key)
+                    .filter(|n| n.row && !self.has_dead_ancestor(id, *key))
+                {
                     let interior_endpoint = node.location.header.capture_role()
                         == CaptureRole::Endpoint
                         && node.parent.is_some()
@@ -4189,6 +5058,12 @@ impl Store {
         self.pump_reads();
         self.pump_chunks();
         self.disk_events();
+        self.prune_invalidated();
+        if self.window_released.swap(false, Ordering::SeqCst) {
+            self.wake_writeback_waiters(false);
+        } else if self.writeback_wake_remaining > 0 {
+            self.scan_writeback_waiters_step();
+        }
         self.dispatch();
         self.pump_grants();
         self.cleanup_turn();
@@ -4196,11 +5071,18 @@ impl Store {
         for (id, key) in self.pending_former_tips.iter().copied().collect::<Vec<_>>() {
             self.prune_former_tip(id, key);
         }
+        self.prune_invalidated();
         self.schedule();
         self.tick();
         self.maybe_finish_gets();
         self.flush_outboxes();
         self.local.poll_prior();
+        if !self.pending_puts.is_empty()
+            || !self.pending_gets.is_empty()
+            || self.writeback_wake_remaining > 0
+        {
+            self.notify_wakeup();
+        }
     }
 
     fn maybe_finish_gets(&mut self) {
@@ -4275,6 +5157,7 @@ impl Store {
                 "put_inflight_expired_total",
                 self.metrics.put_inflight_expired,
             ),
+            ("put_coalesced_total", self.metrics.put_coalesced),
             ("evictions_total", self.metrics.evictions),
             ("compactions_total", self.metrics.compactions),
             ("nvme_bytes_total", self.metrics.nvme_bytes),
@@ -4321,7 +5204,9 @@ impl Store {
             ),
             (
                 "pending_puts",
-                self.pending_puts.values().map(|q| q.len() as u64).sum(),
+                self.pending_puts.values().map(|q| q.len() as u64).sum::<u64>()
+                    + self.writeback_waiters.len() as u64
+                    + self.inflight_waiters.len() as u64,
             ),
             (
                 "pending_gets",
@@ -4429,13 +5314,89 @@ pub struct PutAccept {
     pub parent: Option<Key>,
     pub record_bytes: u64,
     pub windows: usize,
+    pub packed: bool,
+}
+
+/// Lossless coalesced wakeup signal for releasing an external reader reference
+/// to a store-backed RAM extent.
+pub struct WindowReleaseSignal {
+    pending: Arc<AtomicBool>,
+    commands: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<StoreCommand>>>,
+}
+
+impl WindowReleaseSignal {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        pending: Arc<AtomicBool>,
+        commands: tokio::sync::mpsc::Sender<StoreCommand>,
+    ) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(commands);
+        Self {
+            pending,
+            commands: Arc::new(cell),
+        }
+    }
+
+    fn notify(&self) {
+        if !self.pending.swap(true, Ordering::SeqCst)
+            && let Some(tx) = self.commands.get()
+        {
+            let _ = tx.try_send(StoreCommand::WindowReleased);
+        }
+    }
+}
+
+impl Drop for WindowReleaseSignal {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
+/// RAII hold over a window's arena or staging extent. Field declaration order
+/// guarantees `extent` drops strictly before `_release` runs `Drop::drop` and
+/// notifies the store, so the store observes the decremented `Arc` strong count.
+pub struct WindowHold {
+    extent: Arc<Extent>,
+    _release: Option<WindowReleaseSignal>,
+}
+
+impl WindowHold {
+    pub fn new(extent: Arc<Extent>) -> Self {
+        Self {
+            extent,
+            _release: None,
+        }
+    }
+
+    pub fn with_release(extent: Arc<Extent>, release: WindowReleaseSignal) -> Self {
+        Self {
+            extent,
+            _release: Some(release),
+        }
+    }
+}
+
+impl std::ops::Deref for WindowHold {
+    type Target = Extent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.extent
+    }
+}
+
+impl From<Arc<Extent>> for WindowHold {
+    fn from(extent: Arc<Extent>) -> Self {
+        Self::new(extent)
+    }
 }
 
 pub struct WindowGrant {
-    pub hold: Arc<Extent>,
+    pub hold: WindowHold,
     pub transfer: u64,
     pub index: u32,
     pub record: u32,
+    pub packed: Option<flare_selene::shared::wire::PackedWindow>,
     pub record_offset: u64,
     pub length: u64,
     pub region: i32,
@@ -4465,6 +5426,7 @@ pub enum PutAnswer {
 
 pub enum GetAnswer {
     Leased {
+        packed: Vec<Option<flare_selene::shared::wire::PackedOffer>>,
         transfer: u64,
         windows: usize,
     },
@@ -4511,6 +5473,7 @@ pub enum StoreCommand {
         descendant_row: bool,
         next_child: Option<Key>,
         row: bool,
+        packed: Option<flare_selene::shared::wire::PackedOffer>,
         events: tokio::sync::mpsc::Sender<Result<PutAnswer>>,
         reply: Reply<Result<()>>,
     },
@@ -4552,6 +5515,8 @@ pub enum StoreCommand {
     ConnectionClosed {
         connection: u64,
     },
+    /// The pool dropped its final window reference to a store-backed RAM extent.
+    WindowReleased,
     Tick,
     Shutdown {
         deadline: Instant,
@@ -4573,6 +5538,24 @@ fn record_grants(
     max_window: u64,
     record: u32,
 ) -> Vec<PlannedGrant> {
+    if let Some(packed) = &header.packed {
+        return packed
+            .windows(skip, include_row, max_window)
+            .into_iter()
+            .map(|w| PlannedGrant {
+                record,
+                record_offset: header.page_segment + w.offset,
+                length: w.length,
+                pages: w.pages,
+                row: w.row,
+                page_first: if w.pages == 0 {
+                    0
+                } else {
+                    u64::from(first_page) + u64::from(w.first)
+                },
+            })
+            .collect();
+    }
     use crate::pool::windows::{self, RecordShape};
     let shape = RecordShape {
         first_page: skip,
@@ -4645,6 +5628,7 @@ impl Store {
                 descendant_row,
                 next_child,
                 row,
+                packed,
                 events,
                 reply,
             } => {
@@ -4685,6 +5669,7 @@ impl Store {
                         descendant_row,
                         next_child,
                         row,
+                        packed,
                     },
                     events,
                 );
@@ -4783,18 +5768,139 @@ impl Store {
             StoreCommand::Metrics { reply } => {
                 let _ = reply.send(self.metrics_text());
             }
+            StoreCommand::WindowReleased => {
+                self.window_released.swap(false, Ordering::SeqCst);
+                self.prune_invalidated();
+                self.wake_writeback_waiters(false);
+            }
             StoreCommand::Tick => {}
             StoreCommand::Shutdown { .. } => {}
         }
     }
 }
 
+struct PutOfferCoverage {
+    role: CaptureRole,
+    wire_role: CaptureRole,
+    children: u32,
+    present: bool,
+}
+
+impl PutOfferCoverage {
+    fn needs_row(&self, namespace: &Namespace, request: &PutRequest, parent: Option<Key>) -> bool {
+        parent.is_none()
+            || self.wire_role != CaptureRole::Endpoint
+            || self.children > 1
+            || ((self.children == 0 || !request.descendant_row)
+                && !namespace.tree.covered_endpoint(
+                    request.key,
+                    parent,
+                    self.role,
+                    self.children,
+                    |node| node.ready,
+                ))
+    }
+}
+
+fn put_offer_coverage(
+    namespace: &Namespace,
+    node: Option<&flare_selene::shared::index::Node<Location>>,
+    request: &PutRequest,
+) -> PutOfferCoverage {
+    let role = node.map_or(request.capture_role, |old| {
+        old.location
+            .header
+            .capture_role()
+            .merge(request.capture_role)
+    });
+    // A legacy peer can only commit a header with zero role bits.
+    let wire_role = if request.capture_role == CaptureRole::Legacy {
+        CaptureRole::Legacy
+    } else {
+        role
+    };
+    let children = node
+        .map_or(0, |node| {
+            let additional = request.next_child.is_some_and(|child| {
+                namespace
+                    .tree
+                    .node(&child)
+                    .is_none_or(|n| n.parent != Some(node.key))
+            });
+            node.children().saturating_add(u32::from(additional))
+        })
+        .max(request.child_paths);
+    let mut coverage = PutOfferCoverage {
+        role,
+        wire_role,
+        children,
+        present: false,
+    };
+    if let Some(node) = node
+        && node.bucket == request.bucket
+    {
+        let covers_role = node.location.header.capture_role() == role;
+        coverage.present = (node.location.memory.is_some() || node.location.disk.is_some())
+            && (!request.row
+                || (node.row && covers_role)
+                || (!node.row && !coverage.needs_row(namespace, request, node.parent)));
+    }
+    coverage
+}
+
+fn apply_packed_offer(
+    header: Header,
+    offer: Option<&flare_selene::shared::wire::PackedOffer>,
+    first_page: u64,
+    tail_pages: u32,
+    include_row: bool,
+) -> Result<Header> {
+    let Some(offer) = offer else {
+        return Ok(header);
+    };
+    let end_page = first_page
+        .checked_add(u64::from(tail_pages))
+        .ok_or_else(|| invalid("packed put page range overflow"))?;
+    let units: Vec<_> = offer
+        .units
+        .iter()
+        .filter(|u| match flare_selene::shared::wire::packed_unit::Kind::try_from(u.kind) {
+            Ok(flare_selene::shared::wire::packed_unit::Kind::Page) => {
+                u.logical_index >= first_page && u.logical_index < end_page
+            }
+            Ok(flare_selene::shared::wire::packed_unit::Kind::Row) => include_row,
+            Err(_) => false,
+        })
+        .cloned()
+        .collect();
+    // Keep a non-empty packed offer in v4 form even when every unit in the accepted
+    // suffix fell back to Literal: the client streams packed units directly and v4
+    // preserves per-unit raw_xxh3 checks with an empty required_profiles set.
+    if units.is_empty() {
+        return Ok(header);
+    }
+    let sliced = flare_selene::shared::wire::PackedOffer { first_page, units };
+    header
+        .with_packed(sliced)
+        .map_err(|e| invalid(e.to_string()))
+}
+
 fn validate_commit(put: &mut Put, descriptor: &Descriptor) -> Result<()> {
-    let header = Header::decode(&put.commit_bytes[..4096]).map_err(|e| invalid(e.to_string()))?;
     let planned = &put.header;
-    let row_ok = match put.windows.row {
-        Some(hash) => header.row_checksum == hash,
-        None => header.row_checksum == planned.row_checksum,
+    let page_segment = planned.page_segment as usize;
+    let header = Header::decode(if planned.packed.is_some() {
+        &put.commit_bytes[..page_segment]
+    } else {
+        &put.commit_bytes[..4096]
+    })
+    .map_err(|e| invalid(e.to_string()))?;
+    let row_ok = if planned.packed.is_some() {
+        header.row_checksum == 0 && header.packed == planned.packed
+    } else {
+        match put.windows.row {
+            Some(hash) => header.row_checksum == hash,
+            None => header.row_checksum == planned.row_checksum,
+        }
     };
     if header.key != planned.key
         || header.parent != planned.parent
@@ -4808,14 +5914,15 @@ fn validate_commit(put: &mut Put, descriptor: &Descriptor) -> Result<()> {
     {
         return Err(invalid("commit header disagrees with accept"));
     }
-    let page_segment = planned.page_segment as usize;
-    let checksum_segment = &put.commit_bytes[4096..page_segment];
-    for (index, hash) in put.windows.pages.iter().enumerate() {
-        let Some(hash) = hash else {
-            return Err(invalid("missing page hash"));
-        };
-        if checksum_segment[index * 8..index * 8 + 8] != hash.to_le_bytes() {
-            return Err(invalid("commit checksum table"));
+    if planned.packed.is_none() {
+        let checksum_segment = &put.commit_bytes[4096..page_segment];
+        for (index, hash) in put.windows.pages.iter().enumerate() {
+            let Some(hash) = hash else {
+                return Err(invalid("missing page hash"));
+            };
+            if checksum_segment[index * 8..index * 8 + 8] != hash.to_le_bytes() {
+                return Err(invalid("commit checksum table"));
+            }
         }
     }
     if header.capture_role() == put.stored_role {
@@ -5026,6 +6133,7 @@ mod tests {
             for index in 0..count {
                 store.begin_put(PendingPut {
                     inflight_since: None,
+                    writeback_since: None,
                     longest_inflight_wait: Duration::ZERO,
                     connection: 1,
                     transfer: index + 1,
@@ -5042,6 +6150,7 @@ mod tests {
                         descendant_row: false,
                         next_child: None,
                         row: true,
+                packed: None,
                     },
                     events: events.clone(),
                 });
@@ -5225,6 +6334,7 @@ mod tests {
                     memory: Some(Arc::new(extent)),
                     disk: None,
                     durable: false,
+                    invalidated: false,
                     writing: false,
                     job: None,
                     retry: Instant::now(),
@@ -6084,6 +7194,7 @@ mod tests {
                     memory: None,
                     disk: None,
                     durable: false,
+                    invalidated: false,
                     writing: false,
                     job: None,
                     retry: Instant::now(),
@@ -6111,6 +7222,7 @@ mod tests {
                 memory: None,
                 disk: if on_disk { extent() } else { None },
                 durable: false,
+                invalidated: false,
                 writing: false,
                 job: None,
                 retry: Instant::now(),
@@ -6260,6 +7372,7 @@ mod tests {
             descendant_row: false,
             next_child: None,
             row: true,
+                packed: None,
             events,
             reply,
         });
@@ -6312,6 +7425,7 @@ mod tests {
             descendant_row: false,
             next_child: None,
             row: true,
+                packed: None,
             events,
             reply,
         });
@@ -6391,6 +7505,7 @@ mod tests {
         let (events, mut answers) = tokio::sync::mpsc::channel(16);
         store.begin_put(PendingPut {
             inflight_since: None,
+            writeback_since: None,
             longest_inflight_wait: Duration::ZERO,
             connection: 1,
             transfer: 1,
@@ -6409,6 +7524,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row,
+                packed: None,
             },
             events,
         });
@@ -6616,6 +7732,7 @@ mod tests {
             };
             store.begin_put(PendingPut {
                 inflight_since: None,
+                writeback_since: None,
                 longest_inflight_wait: Duration::ZERO,
                 connection: 1,
                 transfer: 1,
@@ -6632,6 +7749,7 @@ mod tests {
                     descendant_row: children == 1,
                     next_child: None,
                     row: true,
+                packed: None,
                 },
                 events,
             });
@@ -6697,6 +7815,7 @@ mod tests {
             let (events, mut answers) = tokio::sync::mpsc::channel(16);
             store.begin_put(PendingPut {
                 inflight_since: None,
+                writeback_since: None,
                 longest_inflight_wait: Duration::ZERO,
                 connection: 1,
                 transfer: 1,
@@ -6713,6 +7832,7 @@ mod tests {
                     descendant_row: children == 1,
                     next_child: None,
                     row: true,
+                packed: None,
                 },
                 events,
             });
@@ -6882,6 +8002,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    invalidated: false,
                     writing: false,
                     job: None,
                     retry: Instant::now(),
@@ -6930,6 +8051,7 @@ mod tests {
                 memory: None,
                 disk: Some(Arc::new(DiskExtent::new(base.join(format!("old-{}", key.digest[0]))))),
                 durable: false,
+                invalidated: false,
                 writing: false,
                 job: None,
                 retry: Instant::now(),
@@ -6961,6 +8083,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7174,6 +8297,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    invalidated: false,
                     writing: false,
                     job: None,
                     retry: Instant::now(),
@@ -7265,6 +8389,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
                 events: put_events.clone(),
                 reply,
             });
@@ -7393,6 +8518,7 @@ mod tests {
                         memory: Some(extent),
                         disk: None,
                         durable: false,
+                        invalidated: false,
                         writing: false,
                         job: None,
                         retry: Instant::now(),
@@ -7463,6 +8589,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7509,6 +8636,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7568,6 +8696,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7657,6 +8786,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             put_events,
         );
@@ -7728,6 +8858,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             put_events,
         );
@@ -7767,6 +8898,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7863,6 +8995,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -7933,6 +9066,7 @@ mod tests {
                     descendant_row: false,
                     next_child: None,
                     row: true,
+                packed: None,
                 },
                 put_events.clone(),
             );
@@ -7990,6 +9124,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -8350,6 +9485,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -8403,6 +9539,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             put_events,
         );
@@ -8490,6 +9627,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events.clone(),
         );
@@ -8516,6 +9654,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -8628,6 +9767,7 @@ mod tests {
                 descendant_row: false,
                 next_child: None,
                 row: true,
+                packed: None,
             },
             events,
         );
@@ -8705,16 +9845,18 @@ mod tests {
             .tree
             .unpin(&key)
             .unwrap();
+        store.wake_inflight_waiters(id, key);
         store.dispatch();
         assert_eq!(store.metrics.put_writeback_waits, 1);
         assert!(store.namespaces[&id].tree[&key].location.writing);
         assert_eq!(put_inflight_wait_max_seconds(&store), 0.0);
 
-        // Advance any clock still running during write-back, without polling its completion.
-        let pending = store.pending_puts.get_mut(&1).unwrap().front_mut().unwrap();
-        if let Some(start) = &mut pending.inflight_since {
+        // Advance any inflight clock still running during write-back, without polling its completion.
+        let waiter = store.writeback_waiters.front_mut().unwrap();
+        if let Some(start) = &mut waiter.pending.inflight_since {
             *start -= PUT_INFLIGHT_WAIT;
         }
+        store.wake_writeback_waiters(true);
         store.dispatch();
         match answers.try_recv() {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
@@ -8811,9 +9953,9 @@ mod tests {
             PutAnswer::Accept(_)
         ));
         let mut answers = offer_root_upgrade(&mut store, 2);
-        let mut pending = store.pop_put().unwrap();
-        pending.inflight_since = Some(Instant::now() - PUT_INFLIGHT_WAIT);
-        store.begin_put(pending);
+        store.inflight_waiters.front_mut().unwrap().inflight_since =
+            Some(Instant::now() - PUT_INFLIGHT_WAIT);
+        store.tick();
         assert!(
             matches!(answers.try_recv().unwrap().unwrap(), PutAnswer::Refused(r) if r.reason == proto::Reason::Inflight as u8)
         );
@@ -9177,5 +10319,1820 @@ mod tests {
         assert!(store.namespaces.values().all(|ns| ns.tree.len() == 6));
         drop(store);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    struct RootTestStore {
+        store: Option<Store>,
+        base: PathBuf,
+        shm: PathBuf,
+    }
+
+    impl RootTestStore {
+        fn new(label: &str, memory: usize) -> Self {
+            let (store, base, shm) = store_with_root(label, memory);
+            Self {
+                store: Some(store),
+                base,
+                shm,
+            }
+        }
+
+        fn open(
+            label: &str,
+            memory: usize,
+            configure: impl FnOnce(&mut Config, &Path),
+        ) -> Self {
+            let (store, base, shm) = store_with_root(label, memory);
+            let mut config = store.config.clone();
+            drop(store);
+            configure(&mut config, &base);
+            Self {
+                store: Some(Store::open(config).unwrap()),
+                base,
+                shm,
+            }
+        }
+    }
+
+    impl std::ops::Deref for RootTestStore {
+        type Target = Store;
+
+        fn deref(&self) -> &Self::Target {
+            self.store.as_ref().unwrap()
+        }
+    }
+
+    impl std::ops::DerefMut for RootTestStore {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.store.as_mut().unwrap()
+        }
+    }
+
+    impl Drop for RootTestStore {
+        fn drop(&mut self) {
+            self.store.take();
+            let _ = fs::remove_dir_all(&self.base);
+            let _ = fs::remove_dir_all(&self.shm);
+        }
+    }
+
+    fn open_gated_store(
+        label: &str,
+        memory: usize,
+        configure: impl FnOnce(&mut Config),
+    ) -> (
+        RootTestStore,
+        Arc<flare_selene::shared::disk::IoGate>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (gate, entered, release) = flare_selene::shared::disk::IoGate::new();
+        let gate_cfg = Arc::clone(&gate);
+        let store = RootTestStore::open(label, memory, move |config, _| {
+            config.faults.io_gate = Some(gate_cfg);
+            configure(config);
+        });
+        (store, gate, entered, release)
+    }
+
+    fn root_put_request(
+        namespace: NamespaceId,
+        key: Key,
+        pages: u32,
+        capture_role: CaptureRole,
+    ) -> PutRequest {
+        PutRequest {
+            namespace,
+            key,
+            published_parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [0; 16],
+            chain_pages: pages,
+            published_tail_pages: pages,
+            capture_role,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+        }
+    }
+
+    fn child_put_request(
+        namespace: NamespaceId,
+        key: Key,
+        parent: Key,
+        chain_pages: u32,
+        published_tail_pages: u32,
+    ) -> PutRequest {
+        PutRequest {
+            published_parent: Some(parent),
+            ancestor_keys: vec![parent],
+            published_tail_pages,
+            ..root_put_request(namespace, key, chain_pages, CaptureRole::Endpoint)
+        }
+    }
+
+    fn submit_and_dispatch(
+        store: &mut Store,
+        connection: u64,
+        transfer: u64,
+        request: PutRequest,
+    ) -> tokio::sync::mpsc::Receiver<Result<PutAnswer>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        store.submit_put(connection, transfer, request, tx);
+        store.dispatch();
+        rx
+    }
+
+    fn test_location(header: Header, memory: Option<Arc<Extent>>, bytes: u64) -> Location {
+        Location {
+            header,
+            memory,
+            disk: None,
+            durable: false,
+            invalidated: false,
+            writing: false,
+            job: None,
+            retry: Instant::now(),
+            admitted: Instant::now(),
+            bytes,
+        }
+    }
+
+    fn insert_durable_node(
+        store: &mut Store,
+        id: NamespaceId,
+        value: &Descriptor,
+        key: Key,
+        extent_size: usize,
+        gate: Option<(&std::sync::mpsc::Receiver<()>, &std::sync::mpsc::SyncSender<()>)>,
+    ) {
+        let header = crate::record::new_header(value, key, None, [0; 16], 1).unwrap();
+        let mut mem = store.memory.allocate(extent_size).unwrap();
+        mem.bytes_mut()[..4096].copy_from_slice(&header.encode().unwrap());
+        insert_memory_node(store, id, value, key, None, 1, mem);
+        store.refresh_durability(id, Some(key));
+        store.request_writeback(id, key);
+        if let Some((entered, release)) = gate {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            release.send(()).unwrap();
+        }
+        finish_jobs(store);
+    }
+
+    fn hold_ram_windows(
+        store: &mut Store,
+        id: NamespaceId,
+        connection: u64,
+        transfer: u64,
+        key: Key,
+    ) -> Vec<WindowHold> {
+        let (get_tx, mut get_rx) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            connection,
+            transfer,
+            GetRequest {
+                namespace: id,
+                keys: vec![key],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+            },
+            get_tx,
+        );
+        store.dispatch();
+        let mut held_windows = Vec::new();
+        let mut saw_done = false;
+        for _ in 0..8 {
+            while let Ok(Ok(msg)) = get_rx.try_recv() {
+                match msg {
+                    GetAnswer::Ready(grant) => held_windows.push(grant.hold),
+                    GetAnswer::Done => saw_done = true,
+                    _ => {}
+                }
+            }
+            if saw_done {
+                break;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection,
+                transfer,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+            store.pump();
+        }
+        assert!(saw_done);
+        assert!(!held_windows.is_empty(), "expected RAM window grant hold");
+        held_windows
+    }
+
+    fn assert_put_accepted(rx: &mut tokio::sync::mpsc::Receiver<Result<PutAnswer>>) {
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            PutAnswer::Accept(_)
+        ));
+    }
+
+    fn assert_put_refused(
+        rx: &mut tokio::sync::mpsc::Receiver<Result<PutAnswer>>,
+        reason: proto::Reason,
+    ) {
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            PutAnswer::Refused(refused) if refused.reason == reason as u8
+        ));
+    }
+
+    fn assert_put_empty(rx: &mut tokio::sync::mpsc::Receiver<Result<PutAnswer>>) {
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    struct BlockedWaitersFixture {
+        held_k1: Option<Arc<Extent>>,
+        held: Option<Extent>,
+        release: std::sync::mpsc::SyncSender<()>,
+        store: RootTestStore,
+        id: NamespaceId,
+        extent: usize,
+        entered: std::sync::mpsc::Receiver<()>,
+        wakeup_rx: tokio::sync::mpsc::Receiver<StoreCommand>,
+    }
+
+    impl Drop for BlockedWaitersFixture {
+        fn drop(&mut self) {
+            // Release any writer parked in the IoGate before `store` joins its disk threads.
+            let _ = self.release.try_send(());
+        }
+    }
+
+    fn setup_blocked_waiters_fixture(label: &str, wakeup_capacity: usize) -> BlockedWaitersFixture {
+        let value = descriptor();
+        let small_header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let large_header = crate::record::new_header(&value, page_key(3), None, [0; 16], 3).unwrap();
+        let extent = record_charge(&small_header, true) as usize;
+        assert_eq!(record_charge(&large_header, true) as usize, 2 * extent);
+
+        let (mut store, gate, entered, release) = open_gated_store(label, 4 * extent, |_| {});
+        let (wakeup_tx, wakeup_rx) = tokio::sync::mpsc::channel(wakeup_capacity);
+        store.set_wakeup(wakeup_tx);
+        store.hello(1, 0, None, value.clone()).unwrap();
+        store.hello(2, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Reserve half of the arena so the remaining half is one buddy pair (`k1` + `k2`).
+        let held = store.memory.allocate(2 * extent).unwrap();
+        let k1 = page_key(1);
+        insert_durable_node(&mut store, id, &value, k1, extent, Some((&entered, &release)));
+        let held_k1 = Arc::clone(
+            store.namespaces[&id].tree[&k1]
+                .location
+                .memory
+                .as_ref()
+                .unwrap(),
+        );
+        let k2 = Key {
+            digest: [2; 16],
+            ..page_key(1)
+        };
+        let e2 = store.memory.allocate(extent).unwrap();
+        insert_memory_node(&mut store, id, &value, k2, None, 1, e2);
+        store.refresh_durability(id, Some(k2));
+        gate.arm();
+
+        BlockedWaitersFixture {
+            held_k1: Some(held_k1),
+            held: Some(held),
+            store,
+            id,
+            extent,
+            entered,
+            release,
+            wakeup_rx,
+        }
+    }
+
+    struct HeldWindowWaiterFixture {
+        held_windows: Option<Vec<WindowHold>>,
+        release: std::sync::mpsc::SyncSender<()>,
+        store: RootTestStore,
+        value: Descriptor,
+        id: NamespaceId,
+        extent: usize,
+        k1: Key,
+        k2: Key,
+        gate: Arc<flare_selene::shared::disk::IoGate>,
+        entered: std::sync::mpsc::Receiver<()>,
+        put_rx: tokio::sync::mpsc::Receiver<Result<PutAnswer>>,
+        commands: Option<tokio::sync::mpsc::Sender<StoreCommand>>,
+        receiver: Option<tokio::sync::mpsc::Receiver<StoreCommand>>,
+    }
+
+    impl Drop for HeldWindowWaiterFixture {
+        fn drop(&mut self) {
+            // Release any writer parked in the IoGate before `store` joins its disk threads.
+            let _ = self.release.try_send(());
+        }
+    }
+
+    fn setup_held_window_waiter_fixture(
+        label: &str,
+        cmd_capacity: Option<usize>,
+    ) -> HeldWindowWaiterFixture {
+        let value = descriptor();
+        let header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let extent = record_charge(&header, true) as usize;
+        let (mut store, gate, entered, release) = open_gated_store(label, 2 * extent, |_| {});
+        let (commands, mut receiver) = match cmd_capacity {
+            Some(cap) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(cap);
+                store.set_wakeup(tx.clone());
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k1 = page_key(1);
+        insert_durable_node(&mut store, id, &value, k1, extent, Some((&entered, &release)));
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        assert!(store.namespaces[&id].tree[&k1].location.memory.is_some());
+
+        // Fill the remaining half of the arena with a dirty record.
+        let k2 = Key {
+            digest: [2; 16],
+            ..page_key(1)
+        };
+        let e2 = store.memory.allocate(extent).unwrap();
+        insert_memory_node(&mut store, id, &value, k2, None, 1, e2);
+        store.refresh_durability(id, Some(k2));
+
+        // Serve a Get from `k1`'s clean RAM extent and keep the granted window holds alive.
+        let held_windows = hold_ram_windows(&mut store, id, 1, 1, k1);
+        assert!(store.sessions[&1].ops.is_empty());
+        assert!(store.namespaces[&id].tree[&k1].location.reading());
+
+        if let Some(rx) = receiver.as_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+        gate.arm();
+        let k3 = Key {
+            digest: [3; 16],
+            ..page_key(1)
+        };
+        let put_rx = submit_and_dispatch(
+            &mut store,
+            1,
+            2,
+            root_put_request(id, k3, 1, CaptureRole::Endpoint),
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(store.writeback_waiters.len(), 1);
+
+        HeldWindowWaiterFixture {
+            held_windows: Some(held_windows),
+            store,
+            value,
+            id,
+            extent,
+            k1,
+            k2,
+            gate,
+            entered,
+            release,
+            put_rx,
+            commands,
+            receiver,
+        }
+    }
+
+    #[test]
+    fn writeback_waiter_does_not_spin_across_idle_ticks_and_expires_on_deadline() {
+        let value = descriptor();
+        let header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let extent = record_charge(&header, true) as usize;
+        let (mut store, gate, entered, release) =
+            open_gated_store("wb-waiter-no-spin", 2 * extent, |_| {});
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Hold half the arena so only one dirty root occupies the rest and triggers one gated writeback.
+        let held = store.memory.allocate(extent).unwrap();
+        let e1 = store.memory.allocate(extent).unwrap();
+        insert_memory_node(&mut store, id, &value, page_key(1), None, 1, e1);
+        store.refresh_durability(id, None);
+
+        let k2 = Key {
+            digest: [2; 16],
+            ..page_key(1)
+        };
+        let mut answers = submit_and_dispatch(
+            &mut store,
+            1,
+            1,
+            root_put_request(id, k2, 1, CaptureRole::Endpoint),
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(store.metrics.put_writeback_waits, 1);
+        assert_eq!(store.writeback_waiters.len(), 1);
+        assert!(store.pending_puts.is_empty());
+
+        // Idle pumps/ticks while writeback is in flight must not requeue or spin.
+        for _ in 0..25 {
+            store.pump();
+        }
+        assert_eq!(store.metrics.put_writeback_waits, 1);
+        assert_eq!(store.writeback_waiters.len(), 1);
+        assert_put_empty(&mut answers);
+
+        // Releasing writeback wakes the waiter once and admits it cleanly.
+        release.send(()).unwrap();
+        finish_jobs(&mut store);
+        assert_put_accepted(&mut answers);
+        assert_eq!(store.metrics.put_writeback_waits, 1);
+
+        // Cancel put 1 so we can verify deadline expiry while writeback is gated.
+        store.cancel(1, 1);
+        store.pump();
+        let k3 = Key {
+            digest: [3; 16],
+            ..page_key(1)
+        };
+        let e3 = store.memory_room_excluding(extent, true, &[]).unwrap();
+        insert_memory_node(&mut store, id, &value, k3, None, 1, e3);
+        store.refresh_durability(id, Some(k3));
+        gate.arm();
+
+        let k4 = Key {
+            digest: [4; 16],
+            ..page_key(1)
+        };
+        let mut answers2 = submit_and_dispatch(
+            &mut store,
+            1,
+            2,
+            root_put_request(id, k4, 1, CaptureRole::Endpoint),
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(store.writeback_waiters.len(), 1);
+        store
+            .writeback_waiters
+            .front_mut()
+            .unwrap()
+            .pending
+            .writeback_since = Some(Instant::now() - PUT_WRITEBACK_WAIT);
+        store.tick();
+        store.dispatch();
+        assert!(store.writeback_waiters.is_empty());
+        assert_put_refused(&mut answers2, proto::Reason::Budget);
+        assert_eq!(store.metrics.retry_budget, 1);
+
+        release.send(()).unwrap();
+        drop(held);
+        finish_jobs(&mut store);
+    }
+
+    #[test]
+    fn clean_arena_retention_serves_ram_hits_and_evicts_only_coalescable_buddy_blocks() {
+        let value = descriptor();
+        let header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let extent = record_charge(&header, true) as usize;
+        let mut store = RootTestStore::new("clean-arena-retain", 4 * extent);
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let mut keys = Vec::new();
+        for n in 1u8..=4 {
+            let key = Key {
+                digest: [n; 16],
+                ..page_key(1)
+            };
+            let block = store.memory.allocate(extent).unwrap();
+            let offset = block.offset();
+            insert_memory_node(&mut store, id, &value, key, None, 1, block);
+            keys.push((key, offset));
+        }
+        store.refresh_durability(id, None);
+        let (k1, off1) = keys[0];
+        let buddy_off = off1 ^ extent;
+        assert!(keys.iter().any(|&(_, off)| off == buddy_off));
+
+        // Write back k1 alone; its clean arena copy must be retained once durable.
+        store.request_writeback(id, k1);
+        finish_jobs(&mut store);
+        let node = &store.namespaces[&id].tree[&k1];
+        assert!(node.location.durable);
+        assert!(
+            node.location.memory.is_some(),
+            "clean arena copy should be retained after writeback"
+        );
+
+        // Subsequent Get for k1 hits RAM directly instead of NVMe.
+        let (get_events, mut get_answers) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![k1],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+            },
+            get_events,
+        );
+        store.dispatch();
+        store.flush_outboxes();
+        assert!(matches!(
+            get_answers.try_recv().unwrap().unwrap(),
+            GetAnswer::Leased { .. }
+        ));
+        let ns_hex = flare_selene::shared::record::hex(&id);
+        assert_eq!(
+            store.metrics.hits.get(&(ns_hex.clone(), "memory")).copied().unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            store.metrics.hits.get(&(ns_hex, "disk")).copied().unwrap_or(0),
+            0
+        );
+        store.cancel(1, 1);
+        store.pump();
+
+        // Requesting a 2*extent buddy block while k1's buddy is still dirty cannot coalesce;
+        // k1's clean copy must NOT be evicted in vain, while dirty writebacks are started.
+        assert!(store.memory_room_excluding(2 * extent, true, &[]).is_none());
+        assert!(
+            store.namespaces[&id].tree[&k1].location.memory.is_some(),
+            "uncoalescable clean victim should remain warm in RAM"
+        );
+        finish_jobs(&mut store);
+
+        // Once buddies are durable and clean, the 2*extent allocation evicts only the coalescing
+        // buddy pair and retains clean records outside that block.
+        let big = store
+            .memory_room_excluding(2 * extent, true, &[])
+            .expect("clean buddy pair should coalesce into 2*extent block");
+        assert_eq!(big.capacity(), 2 * extent);
+        let retained_clean = keys
+            .iter()
+            .filter(|&&(k, _)| store.namespaces[&id].tree[&k].location.memory.is_some())
+            .count();
+        assert_eq!(retained_clean, 2);
+        drop(big);
+    }
+
+    #[test]
+    fn identical_inflight_offers_coalesce_while_upgrades_and_forks_recheck() {
+        let (mut store, shm, id) = held_chain("coalesce-inflight", 1 << 20, &[1], &[]);
+        for conn in 2..=4 {
+            store.hello(conn, 0, None, descriptor()).unwrap();
+        }
+        let offer = |key: Key,
+                     parent: Key,
+                     chain_pages: u32,
+                     capture_role: CaptureRole,
+                     row: bool,
+                     child_paths: u32| PutRequest {
+            capture_role,
+            child_paths,
+            row,
+            ..child_put_request(id, key, parent, chain_pages, 1)
+        };
+
+        // Leader (conn 1) begins storing page_key(2) as Endpoint with a row.
+        let mut rx1 = submit_and_dispatch(
+            &mut store,
+            1,
+            1,
+            offer(page_key(2), page_key(1), 2, CaptureRole::Endpoint, true, 0),
+        );
+        store.flush_outboxes();
+        assert_put_accepted(&mut rx1);
+
+        // Conn 2 sends an identical offer (coalesced); conn 3 wants role promotion (Message);
+        // conn 4 sends an identical offer then cancels independently.
+        let mut rx2 = submit_and_dispatch(
+            &mut store,
+            2,
+            1,
+            offer(page_key(2), page_key(1), 2, CaptureRole::Endpoint, true, 0),
+        );
+        let mut rx3 = submit_and_dispatch(
+            &mut store,
+            3,
+            1,
+            offer(page_key(2), page_key(1), 2, CaptureRole::Message, true, 0),
+        );
+        let _rx4 = submit_and_dispatch(
+            &mut store,
+            4,
+            1,
+            offer(page_key(2), page_key(1), 2, CaptureRole::Endpoint, true, 0),
+        );
+        assert_eq!(store.inflight_waiters.len(), 3);
+
+        // Cancelling conn 4 leaves the leader and other waiters intact.
+        store.cancel(4, 1);
+        assert_eq!(store.metrics.cancels, 1);
+        assert_eq!(store.inflight_waiters.len(), 2);
+
+        let before_access = store.namespaces[&id].tree[&page_key(1)].accessed();
+        store.publish_put(1, 1, None);
+        // Conn 2 resolved directly to Present with recency updated.
+        assert_put_refused(&mut rx2, proto::Reason::Present);
+        assert_eq!(store.metrics.put_coalesced, 1);
+        assert!(store.namespaces[&id].tree[&page_key(1)].accessed() > before_access);
+
+        // Conn 3 (role promotion to Message) was requeued and accepted, not dropped or Present.
+        store.dispatch();
+        store.flush_outboxes();
+        match rx3.try_recv().unwrap().unwrap() {
+            PutAnswer::Accept(accept) => assert_eq!(accept.capture_role, CaptureRole::Message),
+            PutAnswer::Refused(r) => panic!(
+                "expected role promotion Accept, got Refused({}, {})",
+                r.reason, r.detail
+            ),
+            _ => panic!("expected role promotion Accept"),
+        }
+        store.cancel(3, 1);
+        store.pump();
+
+        // Leader cancellation wakes coalesced waiters cleanly instead of answering Present.
+        let mut rx1b = submit_and_dispatch(
+            &mut store,
+            1,
+            2,
+            offer(page_key(3), page_key(2), 3, CaptureRole::Endpoint, true, 0),
+        );
+        store.flush_outboxes();
+        assert_put_accepted(&mut rx1b);
+        let mut rx2b = submit_and_dispatch(
+            &mut store,
+            2,
+            2,
+            offer(page_key(3), page_key(2), 3, CaptureRole::Endpoint, true, 0),
+        );
+        assert_eq!(store.inflight_waiters.len(), 1);
+        store.cancel(1, 2);
+        store.pump();
+        store.pump();
+        assert_put_accepted(&mut rx2b);
+        store.publish_put(2, 2, None);
+        store.pump();
+
+        // Fork-count recheck: leader stores page-only record (row = false); follower requiring a
+        // row for a fork (child_paths = 2) must not be coalesced into Present.
+        let mut rx1c = submit_and_dispatch(
+            &mut store,
+            1,
+            3,
+            offer(page_key(4), page_key(3), 4, CaptureRole::Endpoint, false, 0),
+        );
+        store.flush_outboxes();
+        assert_put_accepted(&mut rx1c);
+        let mut rx2c = submit_and_dispatch(
+            &mut store,
+            2,
+            3,
+            offer(page_key(4), page_key(3), 4, CaptureRole::Endpoint, true, 2),
+        );
+        assert_eq!(store.inflight_waiters.len(), 1);
+        store.publish_put(1, 3, None);
+        store.dispatch();
+        store.flush_outboxes();
+        assert_put_accepted(&mut rx2c);
+
+        drop(store);
+        fs::remove_dir_all(shm).unwrap();
+    }
+
+    #[test]
+    fn unaligned_v4_packed_writeback_uses_direct_io_and_recovers_exact_length() {
+        use flare_selene::shared::{
+            packed::crc32,
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        };
+
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trace_cfg = trace.clone();
+        let mut store = RootTestStore::open("v4-direct-wb", 1 << 20, move |config, _| {
+            config.faults.trace = Some(trace_cfg);
+        });
+        let config = store.config.clone();
+
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let key = page_key(1);
+        let base_header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
+        let rank = &base_header.ranks[0];
+        let page_payload: Vec<u8> = (0..731).map(|i| (i * 17 + 3) as u8).collect();
+        let row_payload: Vec<u8> = (0..517).map(|i| (i * 29 + 11) as u8).collect();
+        let offer = PackedOffer {
+            first_page: 0,
+            units: vec![
+                PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x42; 32],
+                    original_length: rank.page_record_bytes(),
+                    stored_length: page_payload.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(&page_payload),
+                    original_crc: crc32(&page_payload) ^ 0x1111_2222,
+                    raw_xxh3: 0,
+                },
+                PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x42; 32],
+                    original_length: rank.row_record_bytes(),
+                    stored_length: row_payload.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(&row_payload),
+                    original_crc: crc32(&row_payload) ^ 0x3333_4444,
+                    raw_xxh3: 0,
+                },
+            ],
+        };
+        let header = base_header.with_packed(offer).unwrap();
+        let metadata = header.packed_metadata().unwrap();
+        let logical_len = header.length(true) as usize;
+        assert_ne!(
+            logical_len % 4096,
+            0,
+            "expected unaligned compressed v4 record length"
+        );
+        let mut extent = store.memory.allocate(logical_len).unwrap();
+        let buf = extent.bytes_mut();
+        buf.fill(0x5a);
+        buf[..metadata.len()].copy_from_slice(&metadata);
+        let page_end = metadata.len() + page_payload.len();
+        buf[metadata.len()..page_end].copy_from_slice(&page_payload);
+        buf[page_end..logical_len].copy_from_slice(&row_payload);
+        let charge = extent.capacity() as u64;
+        store.charged += charge;
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .insert(
+                key,
+                None,
+                [0; 16],
+                1,
+                true,
+                true,
+                test_location(header.clone(), Some(Arc::new(extent)), charge),
+            )
+            .unwrap();
+        store.refresh_durability(id, Some(key));
+        store.request_writeback(id, key);
+        finish_jobs(&mut store);
+
+        assert!(
+            trace.lock().unwrap().contains(&b'w'),
+            "expected O_DIRECT writeback for unaligned v4 record: {:?}",
+            trace.lock().unwrap()
+        );
+        let path = store.namespaces[&id].path(key).unwrap();
+        let on_disk = fs::read(&path).unwrap();
+        assert_eq!(on_disk.len(), logical_len);
+        crate::record::verify_record(&on_disk, &header, true).unwrap();
+        // Clean arena copy stays resident after writeback.
+        assert!(store.namespaces[&id].tree[&key].location.memory.is_some());
+        store.store.take();
+
+        // Reopening the manager recovers the unaligned v4 record at its exact logical length.
+        let reopened = Store::open(config).unwrap();
+        let recovered_id = reopened.namespace_id().expect("recovered namespace");
+        let recovered = &reopened.namespaces[&recovered_id].tree[&key];
+        assert!(recovered.row);
+        assert!(recovered.location.durable);
+        assert_eq!(recovered.location.bytes, logical_len as u64);
+        drop(reopened);
+    }
+
+    #[test]
+    fn external_window_release_and_expiry_recheck_wake_parked_writeback_waiter() {
+        let mut fx = setup_held_window_waiter_fixture("wb-ext-release", None);
+
+        // Dropping the last external window reference and signaling `WindowReleased` wakes the
+        // parked waiter and admits the Put while `k2`'s unrelated writeback is still active.
+        fx.held_windows.take();
+        assert!(!fx.store.namespaces[&fx.id].tree[&fx.k1].location.reading());
+        fx.store.handle(StoreCommand::WindowReleased);
+        fx.store.pump();
+        assert!(fx.store.writeback_waiters.is_empty());
+        assert_put_accepted(&mut fx.put_rx);
+        assert_eq!(fx.store.metrics.retry_budget, 0);
+
+        // Now verify deadline expiry rechecks feasibility before returning `Budget`.
+        fx.store.cancel(1, 2);
+        fx.store.pump();
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+        assert!(fx.store.namespaces[&fx.id].tree[&fx.k2].location.durable);
+        let held_k2 = Arc::clone(
+            fx.store.namespaces[&fx.id].tree[&fx.k2]
+                .location
+                .memory
+                .as_ref()
+                .unwrap(),
+        );
+        let k4 = Key {
+            digest: [4; 16],
+            ..page_key(1)
+        };
+        let e4 = fx.store.memory.allocate(fx.extent).unwrap();
+        insert_memory_node(&mut fx.store, fx.id, &fx.value, k4, None, 1, e4);
+        fx.store.refresh_durability(fx.id, Some(k4));
+
+        fx.gate.arm();
+        let k5 = Key {
+            digest: [5; 16],
+            ..page_key(1)
+        };
+        let mut put_rx2 = submit_and_dispatch(
+            &mut fx.store,
+            1,
+            3,
+            root_put_request(fx.id, k5, 1, CaptureRole::Endpoint),
+        );
+        fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fx.store.writeback_waiters.len(), 1);
+
+        // Drop the reader hold without sending `WindowReleased` and expire the deadline:
+        // `expire_waiters` must recheck feasibility and wake the waiter instead of returning Budget.
+        drop(held_k2);
+        fx.store
+            .writeback_waiters
+            .front_mut()
+            .unwrap()
+            .pending
+            .writeback_since = Some(Instant::now() - PUT_WRITEBACK_WAIT);
+        fx.store.tick();
+        fx.store.dispatch();
+        assert!(fx.store.writeback_waiters.is_empty());
+        assert_eq!(fx.store.metrics.retry_budget, 0);
+        fx.store.dispatch();
+        fx.store.flush_outboxes();
+        assert_put_accepted(&mut put_rx2);
+        assert_eq!(fx.store.metrics.retry_budget, 0);
+
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+    }
+
+    #[test]
+    fn large_blocked_writeback_waiter_does_not_starve_smaller_queued_waiter() {
+        let mut fx = setup_blocked_waiters_fixture("wb-no-hol", 4);
+
+        // Park a large (2 * extent) waiter at the FIFO head while `k2` is gated in writeback.
+        let k_large = Key {
+            digest: [7; 16],
+            ..page_key(3)
+        };
+        let mut large_rx = submit_and_dispatch(
+            &mut fx.store,
+            1,
+            1,
+            root_put_request(fx.id, k_large, 3, CaptureRole::Endpoint),
+        );
+        fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Park a smaller (extent) waiter behind the large FIFO head.
+        let k_small = Key {
+            digest: [8; 16],
+            ..page_key(1)
+        };
+        let mut small_rx = submit_and_dispatch(
+            &mut fx.store,
+            2,
+            1,
+            root_put_request(fx.id, k_small, 1, CaptureRole::Endpoint),
+        );
+        assert_eq!(fx.store.writeback_waiters.len(), 2);
+
+        // Releasing `k1`'s reader hold frees a single `extent` block: the large head still cannot
+        // coalesce (`k2` is writing), so wakeup scans past it and admits the smaller waiter.
+        fx.held_k1.take();
+        fx.store.handle(StoreCommand::WindowReleased);
+        fx.store.pump();
+        assert_put_accepted(&mut small_rx);
+        assert_put_empty(&mut large_rx);
+        assert_eq!(fx.store.writeback_waiters.len(), 1);
+
+        // Once the large block becomes available, the head waiter is admitted too.
+        fx.held.take();
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+        assert_put_accepted(&mut large_rx);
+        assert!(fx.store.writeback_waiters.is_empty());
+    }
+
+    fn run_streamed_put(
+        store: &mut Store,
+        connection: u64,
+        transfer: u64,
+        request: PutRequest,
+        fill_byte: u8,
+    ) -> PutAnswer {
+        let (events, mut answers) = tokio::sync::mpsc::channel(8);
+        store.submit_put(connection, transfer, request, events);
+        store.dispatch();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        store.handle(StoreCommand::RequestWindow {
+            connection,
+            transfer,
+            reply,
+        });
+        answer.blocking_recv().unwrap().unwrap();
+        store.pump();
+        let PutAnswer::Accept(_) = answers.try_recv().unwrap().unwrap() else {
+            panic!("expected PutAnswer::Accept");
+        };
+        assert!(
+            put_ref(&store.sessions, connection, transfer)
+                .unwrap()
+                .streaming,
+            "expected streamed put"
+        );
+        let PutAnswer::Grant(grant) = answers.try_recv().unwrap().unwrap() else {
+            panic!("expected PutAnswer::Grant");
+        };
+        let payload = vec![fill_byte; grant.length as usize];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                grant
+                    .hold
+                    .bytes()
+                    .as_ptr()
+                    .cast_mut()
+                    .add((grant.offset as usize) - grant.hold.offset()),
+                payload.len(),
+            );
+        }
+        let page_sum = flare_selene::shared::record::checksum(&payload[..4096]);
+        let row_sum = grant.row.then_some(page_sum);
+        store
+            .window_filled(
+                connection,
+                transfer,
+                grant.index,
+                vec![page_sum; grant.page_count as usize],
+                row_sum,
+            )
+            .unwrap();
+        drop(grant);
+        let mut header = put_ref(&store.sessions, connection, transfer)
+            .unwrap()
+            .header
+            .clone();
+        if let Some(sum) = row_sum {
+            header.row_checksum = sum;
+        }
+        let mut metadata = vec![0u8; header.page_segment as usize];
+        metadata[..4096].copy_from_slice(&header.encode().unwrap());
+        for page in 0..header.tail_pages as usize {
+            metadata[4096 + page * 8..4104 + page * 8].copy_from_slice(&page_sum.to_le_bytes());
+        }
+        store.put_commit(connection, transfer, 0, metadata).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            store.pump();
+            if let Ok(Ok(answer)) = answers.try_recv() {
+                if matches!(answer, PutAnswer::Stored { .. } | PutAnswer::Refused(_)) {
+                    finish_jobs(store);
+                    return answer;
+                }
+            }
+            assert!(Instant::now() < deadline, "streamed put did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn streamed_replacement_dir_sync_failure_invalidates_disk_only_predecessor_and_descendant() {
+        let mut fail_dir_sync = PathBuf::new();
+        let mut store = RootTestStore::open("stream-dir-sync-disk", 4096, |config, base| {
+            fail_dir_sync = base.join("fail-dir-sync");
+            config.faults.fail_dir_sync = Some(fail_dir_sync.clone());
+        });
+        let value = descriptor();
+        store.hello(1, std::process::id(), None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let (cat_tx, mut cat_rx) = tokio::sync::mpsc::unbounded_channel();
+        store.catalog(value.clone(), cat_tx).unwrap();
+
+        let k1 = page_key(2);
+        let k2 = page_key(3);
+        assert!(matches!(
+            run_streamed_put(
+                &mut store,
+                1,
+                1,
+                root_put_request(id, k1, 2, CaptureRole::Endpoint),
+                0x11,
+            ),
+            PutAnswer::Stored { .. }
+        ));
+        assert!(matches!(
+            run_streamed_put(&mut store, 1, 2, child_put_request(id, k2, k1, 3, 1), 0x22),
+            PutAnswer::Stored { .. }
+        ));
+        let path1 = store.namespaces[&id].path(k1).unwrap();
+        let path2 = store.namespaces[&id].path(k2).unwrap();
+        assert!(path1.exists() && path2.exists());
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        assert!(store.namespaces[&id].tree[&k1].location.memory.is_none());
+        assert!(store.namespaces[&id].tree[&k2].location.durable);
+        while cat_rx.try_recv().is_ok() {}
+
+        // Pin `k2` (as an active Get would) so `k1` stays anchored while invalidated, then fail
+        // post-rename directory sync on a streamed replacement of `k1`.
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k2).unwrap();
+        fs::write(&fail_dir_sync, b"fail").unwrap();
+        let refused = run_streamed_put(
+            &mut store,
+            1,
+            3,
+            root_put_request(id, k1, 2, CaptureRole::Message),
+            0x33,
+        );
+        assert!(matches!(
+            refused,
+            PutAnswer::Refused(r) if r.reason == proto::Reason::Io as u8
+        ));
+        assert!(!path1.exists(), "post-rename dir_sync failure removed k1");
+        let n1 = &store.namespaces[&id].tree[&k1];
+        assert!(!n1.location.durable);
+        assert!(n1.location.disk.is_none());
+        assert!(n1.location.memory.is_none());
+        assert_eq!(n1.location.bytes, 0);
+        assert!(!n1.row);
+        assert!(!store.namespaces[&id].tree[&k2].location.durable);
+        assert_eq!(store.charged, store.namespaces[&id].tree[&k2].location.bytes);
+
+        let snap = store.snapshot(id).unwrap();
+        assert!(snap.iter().all(|entry| entry.key != k1));
+        assert!(
+            store
+                .plan_get(
+                    id,
+                    &GetRequest {
+                        namespace: id,
+                        keys: vec![k1],
+                        skip_pages: 0,
+                        expected_pages: 2,
+                        row: true,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .plan_get(
+                    id,
+                    &GetRequest {
+                        namespace: id,
+                        keys: vec![k1, k2],
+                        skip_pages: 0,
+                        expected_pages: 3,
+                        row: true,
+                    },
+                )
+                .is_err()
+        );
+
+        let mut saw_removed_k1 = false;
+        let mut saw_undurable_k2 = false;
+        while let Ok(event) = cat_rx.try_recv() {
+            match event {
+                proto::CatalogEvent::Removed(key) if key == k1 => saw_removed_k1 = true,
+                proto::CatalogEvent::Changed(entry) if entry.key == k2 && !entry.durable => {
+                    saw_undurable_k2 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_removed_k1, "catalog must remove invalidated disk-only k1");
+        assert!(saw_undurable_k2, "catalog must mark descendant k2 non-durable");
+
+        // Releasing the last pin on `k2` retires both `k2` and its dead ancestor `k1`.
+        store.release_pins(id, VecDeque::from([k2]));
+        assert!(store.namespaces[&id].tree.node(&k1).is_none());
+        assert!(store.namespaces[&id].tree.node(&k2).is_none());
+        assert_eq!(store.charged, 0);
+    }
+
+    #[test]
+    fn streamed_replacement_dir_sync_failure_preserves_ram_predecessor_as_undurable() {
+        let mut fail_dir_sync = PathBuf::new();
+        let mut store = RootTestStore::open("stream-dir-sync-ram", 16 << 10, |config, base| {
+            fail_dir_sync = base.join("fail-dir-sync");
+            config.faults.fail_dir_sync = Some(fail_dir_sync.clone());
+        });
+        let value = descriptor();
+        store.hello(1, std::process::id(), None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // `k1` is a 2-page page-only record (16 KiB) that fits in RAM; its row-carrying
+        // replacement is 20 KiB (32 KiB buddy class > 16 KiB arena), so it streams to disk.
+        let k1 = page_key(2);
+        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 2).unwrap();
+        let bytes1 = h1.length(false);
+        assert_eq!(bytes1, 16 << 10);
+        let e1 = store.memory.allocate(bytes1 as usize).unwrap();
+        store.charged += bytes1;
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .insert(
+                k1,
+                None,
+                [0; 16],
+                2,
+                false,
+                true,
+                test_location(h1, Some(Arc::new(e1)), bytes1),
+            )
+            .unwrap();
+        store.refresh_durability(id, Some(k1));
+        store.request_writeback(id, k1);
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        assert!(store.namespaces[&id].tree[&k1].location.memory.is_some());
+
+        // Stream a durable child `k2` (2 tail pages + row = 20 KiB -> streamed) under `k1`.
+        let k2 = page_key(4);
+        assert!(matches!(
+            run_streamed_put(&mut store, 1, 1, child_put_request(id, k2, k1, 4, 2), 0x44),
+            PutAnswer::Stored { .. }
+        ));
+        assert!(store.namespaces[&id].tree[&k2].location.durable);
+        let path1 = store.namespaces[&id].path(k1).unwrap();
+        assert!(path1.exists());
+
+        // Fail post-rename dir_sync on a streamed row-carrying replacement of `k1`.
+        fs::write(&fail_dir_sync, b"fail").unwrap();
+        let refused = run_streamed_put(
+            &mut store,
+            1,
+            2,
+            root_put_request(id, k1, 2, CaptureRole::Message),
+            0x55,
+        );
+        assert!(matches!(
+            refused,
+            PutAnswer::Refused(r) if r.reason == proto::Reason::Io as u8
+        ));
+        assert!(!path1.exists());
+        let n1 = &store.namespaces[&id].tree[&k1];
+        assert!(n1.location.memory.is_some(), "RAM copy must remain alive");
+        assert!(n1.location.disk.is_none(), "deleted disk handle must be cleared");
+        assert!(!n1.location.durable, "predecessor must not stay durable");
+        assert_eq!(n1.location.bytes, bytes1);
+        assert!(
+            !store.namespaces[&id].tree[&k2].location.durable,
+            "descendant durability must clear when ancestor loses its disk file"
+        );
+        let snap = store.snapshot(id).unwrap();
+        let e_k1 = snap.iter().find(|entry| entry.key == k1).unwrap();
+        assert_eq!(e_k1.tier, 0);
+        assert!(!e_k1.durable);
+        assert!(
+            store
+                .plan_get(
+                    id,
+                    &GetRequest {
+                        namespace: id,
+                        keys: vec![k1, k2],
+                        skip_pages: 0,
+                        expected_pages: 4,
+                        row: true,
+                    },
+                )
+                .is_ok(),
+            "in-memory predecessor must remain readable for descendant restores"
+        );
+
+        // Once the fault clears, writing back `k1` restores chain durability for `k1` and `k2`.
+        fs::remove_file(&fail_dir_sync).unwrap();
+        store.namespaces.get_mut(&id).unwrap().tree[&k1]
+            .location
+            .retry = Instant::now();
+        store.request_writeback(id, k1);
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        assert!(store.namespaces[&id].tree[&k2].location.durable);
+    }
+
+    #[test]
+    fn window_released_wakes_waiter_when_command_queue_is_full() {
+        let mut fx = setup_held_window_waiter_fixture("wb-full-queue", Some(1));
+        let commands = fx.commands.as_ref().unwrap();
+        let receiver = fx.receiver.as_mut().unwrap();
+
+        // Fill the bounded command queue to capacity before dropping the final reader hold.
+        while receiver.try_recv().is_ok() {}
+        commands.try_send(StoreCommand::Tick).unwrap();
+        assert!(commands.try_send(StoreCommand::Tick).is_err());
+
+        fx.held_windows.take();
+        assert!(
+            fx.store.window_released.load(Ordering::SeqCst),
+            "coalesced release flag must record release even when command queue is full"
+        );
+
+        // Processing the queued non-WindowReleased command and pumping wakes & admits `k3`.
+        let queued = receiver.try_recv().unwrap();
+        assert!(matches!(queued, StoreCommand::Tick));
+        fx.store.handle(queued);
+        fx.store.pump();
+        assert!(fx.store.writeback_waiters.is_empty());
+        assert_put_accepted(&mut fx.put_rx);
+        assert_eq!(fx.store.metrics.retry_budget, 0);
+
+        fx.store.cancel(1, 2);
+        fx.store.pump();
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+    }
+
+    #[test]
+    fn rotating_writeback_wake_cursor_admits_waiter_beyond_scan_window() {
+        let mut fx = setup_blocked_waiters_fixture("wb-rotate-cursor", 8);
+
+        // Park WRITEBACK_WAKE_SCAN (32) blocked large waiters at the front.
+        let mut large_rxs = Vec::with_capacity(WRITEBACK_WAKE_SCAN);
+        for i in 0..WRITEBACK_WAKE_SCAN {
+            let mut digest = [0x40; 16];
+            digest[0] = i as u8;
+            let key = Key {
+                digest,
+                ..page_key(3)
+            };
+            large_rxs.push(submit_and_dispatch(
+                &mut fx.store,
+                1,
+                (i + 1) as u64,
+                root_put_request(fx.id, key, 3, CaptureRole::Endpoint),
+            ));
+            if i == 0 {
+                fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+        // Park a 33rd small waiter behind all 32 blocked large waiters.
+        let k_small = Key {
+            digest: [0x99; 16],
+            ..page_key(1)
+        };
+        let mut small_rx = submit_and_dispatch(
+            &mut fx.store,
+            2,
+            1,
+            root_put_request(fx.id, k_small, 1, CaptureRole::Endpoint),
+        );
+        assert_eq!(fx.store.writeback_waiters.len(), WRITEBACK_WAKE_SCAN + 1);
+
+        // Release `k1`'s hold so the 33rd small waiter is satisfiable while the first 32 stay blocked.
+        while fx.wakeup_rx.try_recv().is_ok() {}
+        fx.held_k1.take();
+        // A single `WindowReleased` scans 0..32, rotates cursor to 32, and schedules a bounded
+        // continuation wakeup without requiring a second external release event.
+        fx.store.handle(StoreCommand::WindowReleased);
+        assert_eq!(fx.store.writeback_waiters.len(), WRITEBACK_WAKE_SCAN + 1);
+        assert_eq!(fx.store.writeback_wake_cursor, WRITEBACK_WAKE_SCAN);
+        assert_eq!(fx.store.writeback_wake_remaining, 1);
+        assert!(matches!(fx.wakeup_rx.try_recv(), Ok(StoreCommand::Tick)));
+
+        // The next bounded actor turn (`pump()`) continues from cursor 32 and admits waiter 33.
+        fx.store.pump();
+        assert_put_accepted(&mut small_rx);
+        assert_eq!(fx.store.writeback_waiters.len(), WRITEBACK_WAKE_SCAN);
+        assert_eq!(fx.store.writeback_wake_remaining, 0);
+        for rx in &mut large_rxs {
+            assert_put_empty(rx);
+        }
+
+        fx.store.cancel(2, 1);
+        for i in 0..WRITEBACK_WAKE_SCAN {
+            fx.store.cancel(1, (i + 1) as u64);
+        }
+        fx.held.take();
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+    }
+
+    #[test]
+    fn expired_budget_waiter_evicts_newly_evictable_disk_only_leaf() {
+        let value = descriptor();
+        let header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let extent = record_charge(&header, true) as usize;
+        let disk_len = header.length(true);
+
+        let (mut store, gate, entered, release) =
+            open_gated_store("wb-expire-disk-leaf", 4 * extent, |config| {
+                config.nvme = disk_len + extent as u64;
+            });
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Store `k1` to disk, release its RAM copy so it is disk-only, and pin it.
+        let k1 = page_key(1);
+        insert_durable_node(&mut store, id, &value, k1, extent, Some((&entered, &release)));
+        store.release_arena(id, k1);
+        assert!(store.namespaces[&id].tree[&k1].location.memory.is_none());
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k1).unwrap();
+
+        // Fill the remaining NVMe budget with dirty `k2` in RAM.
+        let k2 = Key {
+            digest: [2; 16],
+            ..page_key(1)
+        };
+        let e2 = store.memory.allocate(extent).unwrap();
+        insert_memory_node(&mut store, id, &value, k2, None, 1, e2);
+        store.refresh_durability(id, Some(k2));
+        assert_eq!(store.charge_total(), store.config.nvme);
+
+        // Submit `k3`: RAM has plenty of space, but NVMe budget is full and `k1` is pinned,
+        // so `k3` starts writeback on `k2` and parks as a budget waiter (`arena_bytes == None`).
+        gate.arm();
+        let k3 = Key {
+            digest: [3; 16],
+            ..page_key(1)
+        };
+        let mut put_rx = submit_and_dispatch(
+            &mut store,
+            1,
+            1,
+            root_put_request(id, k3, 1, CaptureRole::Endpoint),
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(store.writeback_waiters.len(), 1);
+        assert!(store.writeback_waiters.front().unwrap().arena_bytes.is_none());
+
+        // Unpin the disk-only durable leaf `k1` while `k2`'s writeback is still gated.
+        // There are no clean RAM extents and `charge_total == nvme`, yet real admission can
+        // evict `k1` and admit `k3`.
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .unpin(&k1)
+            .unwrap();
+        assert!(store.clean_arena_victims().is_empty());
+        assert_eq!(store.charge_total(), store.config.nvme);
+
+        store
+            .writeback_waiters
+            .front_mut()
+            .unwrap()
+            .pending
+            .writeback_since = Some(Instant::now() - PUT_WRITEBACK_WAIT);
+        store.tick();
+        // Expired waiter is queued for normal single-Put dispatch rather than bypassing it.
+        assert_eq!(store.pending_puts.get(&1).map_or(0, VecDeque::len), 1);
+        store.dispatch();
+        store.flush_outboxes();
+
+        assert!(store.writeback_waiters.is_empty());
+        assert!(
+            store.namespaces[&id].tree.node(&k1).is_none(),
+            "expired budget waiter must evict the newly-evictable disk-only leaf"
+        );
+        assert_put_accepted(&mut put_rx);
+        assert_eq!(store.metrics.retry_budget, 0);
+
+        store.cancel(1, 1);
+        store.pump();
+        release.send(()).unwrap();
+        finish_jobs(&mut store);
+    }
+
+    #[test]
+    fn invalidated_subtree_with_row_bearing_middle_and_ram_reader_prunes_completely() {
+        let value = descriptor();
+        let h1 = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let h2 =
+            crate::record::new_header(&value, page_key(2), Some(page_key(1)), [0; 16], 1).unwrap();
+        let h3 =
+            crate::record::new_header(&value, page_key(3), Some(page_key(2)), [0; 16], 1).unwrap();
+        let extent = record_charge(&h1, true) as usize;
+
+        let mut store = RootTestStore::new("invalidated-subtree-prune", 4 * extent);
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let (k1, k2, k3) = (page_key(1), page_key(2), page_key(3));
+        // A (`k1`): disk-only parent.
+        insert_durable_node(&mut store, id, &value, k1, extent, None);
+        store.release_arena(id, k1);
+        assert!(store.namespaces[&id].tree[&k1].location.memory.is_none());
+        assert!(store.namespaces[&id].tree[&k1].location.disk.is_some());
+
+        // B (`k2`): row-bearing RAM child held by an external reader hold.
+        let mut e2 = store.memory.allocate(extent).unwrap();
+        e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
+        insert_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+        let b_reader_hold = WindowHold::with_release(
+            Arc::clone(
+                store.namespaces[&id].tree[&k2]
+                    .location
+                    .memory
+                    .as_ref()
+                    .unwrap(),
+            ),
+            store.window_release_signal(),
+        );
+
+        // C (`k3`): pinned leaf under B.
+        let mut e3 = store.memory.allocate(extent).unwrap();
+        e3.bytes_mut()[..4096].copy_from_slice(&h3.encode().unwrap());
+        insert_memory_node(&mut store, id, &value, k3, Some(k2), 1, e3);
+        store.refresh_durability(id, None);
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k3).unwrap();
+
+        // Invalidate disk-only parent A: C's pin keeps A/B/C anchored until drained.
+        assert!(store.invalidate_disk_record(id, k1));
+        assert!(store.pending_invalidated.contains(&(id, k1)));
+        assert!(store.namespaces[&id].tree.node(&k1).is_some());
+        assert!(store.namespaces[&id].tree.node(&k2).is_some());
+        assert!(store.namespaces[&id].tree.node(&k3).is_some());
+
+        // Releasing C's pin removes C, while B's external RAM reader hold still anchors B and A.
+        store.release_pins(id, VecDeque::from([k3]));
+        assert!(store.namespaces[&id].tree.node(&k3).is_none());
+        assert!(store.namespaces[&id].tree.node(&k2).is_some());
+        assert!(store.namespaces[&id].tree.node(&k1).is_some());
+        assert!(store.pending_invalidated.contains(&(id, k1)));
+
+        // Dropping B's reader hold wakes the store via the coalesced flag; next pump prunes B and A.
+        drop(b_reader_hold);
+        store.pump();
+        assert!(store.namespaces[&id].tree.node(&k2).is_none());
+        assert!(store.namespaces[&id].tree.node(&k1).is_none());
+        assert!(store.pending_invalidated.is_empty());
+        assert_eq!(store.charged, 0);
+    }
+
+    #[test]
+    fn concurrent_window_hold_drops_never_miss_wakeup() {
+        let value = descriptor();
+        let header = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let extent = record_charge(&header, true) as usize;
+        let store = RootTestStore::new("concurrent-hold-drop", 2 * extent);
+        let (commands, mut receiver) = tokio::sync::mpsc::channel(4);
+        store.set_wakeup(commands);
+
+        let arc = Arc::new(store.memory.allocate(extent).unwrap());
+        let h1 = WindowHold::with_release(Arc::clone(&arc), store.window_release_signal());
+        let h2 = WindowHold::with_release(Arc::clone(&arc), store.window_release_signal());
+        assert_eq!(Arc::strong_count(&arc), 3);
+
+        // Even while `strong_count == 3`, dropping `h1` notifies (and coalesces); clearing the
+        // flag before dropping `h2` must still re-notify when `h2` drops.
+        drop(h1);
+        assert!(store.window_released.swap(false, Ordering::SeqCst));
+        assert!(matches!(receiver.try_recv(), Ok(StoreCommand::WindowReleased)));
+
+        // Dropping `h2` drops the final external reference and notifies unconditionally.
+        drop(h2);
+        assert_eq!(Arc::strong_count(&arc), 1);
+        assert!(store.window_released.swap(false, Ordering::SeqCst));
+        assert!(matches!(receiver.try_recv(), Ok(StoreCommand::WindowReleased)));
+
+        drop(arc);
+    }
+
+    #[test]
+    fn replacement_at_invalidated_root_survives_deferred_prune_after_reader_drops() {
+        let value = descriptor();
+        let h1 = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let h2 =
+            crate::record::new_header(&value, page_key(2), Some(page_key(1)), [0; 16], 1).unwrap();
+        let extent = record_charge(&h1, true) as usize;
+
+        let mut store = RootTestStore::new("invalidated-root-replaced", 4 * extent);
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let (k1, k2) = (page_key(1), page_key(2));
+
+        // Publish disk-only parent `k1` and RAM-backed child `k2` held by an external reader.
+        insert_durable_node(&mut store, id, &value, k1, extent, None);
+        store.release_arena(id, k1);
+
+        let mut e2 = store.memory.allocate(extent).unwrap();
+        e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
+        insert_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+        let reader_hold = WindowHold::with_release(
+            Arc::clone(
+                store.namespaces[&id].tree[&k2]
+                    .location
+                    .memory
+                    .as_ref()
+                    .unwrap(),
+            ),
+            store.window_release_signal(),
+        );
+
+        // Invalidate `k1`: reader on `k2` keeps `k1` anchored and queued in `pending_invalidated`.
+        assert!(store.invalidate_disk_record(id, k1));
+        assert!(store.pending_invalidated.contains(&(id, k1)));
+
+        // While the reader still holds `k2`, a retry publishes a healthy replacement at `k1`.
+        let mut e1_new = store.memory.allocate(extent).unwrap();
+        e1_new.bytes_mut()[..4096].copy_from_slice(&h1.encode().unwrap());
+        let bytes1 = record_charge(&h1, true);
+        let new_loc = test_location(h1, Some(Arc::new(e1_new)), bytes1);
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .node_mut(&k1)
+            .unwrap()
+            .location = new_loc;
+        store.charged += bytes1;
+
+        // Even if `(id, k1)` is still in `pending_invalidated`, dropping the reader and pumping
+        // must recheck `location.is_dead()` and preserve BOTH the healthy replacement and child.
+        drop(reader_hold);
+        store.pump();
+        assert!(store.pending_invalidated.is_empty());
+        assert!(store.namespaces[&id].tree.node(&k1).is_some());
+        assert!(store.namespaces[&id].tree.node(&k2).is_some());
+        assert!(!store.namespaces[&id].tree[&k1].location.is_dead());
+    }
+
+    #[test]
+    fn expiry_preserves_cursor_and_failed_budget_retry_continues_scan() {
+        let mut fx = setup_blocked_waiters_fixture("wb-cursor-expiry-and-budget", 16);
+
+        // Park 32 large waiters (2*extent) + 1 small waiter (#33, 1*extent) behind gated `k2` writeback.
+        let mut large_rxs = Vec::with_capacity(WRITEBACK_WAKE_SCAN);
+        for i in 0..WRITEBACK_WAKE_SCAN {
+            let key = Key {
+                digest: [10 + i as u8; 16],
+                ..page_key(3)
+            };
+            large_rxs.push(submit_and_dispatch(
+                &mut fx.store,
+                1,
+                (i + 1) as u64,
+                root_put_request(fx.id, key, 3, CaptureRole::Endpoint),
+            ));
+        }
+        fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut small_rx = submit_and_dispatch(
+            &mut fx.store,
+            2,
+            1,
+            root_put_request(
+                fx.id,
+                Key {
+                    digest: [250; 16],
+                    ..page_key(1)
+                },
+                1,
+                CaptureRole::Endpoint,
+            ),
+        );
+        assert_eq!(fx.store.writeback_waiters.len(), WRITEBACK_WAKE_SCAN + 1);
+
+        // Release `k1` so waiter #33 is satisfiable, scan first slice (0..32), leaving 1 check.
+        fx.held_k1.take();
+        fx.store.handle(StoreCommand::WindowReleased);
+        assert_eq!(fx.store.writeback_wake_cursor, WRITEBACK_WAKE_SCAN);
+        assert_eq!(fx.store.writeback_wake_remaining, 1);
+
+        // Now expire waiter 0 (before the cursor!). Surviving length shrinks from 33 -> 32,
+        // and cursor must adjust from 32 -> 31 (still pointing directly at original waiter #33!).
+        fx.store
+            .writeback_waiters
+            .front_mut()
+            .unwrap()
+            .pending
+            .writeback_since = Some(Instant::now() - PUT_WRITEBACK_WAIT);
+        fx.store.expire_waiters();
+        assert_eq!(fx.store.writeback_waiters.len(), WRITEBACK_WAKE_SCAN);
+        assert_eq!(fx.store.writeback_wake_cursor, WRITEBACK_WAKE_SCAN - 1);
+        assert_eq!(fx.store.writeback_wake_remaining, 1);
+
+        // Drain the queued expired waiter 0 (which rejects with Budget), then run the final scan
+        // step: original waiter #33 is admitted without being skipped.
+        fx.store.dispatch();
+        assert_put_refused(&mut large_rxs[0], proto::Reason::Budget);
+        fx.store.scan_writeback_waiters_step();
+        fx.store.dispatch();
+        fx.store.flush_outboxes();
+        assert_put_accepted(&mut small_rx);
+        let _ = fx.wakeup_rx.try_recv();
+
+        // Also verify wraparound fairness when failed budget retries re-park at the tail while
+        // `writeback_wake_cursor > 0`: `[small, budget1, budget2, blocked]` starting at cursor 1
+        // must skip re-parked `budget1`/`budget2` in the same pass, wrap around, and admit `small`.
+        fx.store.cancel(2, 1);
+        fx.store.pump();
+        fx.store.writeback_waiters.clear();
+        fx.store.writeback_wake_cursor = 1;
+        fx.store.writeback_wake_remaining = 0;
+        let (sm_tx, mut sm_rx) = tokio::sync::mpsc::channel(4);
+        let (b1_tx, _b1_rx) = tokio::sync::mpsc::channel(4);
+        let (b2_tx, _b2_rx) = tokio::sync::mpsc::channel(4);
+        let (blk_tx, _blk_rx) = tokio::sync::mpsc::channel(4);
+        let id = fx.id;
+        let make_waiter = |conn: u64, transfer: u64, digest: u8, pages: u32, events, arena_bytes| {
+            WritebackWaiter {
+                pending: PendingPut {
+                    connection: conn,
+                    transfer,
+                    request: root_put_request(
+                        id,
+                        Key {
+                            digest: [digest; 16],
+                            ..page_key(u64::from(pages))
+                        },
+                        pages,
+                        CaptureRole::Endpoint,
+                    ),
+                    events,
+                    writeback_since: Some(Instant::now()),
+                    inflight_since: None,
+                    longest_inflight_wait: Duration::ZERO,
+                },
+                arena_bytes,
+                last_wake_epoch: 0,
+            }
+        };
+        fx.store
+            .writeback_waiters
+            .push_back(make_waiter(2, 902, 202, 1, sm_tx, Some(fx.extent)));
+        fx.store
+            .writeback_waiters
+            .push_back(make_waiter(1, 901, 201, 3, b1_tx, None));
+        fx.store
+            .writeback_waiters
+            .push_back(make_waiter(1, 903, 203, 3, b2_tx, None));
+        fx.store
+            .writeback_waiters
+            .push_back(make_waiter(1, 904, 204, 3, blk_tx, Some(fx.extent * 4)));
+        fx.store.handle(StoreCommand::WindowReleased);
+        // Drain the single wake pass: budget1 & budget2 fail admission and re-park with the
+        // current epoch, blocked fails precheck, re-parked entries are skipped, and cursor wraps
+        // to index 0 to admit `small`.
+        for _ in 0..8 {
+            fx.store.pump();
+        }
+        assert_put_accepted(&mut sm_rx);
+        assert_eq!(fx.store.writeback_wake_remaining, 0);
+
+        fx.store.cancel(2, 902);
+        fx.store.cancel(1, 901);
+        fx.store.cancel(1, 903);
+        fx.store.cancel(1, 904);
+        fx.held.take();
+        fx.release.send(()).unwrap();
+        finish_jobs(&mut fx.store);
+    }
+
+    #[test]
+    fn open_fails_before_creating_shared_memory_regions_when_root_refuses_direct_io() {
+        struct Cleanup {
+            base: PathBuf,
+            shm_dir: PathBuf,
+            shm_lock: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.shm_dir);
+                let _ = fs::remove_file(&self.shm_lock);
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let name = format!(
+            "selene-unit-{}-odirect-refused-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp_base = std::env::var_os("FLARE_OFFLOAD_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = temp_base.join(&name);
+        let root = base.join("records");
+        let mut config = Config::new(root.clone(), base.join("manager.sock"), 1 << 20, 64 << 20);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let shm_dir = Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap());
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            shm_dir: shm_dir.clone(),
+            shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
+        };
+
+        let err = match Store::open_with_direct_probe(config.clone(), |dir| {
+            disk::probe_direct_io_with(dir, |path, _| {
+                assert!(
+                    path.exists(),
+                    "probe file must be created before direct open"
+                );
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            })
+        }) {
+            Ok(_) => panic!("expected O_DIRECT probe failure"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let text = err.to_string();
+        assert!(text.contains("probe direct I/O"), "{text}");
+        assert!(text.contains("refuses direct I/O (O_DIRECT)"), "{text}");
+        assert!(text.contains(&root.display().to_string()), "{text}");
+        assert!(
+            !shm_dir.exists(),
+            "shared memory region directory should not be created when O_DIRECT probe fails"
+        );
+        let probe_leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".selene-odirect-probe-"))
+            .collect();
+        assert!(
+            probe_leftovers.is_empty(),
+            "leftover probe files after failed open: {probe_leftovers:?}"
+        );
+
+        // Locks must have been released on startup failure so a subsequent open succeeds cleanly.
+        let store = match Store::open(config.clone()) {
+            Ok(store) => store,
+            Err(err) if err.to_string().contains("refuses direct I/O (O_DIRECT)") => {
+                Store::open_with_direct_probe(config, |_| Ok(())).unwrap()
+            }
+            Err(err) => panic!("unexpected reopen error: {err}"),
+        };
+        let probe_leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".selene-odirect-probe-"))
+            .collect();
+        assert!(
+            probe_leftovers.is_empty(),
+            "leftover probe files in root: {probe_leftovers:?}"
+        );
+        drop(store);
+    }
+
+    #[test]
+    fn dram_only_open_skips_direct_io_probe() {
+        struct Cleanup {
+            shm_dir: PathBuf,
+            shm_lock: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.shm_dir);
+                let _ = fs::remove_file(&self.shm_lock);
+            }
+        }
+
+        let name = format!(
+            "selene-unit-{}-dram-no-odirect-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut config =
+            Config::dram_only(std::env::temp_dir().join(format!("{name}.sock")), 1 << 20);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let _cleanup = Cleanup {
+            shm_dir: Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap()),
+            shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
+        };
+
+        let store = Store::open_with_direct_probe(config, |_| {
+            panic!("DRAM-only store must not probe O_DIRECT");
+        })
+        .unwrap();
+        drop(store);
     }
 }

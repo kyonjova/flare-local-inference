@@ -20,10 +20,15 @@ import triton.language as tl
 
 from .completion import CompletionOutputs, completion_record_capacity
 from .logprobs import PreparedLogprobs
-from .capacity import BATCH_CAPACITIES
-from .flashinfer_sampling import filter_probabilities_out, probability_filter_workspace, sample_probabilities
+from .capacity import MAX_CONCURRENCY
+from .flashinfer_sampling import (
+    filter_probabilities_out,
+    probability_filter_workspace,
+    sample_probabilities_out,
+)
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 EOS_CAPACITY = 8
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
@@ -96,8 +101,8 @@ class DeviceRequestState:
             raise ValueError("vocab_size must be a positive int32 value")
         def zeros(shape, dtype=torch.int64):
             return torch.zeros(shape, dtype=dtype, device=device)
-        if capacity not in BATCH_CAPACITIES:
-            raise ValueError("request capacity must be a power of two through 64")
+        if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
+            raise ValueError(f"request capacity must be an integer in [1, {MAX_CONCURRENCY}]")
         consumed = zeros(capacity) if consumed_tokens is None else consumed_tokens
         actual_device = torch.empty(0, device=device).device
         _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
@@ -124,7 +129,9 @@ class DeviceRequestState:
 
     @cached_property
     def vocab_ids(self) -> torch.Tensor:
-        return persistent_copy(torch.arange(self.vocab_size, dtype=torch.int64, device=self.histogram.device))
+        ids = persistent_copy(torch.arange(self.vocab_size, dtype=torch.int64, device=self.histogram.device))
+        record_numeric_tensor(ids)
+        return ids
 
     def admit(self, slot: int, admission: RequestAdmission, prompt_ids, *, consumed_tokens: int = 0) -> None:
         """Bootstrap a slot outside replay; Rust admission uploads the same fields.
@@ -189,8 +196,8 @@ class AdmissionBuffers:
     def allocate(cls, device, *, vocab_size: int, capacity: int = 4) -> AdmissionBuffers:
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
-        if capacity not in BATCH_CAPACITIES:
-            raise ValueError("admission capacity must be a power of two through 64")
+        if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
+            raise ValueError(f"admission capacity must be an integer in [1, {MAX_CONCURRENCY}]")
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
         return cls(zeros(1), torch.full((capacity,), -1, dtype=torch.int32, device=device),
@@ -525,11 +532,14 @@ class PreparedSampling:
         self._prepared = False
         self.broadcast = None
 
-    def prepare_broadcast(self, **kwargs):
-        from .collectives import PreparedBroadcast
+    @property
+    def broadcast_tensors(self):
+        return (self.sampled_tokens, self.sample_valid, self.maximum, self.probability_mass)
 
-        self.broadcast = PreparedBroadcast(
-            (self.sampled_tokens, self.sample_valid, self.maximum, self.probability_mass), **kwargs)
+    def attach_broadcast(self, broadcast):
+        """Attach a prepared cross-rank broadcast covering `broadcast_tensors`."""
+        self.broadcast = broadcast
+        return broadcast
 
     def prepare(self) -> None:
         """Compile and warm all operators before CUDA graph capture."""
@@ -586,12 +596,8 @@ class PreparedSampling:
             num_warps=4, enable_fp_fusion=False)
         torch.sum(probabilities, dim=-1, keepdim=True, out=scratch["probability_mass"])
         launch(self._normalize)
-        for row in range(self._rows):
-            sampled, valid = sample_probabilities(probabilities[row:row + 1],
-                seed=scratch["packed_seed"][row:row + 1], offset=scratch["packed_offset"][row:row + 1],
-                return_valid=True)
-            scratch["sampled_tokens"][row:row + 1].copy_(sampled)
-            scratch["sample_valid"][row:row + 1].copy_(valid)
+        sample_probabilities_out(probabilities, scratch["sampled_tokens"], scratch["sample_valid"],
+            seed=scratch["packed_seed"], offset=scratch["packed_offset"], row_independent_rng=True)
 
     def __call__(self) -> None:
         if not self._prepared:
@@ -803,7 +809,7 @@ class PreparedAdmission:
 
     def __init__(self, state: DeviceRequestState, buffers: AdmissionBuffers,
                  completion: CompletionOutputs, frame_index, submission_sequence, *, capacity: int = 4):
-        if capacity not in BATCH_CAPACITIES or capacity > state.capacity:
+        if type(capacity) is not int or not 1 <= capacity <= state.capacity:
             raise ValueError("admission graph capacity must fit request storage")
         device, vocab = state.generation.device, state.vocab_size
         if device.type != "cuda":

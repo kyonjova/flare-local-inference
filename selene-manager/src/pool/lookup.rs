@@ -123,7 +123,7 @@ impl Core {
     }
 
     fn answer_lookup(
-        &self,
+        &mut self,
         sid: u64,
         request: v2::LookupRequest,
     ) -> (v2::LookupStatus, Vec<v2::Candidate>) {
@@ -214,6 +214,29 @@ impl Core {
                 ) else {
                     continue;
                 };
+                let source_mp = match source {
+                    SourceId::Manager => false,
+                    SourceId::Instance(id) => self
+                        .instances
+                        .get(&id)
+                        .and_then(|inst| inst.current)
+                        .and_then(|src_sid| self.sessions.get(&src_sid))
+                        .is_some_and(|src| src.ranks.is_some()),
+                };
+                let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
+                if walk.nodes.iter().any(|n| {
+                    !flare_selene::shared::packed::permits_holding(
+                        packed_caps,
+                        n.packed,
+                        &n.required_profiles,
+                    )
+                }) {
+                    *self
+                        .counters
+                        .entry(("codec_incompatible_total", "action=\"lookup\"".into()))
+                        .or_default() += 1;
+                    continue;
+                }
                 if source == SourceId::Manager
                     && level == v2::Level::HostDram
                     && walk
@@ -395,6 +418,8 @@ mod tests {
             index.upsert(
                 SourceId::Manager,
                 Entry {
+                    packed: false,
+                    required_profiles: Default::default(),
                     key,
                     parent,
                     bucket: [9; 16],

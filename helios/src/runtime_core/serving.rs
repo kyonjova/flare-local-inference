@@ -46,6 +46,7 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut peer_copy_graphs = Vec::with_capacity(execution.graphs.len());
         let graphs = execution
             .graphs
             .iter()
@@ -55,6 +56,7 @@ impl NativeResources {
                     .iter()
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
+                peer_copy_graphs.push(self.graph_uses_copy_gate(index));
                 Ok(GraphDescriptor {
                     tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
                         buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
@@ -127,6 +129,46 @@ impl NativeResources {
                         "persistent worker stop flag offset must be 4-byte aligned and in bounds",
                     ));
                 }
+                let (metrics_allocation, metrics_offset, metrics_address, metrics_count) =
+                    match (worker.metrics.as_ref(), worker.metrics_count) {
+                        (None, 0) => (None, 0usize, 0usize, 0usize),
+                        (Some(_), 0) => {
+                            return Err(invalid(
+                                "persistent worker metrics reference requires a positive metrics_count",
+                            ));
+                        }
+                        (None, _) => {
+                            return Err(invalid(
+                                "persistent worker metrics_count requires a metrics reference",
+                            ));
+                        }
+                        (Some(metrics), count) => {
+                            let metrics_alloc = self.allocation(&metrics.allocation)?;
+                            let metrics_offset = size(metrics.offset)?;
+                            let count = count as usize;
+                            let metrics_bytes = count
+                                .checked_mul(std::mem::size_of::<u64>())
+                                .ok_or_else(|| {
+                                    invalid("persistent worker metrics size overflow")
+                                })?;
+                            if metrics_offset % std::mem::align_of::<u64>() != 0
+                                || metrics_offset
+                                    .checked_add(metrics_bytes)
+                                    .is_none_or(|end| end > metrics_alloc.nbytes)
+                            {
+                                return Err(invalid(
+                                    "persistent worker metrics offset must be 8-byte aligned and in bounds",
+                                ));
+                            }
+                            let address = metrics_alloc
+                                .address
+                                .checked_add(metrics_offset)
+                                .ok_or_else(|| {
+                                    invalid("persistent worker metrics address overflow")
+                                })?;
+                            (Some(metrics.allocation.clone()), metrics_offset, address, count)
+                        }
+                    };
                 Ok(PersistentWorkerDescriptor {
                     worker_sm_count: worker.worker_sm_count,
                     graph: worker.graph.clone(),
@@ -134,14 +176,33 @@ impl NativeResources {
                     stop_flag_allocation: stop_flag.allocation.clone(),
                     stop_flag_offset,
                     stop_flag_address: stop_alloc.address + stop_flag_offset,
+                    metrics_allocation,
+                    metrics_offset,
+                    metrics_address,
+                    metrics_count,
                     control: self.persistent_worker_control(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let async_transfer_channels = self.async_transfer_handles();
+        let async_transfers = (!async_transfer_channels.is_empty()).then(|| {
+            crate::execution::AsyncTransferHealth(std::sync::Arc::new(move || {
+                for channel in &async_transfer_channels {
+                    crate::async_transfer::validate_channel_health(
+                        channel.name(),
+                        channel.rank(),
+                        channel.state(),
+                        channel.fatal_error(),
+                    )?;
+                }
+                Ok(())
+            }))
+        });
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
             collectives: None,
+            async_transfers,
             engram: None,
             cache: self.cache.clone(),
             offload: None,
@@ -153,6 +214,7 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
+            peer_copy_graphs,
         };
         manifest.validate()?;
         Ok(manifest)

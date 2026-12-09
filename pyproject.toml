@@ -12,7 +12,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = []
 
 [project.scripts]
-ignition = "ignition.__main__:main"
+ignition-core = "ignition.__main__:main"
 
 [project.optional-dependencies]
 test = ["pytest>=9,<10", "tiktoken>=0.12,<1"]
@@ -44,13 +44,13 @@ explicit = true
 torch = { index = "pytorch-cu132" }
 torchvision = { index = "pytorch-cu132" }
 flare-heliopause = { path = "heliopause" }
-flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", branch = "main" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", rev = "de3a55e7a78a99c1a0b4d33f4242d22e884fbcca" }
 
 [tool.setuptools.packages.find]
 include = ["ignition*"]
 
 [tool.setuptools.package-data]
-"ignition.preparation" = ["ladders/*.json"]
+"ignition.preparation" = ["ladders/*.json", "kv_codec_gpu.cu"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

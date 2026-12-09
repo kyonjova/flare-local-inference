@@ -20,11 +20,18 @@ use std::sync::{Arc, Mutex};
 
 /// Registration precedes cache sizing; copying starts with the final cache geometry.
 struct Copier {
+    receive_profiles: Vec<[u8; 32]>,
     layout: Layout,
     transfers: Option<Box<dyn crate::PageCopier>>,
 }
 
 impl PageCopier for Copier {
+    fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+        if let Some(transfers) = &self.transfers {
+            return transfers.codec_receive_profiles();
+        }
+        self.receive_profiles.clone()
+    }
     fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -68,6 +75,7 @@ pub struct PreparedPool {
     pub records: Option<DeferredRecords>,
     pub identity: Identity,
     listener: Option<(std::net::TcpListener, [u8; 16])>,
+    peer_count: usize,
     layout: Layout,
     copier: Arc<Mutex<Copier>>,
 }
@@ -104,11 +112,16 @@ impl PoolBuilder<'_> {
             mut peers,
             disk,
         } = self;
+        let receive_profiles = crate::codec_copy::receive_profiles(geometry);
         let copier = Arc::new(Mutex::new(Copier {
+            receive_profiles,
             layout: Layout::new(geometry)?,
             transfers: None,
         }));
         let listener = peers.as_mut().and_then(|peers| peers.listener.take());
+        let peer_count = peers
+            .as_ref()
+            .map_or(0, |peers| peers.gpu_uuids.len().saturating_sub(1));
         let registrar: Arc<dyn HostRegistrar + Send + Sync> = Arc::new(PoolRegistrar(registrar));
         let devices = budget.devices.clone();
         let all_ranks = if let Some(peers) = &peers {
@@ -172,6 +185,7 @@ impl PoolBuilder<'_> {
             agent,
             records,
             listener,
+            peer_count,
             layout: copier.lock().unwrap().layout().clone(),
             copier: copier.clone(),
             identity,
@@ -248,6 +262,9 @@ impl PreparedPool {
     pub fn take_listener(&mut self) -> Option<(std::net::TcpListener, [u8; 16])> {
         self.listener.take()
     }
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peer_count
+    }
     pub fn approved(&self) -> bool {
         !self.registered_regions().is_empty()
     }
@@ -272,6 +289,7 @@ impl PreparedPool {
             self.identity,
             &self.layout,
         );
+        store.decode = self.copier.lock().unwrap().transfers.as_ref().and_then(|copier| copier.decode_counters());
         store.drain_on_shutdown = drain_on_shutdown;
         Ok(Box::new(store))
     }

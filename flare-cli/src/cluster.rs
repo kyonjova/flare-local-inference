@@ -100,6 +100,8 @@ fn connected(transport: &RoceTransport) -> String {
             Shape::Mesh => "peer",
             Shape::Ring => "neighbor (experimental CPU relay ring)",
             Shape::Chain => "neighbor (experimental CPU relay chain)",
+            Shape::HairpinRing => "peer (experimental hardware-hairpin ring)",
+            Shape::HairpinChain => "peer (experimental hardware-hairpin chain)",
         },
         match topology.links {
             Links::All => "",
@@ -110,8 +112,8 @@ fn connected(transport: &RoceTransport) -> String {
 }
 
 /// The transport shape a rank was started with and the links it may route over, as the ranks
-/// exchange them before planning routes: `mesh`, `ring` or `chain`, followed by ` switch-only`
-/// when direct cables are excluded.
+/// exchange them before planning routes: `mesh`, `ring`, `chain`, `hairpin-ring`, or
+/// `hairpin-chain`, followed by ` switch-only` when direct cables are excluded.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn shape_record(routing: Routing) -> Vec<u8> {
     let links = match routing.links {
@@ -152,6 +154,14 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         match self {
             Membership::Zero(peers) => rendezvous::agree_capacity(peers, local),
             Membership::Peer(stream) => rendezvous::propose_capacity(stream, local),
+        }
+    }
+
+    fn device_pools(&mut self, local: &[u64]) -> flare_helios::Result<Vec<u64>> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_device_pools(peers, local),
+            Membership::Peer(stream) => rendezvous::propose_device_pools(stream, local),
         }
     }
 
@@ -253,6 +263,8 @@ pub fn peer(
         let phase = progress.phase("Join host prefix stores", None);
         let records = flare_helios::offload::shard::join_peer(
             owner.offload(),
+            owner.gpu_codec_cubins().to_vec(),
+            owner.copy_gate(),
             &mut stream,
             cluster.rank,
             cluster.world,
@@ -307,6 +319,24 @@ mod pool_tests {
             assert_eq!(zero.join().unwrap(), peer_approved);
         }
     }
+
+    #[test]
+    fn device_pools_agreement_exchanges_cluster_minimum() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let zero = listener.accept().unwrap().0;
+        let zero_handle = std::thread::spawn(move || {
+            Membership::Zero(vec![RankStream::Tcp(zero)])
+                .device_pools(&[80 << 30, 16 << 30])
+                .unwrap()
+        });
+        let peer_agreed = Membership::Peer(RankStream::Tcp(peer))
+            .device_pools(&[64 << 30, 24 << 30])
+            .unwrap();
+        let expected = vec![64 << 30, 16 << 30];
+        assert_eq!(peer_agreed, expected);
+        assert_eq!(zero_handle.join().unwrap(), expected);
+    }
 }
 
 #[cfg(all(
@@ -329,6 +359,13 @@ mod routing_tests {
         };
         assert_eq!(shape_record(mesh), b"mesh");
         assert_eq!(shape_record(switched), b"mesh switch-only");
+        let hairpin = Routing {
+            shape: Shape::HairpinRing,
+            links: Links::All,
+        };
+        assert_eq!(shape_record(hairpin), b"hairpin-ring");
+        assert!(agree_shape(&vec![shape_record(hairpin); 4], hairpin).is_ok());
+        assert!(agree_shape(&[shape_record(hairpin), shape_record(mesh)], hairpin).is_err());
         assert!(agree_shape(&vec![shape_record(switched); 2], switched).is_ok());
         let error = agree_shape(&[shape_record(mesh), shape_record(switched)], mesh)
             .unwrap_err()

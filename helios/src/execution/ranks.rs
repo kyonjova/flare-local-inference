@@ -9,42 +9,46 @@
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, TensorParallelExecutor, Upload,
 };
-use crate::{Result, Shutdown, cache::Fence};
+use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
 pub enum RankPeers {
     Processes(Vec<RankStream>),
     Threads(Vec<ExecutionManifest>),
 }
 
-pub(crate) enum RankExecutor {
+enum RankExecutorInner {
     Threaded(Box<super::threaded::ThreadedExecutor>),
     Local(Box<GraphExecutor>),
     Parallel(Box<TensorParallelExecutor>),
 }
 
-impl RankExecutor {
-    /// # Safety
-    /// Prepared graphs, contexts, buffers, and b12x IPC allocations must remain
-    /// retained until coordinated drain. Peer sockets identify ranks 1..world.
-    pub(crate) unsafe fn new(
-        manifest: ExecutionManifest,
-        peers: Option<RankPeers>,
-    ) -> Result<Self> {
-        match peers {
-            Some(RankPeers::Threads(ranks)) => {
-                unsafe { super::threaded::ThreadedExecutor::new(manifest, ranks) }
-                    .map(|executor| Self::Threaded(Box::new(executor)))
+impl RankExecutorInner {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        match self {
+            Self::Local(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
             }
-            Some(RankPeers::Processes(peers)) => {
-                unsafe { TensorParallelExecutor::new(manifest, peers) }
-                    .map(|executor| Self::Parallel(Box::new(executor)))
+            // Multi-process / cross-node socket ranks (`RankPeers::Processes`) retain the
+            // single-flag wire protocol and conservatively drain the queue before any
+            // `blocks_following` step.
+            Self::Parallel(executor) => {
+                executor.submit(graph, uploads, requires_empty_queue || blocks_following)
             }
-            None => unsafe { GraphExecutor::new(manifest) }
-                .map(|executor| Self::Local(Box::new(executor))),
+            Self::Threaded(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
         }
     }
 
-    pub(crate) fn submit(
+    #[allow(dead_code)]
+    fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
@@ -57,7 +61,7 @@ impl RankExecutor {
         }
     }
 
-    pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         match self {
             Self::Local(executor) => executor.poll(),
             Self::Parallel(executor) => executor.poll(),
@@ -65,8 +69,7 @@ impl RankExecutor {
         }
     }
 
-    /// Wait briefly for this rank's running frame; false when the caller should keep polling.
-    pub(crate) fn park(&self) -> bool {
+    fn park(&self) -> bool {
         match self {
             Self::Local(executor) => executor.park(),
             Self::Parallel(executor) => executor.park(),
@@ -74,7 +77,7 @@ impl RankExecutor {
         }
     }
 
-    pub(crate) fn outstanding(&self) -> usize {
+    fn outstanding(&self) -> usize {
         match self {
             Self::Local(executor) => executor.outstanding(),
             Self::Parallel(executor) => executor.outstanding(),
@@ -83,7 +86,7 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn manifest(&self) -> &ExecutionManifest {
+    fn manifest(&self) -> &ExecutionManifest {
         match self {
             Self::Local(executor) => executor.manifest(),
             Self::Parallel(executor) => executor.manifest(),
@@ -92,16 +95,22 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn can_submit(&self, grammar: bool) -> bool {
+    fn can_submit_step(&self, graph: usize, requires_empty_queue: bool, blocks_following: bool) -> bool {
         match self {
-            Self::Local(executor) => executor.can_submit(grammar),
-            Self::Parallel(executor) => executor.can_submit(grammar),
-            Self::Threaded(executor) => executor.can_submit(grammar),
+            Self::Local(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+            Self::Parallel(executor) => {
+                executor.can_submit(requires_empty_queue || blocks_following)
+            }
+            Self::Threaded(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
         }
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn next_fence(&self) -> Result<Fence> {
+    fn next_fence(&self) -> Result<Fence> {
         match self {
             Self::Local(executor) => executor.next_fence(),
             Self::Parallel(executor) => executor.next_fence(),
@@ -109,11 +118,203 @@ impl RankExecutor {
         }
     }
 
-    pub(crate) fn close(&mut self) -> Shutdown {
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.is_poisoned(),
+            Self::Parallel(executor) => executor.is_poisoned(),
+            Self::Threaded(executor) => executor.is_poisoned(),
+        }
+    }
+
+    fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
             Self::Parallel(executor) => executor.close(),
             Self::Threaded(executor) => executor.close(),
         }
+    }
+}
+
+pub(crate) struct RankExecutor {
+    inner: RankExecutorInner,
+    leases: PeerGraphLeases,
+}
+
+fn merge_peer_copy_graphs(manifest: &ExecutionManifest, peers: Option<&RankPeers>) -> Vec<bool> {
+    let mut merged = manifest.peer_copy_graphs.clone();
+    if let Some(RankPeers::Threads(ranks)) = peers {
+        for peer in ranks {
+            if peer.peer_copy_graphs.len() > merged.len() {
+                merged.resize(peer.peer_copy_graphs.len(), false);
+            }
+            for (dst, &src) in merged.iter_mut().zip(&peer.peer_copy_graphs) {
+                *dst |= src;
+            }
+        }
+    }
+    merged
+}
+
+impl RankExecutor {
+    /// # Safety
+    /// Prepared graphs, contexts, buffers, and b12x IPC allocations must remain
+    /// retained until coordinated drain. Peer sockets identify ranks 1..world.
+    pub(crate) unsafe fn new(
+        manifest: ExecutionManifest,
+        peers: Option<RankPeers>,
+    ) -> Result<Self> {
+        let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        let peer_copy_graphs = merge_peer_copy_graphs(&manifest, peers.as_ref());
+        let inner = match peers {
+            Some(RankPeers::Threads(ranks)) => {
+                unsafe { super::threaded::ThreadedExecutor::new(manifest, ranks) }
+                    .map(|executor| RankExecutorInner::Threaded(Box::new(executor)))?
+            }
+            Some(RankPeers::Processes(peers)) => {
+                unsafe { TensorParallelExecutor::new(manifest, peers) }
+                    .map(|executor| RankExecutorInner::Parallel(Box::new(executor)))?
+            }
+            None => unsafe { GraphExecutor::new(manifest) }
+                .map(|executor| RankExecutorInner::Local(Box::new(executor)))?,
+        };
+        Ok(Self {
+            inner,
+            leases: PeerGraphLeases::new(copy_gate, peer_copy_graphs),
+        })
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| inner.is_poisoned(),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit(graph, uploads, grammar),
+            |inner| inner.is_poisoned(),
+        )
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        match self.inner.poll() {
+            Ok(completion) => {
+                if let Some(ref frame) = completion {
+                    self.leases.release_through(frame.fence);
+                }
+                Ok(completion)
+            }
+            Err(error) => {
+                if self.inner.is_poisoned() && !self.leases.is_empty() {
+                    self.leases.poison(error.to_string());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Wait briefly for this rank's running frame; false when the caller should keep polling.
+    pub(crate) fn park(&self) -> bool {
+        self.inner.park()
+    }
+
+    pub(crate) fn outstanding(&self) -> usize {
+        self.inner.outstanding()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn manifest(&self) -> &ExecutionManifest {
+        self.inner.manifest()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        !self.leases.should_drain_for_offload()
+            && self
+                .inner
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn next_fence(&self) -> Result<Fence> {
+        self.inner.next_fence()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn has_copy_gate(&self) -> bool {
+        self.leases.has_gate()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_offload_background_urgent(&self, urgent: bool) {
+        self.leases.set_background_urgent(urgent);
+    }
+
+    pub(crate) fn close(&mut self) -> Shutdown {
+        let shutdown = self.inner.close();
+        self.leases.finish_shutdown(&shutdown);
+        shutdown
+    }
+}
+
+impl Drop for RankExecutor {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::tests::manifest;
+
+    #[test]
+    fn merge_peer_copy_graphs_unions_asymmetric_local_ranks() {
+        let mut root = manifest();
+        root.peer_copy_graphs = vec![false, true];
+        let mut peer = manifest();
+        peer.peer_copy_graphs = vec![true, false, true];
+        let peers = RankPeers::Threads(vec![peer]);
+
+        let merged = merge_peer_copy_graphs(&root, Some(&peers));
+        assert_eq!(merged, vec![true, true, true]);
+    }
+
+    #[test]
+    fn manifest_rejects_mismatched_peer_copy_graphs_length() {
+        let mut bad = manifest();
+        bad.peer_copy_graphs = vec![true, false];
+        let err = bad
+            .validate()
+            .expect_err("mismatched peer_copy_graphs length must fail validation");
+        assert!(
+            err.to_string().contains("peer_copy_graphs"),
+            "unexpected validation error: {err}"
+        );
     }
 }

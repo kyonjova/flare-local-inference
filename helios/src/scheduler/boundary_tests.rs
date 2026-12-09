@@ -68,11 +68,12 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
-    s.measured_graph_durations(&super::tests::duration_graphs(4))
-        .unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    super::tests::permissive_checkpoint_costs(&mut s, 4, None);
     if mtp {
         s.enable_speculation(&[1, 2, 4, 8]).unwrap();
     }
@@ -85,9 +86,9 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         conditioning: vec![],
         max_new_tokens: output,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     }
 }
 fn run_step(s: &mut RequestScheduler) -> ScheduledPlan {
@@ -178,6 +179,7 @@ fn measured_work_can_fund_more_than_eight_checkpoint_cuts() {
     let mut s = RequestScheduler::new([9; 32], SchedulerLimits {
         max_active: 32, request_slots: 32, ..template.limits
     }, template.capabilities.clone()).unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
     linear_checkpoint_costs(&mut s, 0.05);
     let mut request = spec(None, 2048, 3);
     request.message_boundaries = (128..2048).step_by(128).collect();
@@ -426,6 +428,8 @@ fn exact_system_prompt_terminal_endpoints_and_partial_restore_pages() {
         for system in [1, 2, 3, 10, 15, 63, 64, 65, 66, 67, 127, 255, 256, 257, 511] {
             for mtp in [false, true] {
                 let mut s = scheduler_with_concurrency(8, mtp, page_tokens, 2);
+                s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+                    .unwrap();
                 let prompt = system + 67;
                 let h = s.admit(spec(Some(system), prompt, 3)).unwrap();
                 stop_at_capture(&mut s, h, system as u64);
@@ -556,6 +560,8 @@ fn boundary_snapshots_are_optional_and_cancel_behind_fence() {
 #[test]
 fn duplicate_boundary_publication_does_not_remap_live_partial_pages() {
     let mut s = scheduler_with_concurrency(6, false, 64, 2);
+    s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+        .unwrap();
     let a = s.admit(spec(Some(10), 70, 2)).unwrap();
     let b = s.admit(spec(Some(10), 70, 2)).unwrap();
     stop_at_capture(&mut s, a, 10);
@@ -626,7 +632,7 @@ fn runtime_concurrency_and_loaded_width_assign_fixed_execution_rows() {
             )
             .unwrap();
             s.enable_speculation(&[1, 2, 3, 4, 5, 6]).unwrap();
-            let shapes: Vec<_> = crate::execution::BATCH_CAPACITIES
+            let shapes: Vec<_> = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64]
                 .into_iter()
                 .filter(|batch| *batch <= active.next_power_of_two())
                 .flat_map(|batch| (1..=width).map(move |width| (batch, width)))

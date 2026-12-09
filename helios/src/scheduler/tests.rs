@@ -72,7 +72,11 @@ fn admission_and_completion_cover_configured_concurrency() {
         let step = scheduler.plan().unwrap();
         assert_eq!(step.kind, GraphKind::Init);
         assert_eq!(step.lanes.len(), active);
-        assert_eq!(step.batch_capacity, active.next_power_of_two());
+        let expected_batch = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64]
+            .into_iter()
+            .find(|&batch| batch >= active)
+            .unwrap();
+        assert_eq!(step.batch_capacity, expected_batch);
         scheduler.commit(&step, Fence(1)).unwrap();
         let mut records = vec![CompletionRecord::default(); active.next_power_of_two()];
         for handle in &handles {
@@ -103,10 +107,13 @@ fn admission_and_completion_cover_configured_concurrency() {
 
 #[test]
 fn verification_catalog_covers_all_prepared_concurrencies_through_64() {
-    let catalog = speculation::graph_catalog(&[1, 2, 3, 4], None, 64);
-    assert!(catalog.iter().all(|widths| widths == &[1, 2, 3, 4]));
-    let fixed = speculation::graph_catalog(&[1, 2, 3, 4], Some(4), 64);
-    assert!(fixed.iter().all(|widths| widths == &[4]));
+    let batches = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
+    let catalog = speculation::graph_catalog(&batches, &[1, 2, 3, 4], None, 64);
+    assert_eq!(catalog.len(), batches.len());
+    assert!(catalog.iter().all(|(_, widths)| widths == &[1, 2, 3, 4]));
+    let fixed = speculation::graph_catalog(&batches, &[1, 2, 3, 4], Some(4), 64);
+    assert_eq!(fixed.len(), batches.len());
+    assert!(fixed.iter().all(|(_, widths)| widths == &[4]));
 }
 
 pub(super) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
@@ -139,6 +146,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -148,10 +156,39 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
     scheduler
 }
 pub(crate) fn duration_graphs(active: usize) -> Vec<crate::execution::GraphDescriptor> {
+    duration_graphs_for_batches(active, &[1, 2, 4, 6, 8, 12, 16, 24, 32, 64])
+}
+
+pub(super) const STANDARD_PREFILL_CAPACITIES: &[usize] = &[64, 128, 256, 512];
+
+pub(super) fn permissive_checkpoint_costs(
+    scheduler: &mut RequestScheduler,
+    active: usize,
+    prefill_capacities: Option<&[usize]>,
+) {
+    if let Some(capacities) = prefill_capacities {
+        scheduler.prefill_graphs(capacities).unwrap();
+    }
+    let mut graphs = duration_graphs(active);
+    for g in &mut graphs {
+        if g.kind == GraphKind::Prefill {
+            g.estimated_duration_ns = 100_000 + g.token_capacity as u64;
+        }
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::execution::GraphDescriptor> {
     let mut graphs = Vec::new();
-    for batch in crate::execution::BATCH_CAPACITIES
-        .into_iter()
-        .filter(|b| *b <= active.next_power_of_two())
+    for &batch in batches
+        .iter()
+        .filter(|&&b| b <= active.next_power_of_two())
     {
         for kind in [
             GraphKind::Init,
@@ -214,9 +251,9 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         conditioning: vec![],
         max_new_tokens: max_new,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     }
 }
 fn records(
@@ -499,7 +536,7 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
         )
         .unwrap();
     let step = scheduler.plan().unwrap();
-    assert_eq!((step.token_capacity, step.lanes[0].tokens), (128, 17));
+    assert_eq!((step.token_capacity, step.lanes[0].tokens), (256, 17));
     scheduler.commit(&step, Fence(3)).unwrap();
     assert_eq!(scheduler.request(handle).unwrap().pages().count(), 9);
     scheduler
@@ -543,7 +580,7 @@ fn prefill_uses_only_declared_capacities() {
 #[test]
 fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents() {
     for (chunk_size, tail, tail_capacity) in
-        [(4096, 17, 128), (3072, 2050, 2560), (8192, 513, 1024)]
+        [(4096, 17, 256), (3072, 2050, 2560), (8192, 513, 1024)]
     {
         let mut scheduler = RequestScheduler::new(
             [9; 32],
@@ -570,6 +607,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -650,6 +688,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         );
         assert!(matches!(
@@ -1913,7 +1952,7 @@ fn speculative_bad_vector_is_transactional_and_cancel_waits_for_round_fence() {
     assert_eq!(next.generation, h.generation + 1);
 }
 #[test]
-fn fixed_graph_masks_grammar_and_host_stops_to_one_token() {
+fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
     for grammar in [false, true] {
         let (mut s, h) = speculative_scheduler(65, 32);
         let mut graphs = duration_graphs(1);
@@ -1921,13 +1960,12 @@ fn fixed_graph_masks_grammar_and_host_stops_to_one_token() {
         s.costs = measured_costs(&graphs);
         s.speculative_fixed_width = Some(8);
         s.request_mut(h).unwrap().grammar_constrained = grammar;
-        s.request_mut(h).unwrap().host_stops = !grammar;
         let step = s.plan().unwrap();
         assert_eq!(step.token_capacity, 8);
-        assert_eq!(step.lanes[0].tokens, 1);
-        assert!(step.requires_feedback);
+        assert_eq!(step.lanes[0].tokens, if grammar { 1 } else { 8 });
+        assert_eq!(step.requires_feedback, grammar);
         s.commit(&step, Fence(4)).unwrap();
-        assert!(s.plan().is_none());
+        assert_eq!(s.plan().is_some(), !grammar);
         s.complete(
             Fence(4),
             &bounded_vector_records(h, 4, 66, 2, &[10], 8, 1, step.lanes[0].tokens),
@@ -1943,51 +1981,6 @@ fn speculative_width_catalog_is_validated() {
     for bad in [vec![2], vec![0, 1], vec![1, 1], vec![1, 4, 2]] {
         assert!(validate_widths(&bad).is_err());
     }
-}
-
-#[test]
-fn shared_drafts_learn_committed_outputs_without_prompt_backfill_or_slot_joining() {
-    let mut s = scheduler(1, 64, 4);
-    s.enable_history_drafts().unwrap();
-    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let h = s.admit(spec(65, 32)).unwrap();
-    assert_eq!(s.history_proposal(&[0, 1, 2, 3], 7).1, 0);
-    init(&mut s, 1);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 65, 1, 10, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 3);
-    let step = s.plan().unwrap();
-    assert_eq!(step.kind, GraphKind::Speculative);
-    s.commit(&step, Fence(4)).unwrap();
-    let mut completion = vector_records(h, 4, 70, 6, &[11, 12, 13, 90, 91], 8, 1);
-    completion[0].vector.as_mut().unwrap().accepted_drafts = 4;
-    let mut invalid = completion.clone();
-    invalid[0].generation += 1;
-    assert!(s.complete(Fence(4), &invalid, Default::default()).is_err());
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7).1, 0);
-    s.complete(Fence(4), &completion, Default::default()).unwrap();
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7), (vec![90, 91, -1, -1, -1, -1, -1], 2));
-    assert_eq!(s.history_proposal(&[0, 1, 2, 3], 7).1, 0);
-    assert_eq!(s.history_proposal(&[12, 13, 90, 91], 7).1, 0);
-    s.cancel(h).unwrap();
-    let next = s.admit(spec(66, 16)).unwrap();
-    assert_eq!(next.slot, h.slot);
-    assert_ne!(next.generation, h.generation);
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7).0[0], 90);
-    init(&mut s, 5);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(6)).unwrap();
-    s.complete(Fence(6), &records(next, 6, 66, 1, 92, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 7);
-    assert_eq!(s.history_proposal(&[12, 13, 90, 91], 7).1, 0);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(8)).unwrap();
-    let mut failed = vector_records(next, 8, 66, 1, &[], 8, 3);
-    failed[0].error_code = 1;
-    s.complete(Fence(8), &failed, Default::default()).unwrap();
-    assert_eq!(s.history_proposal(&[1, 2, 3, 4], 7).1, 0);
 }
 
 #[test]
@@ -2150,27 +2143,32 @@ fn loaded_catalog_cannot_change_under_a_plan() {
 }
 
 #[test]
-fn acceptance_keeps_request_program_and_censored_prefixes_separate() {
-    use speculation::{AcceptanceProfile, ProposalSource::{Copy, Mtp}};
+fn acceptance_keeps_request_and_censored_prefixes_separate() {
+    use speculation::AcceptanceProfile;
     let mut a = AcceptanceProfile::default();
     let b = AcceptanceProfile::default();
-    a.observe(Mtp, 2, 5, 2, false, None);
-    assert!(a.prefix_probability(Mtp, 0).unwrap() > 0.5);
-    assert!(a.prefix_probability(Mtp, 1).unwrap() > 0.25);
-    assert_eq!(a.prefix_probability(Copy, 0), Some(0.5));
-    assert_eq!(a.prefix_probability(Mtp, 2), Some(0.125));
-    a.observe(Copy, 2, 5, 2, true, None);
-    assert!(a.prefix_probability(Copy, 2).unwrap() < 0.125);
-    assert_eq!(a.prefix_probability(Mtp, 2), Some(0.125));
-    assert!(a.prefix_probability(Copy, 3).unwrap() < 0.0625);
-    assert_eq!(b.prefix_probability(Mtp, 0), Some(0.5));
-    assert_eq!(b.expected_tokens(Mtp, 0), 0.0);
-    assert_eq!(b.expected_tokens(Mtp, 3), 1.75);
+    a.observe(2, 5, 2, false, None);
+    let p0 = a.prefix_probability(0).unwrap();
+    let p1 = a.prefix_probability(1).unwrap();
+    let p2 = a.prefix_probability(2).unwrap();
+    assert!(p0 > 0.5);
+    assert!(p1 > 0.25);
+    // Censored depth 2 keeps its 0.5 conditional prior, so S_2 = S_1 * 0.5.
+    assert!((p2 - p1 * 0.5).abs() < 1e-12);
+    a.observe(2, 5, 2, true, None);
+    let p1_after = a.prefix_probability(1).unwrap();
+    let p2_after = a.prefix_probability(2).unwrap();
+    let p3_after = a.prefix_probability(3).unwrap();
+    // Rejected depth 2 lowers conditional step 2 below 0.5; unobserved depth 3 stays S_2 * 0.5.
+    assert!(p2_after < p1_after * 0.5);
+    assert!((p3_after - p2_after * 0.5).abs() < 1e-12);
+    assert_eq!(b.prefix_probability(0), Some(0.5));
+    assert_eq!(b.expected_tokens(0), 0.0);
+    assert_eq!(b.expected_tokens(3), 1.75);
 }
 
 #[test]
 fn offered_prefix_cannot_exceed_the_reserved_logical_lane() {
-    use speculation::ProposalSource::Mtp;
     for remaining in [1, 2] {
         let (mut s, h) = speculative_scheduler(65, remaining + 1);
         let mut graphs = duration_graphs(1);
@@ -2201,17 +2199,19 @@ fn offered_prefix_cannot_exceed_the_reserved_logical_lane() {
         let profile = s.request(h).unwrap().acceptance();
         if remaining == 1 {
             assert_eq!(profile.rounds(), 0);
-            assert_eq!(profile.prefix_probability(Mtp, 0), Some(0.5));
+            assert_eq!(profile.prefix_probability(0), Some(0.5));
         } else {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(Mtp, 1), Some(0.25));
+            let p0 = profile.prefix_probability(0).unwrap();
+            let p1 = profile.prefix_probability(1).unwrap();
+            assert!(p0 > 0.5);
+            // Unoffered depth 1 retains its 0.5 conditional prior relative to depth 0.
+            assert!((p1 - p0 * 0.5).abs() < 1e-12);
         }
     }
 }
 
 #[test]
 fn completion_learns_only_proven_acceptance_and_is_transactional() {
-    use speculation::ProposalSource::Mtp;
     for (accepted, status) in [(1, 2), (0, 2), (0, 1)] {
         let (mut s, h) = speculative_scheduler(65, 8);
         let plan = s.plan().unwrap();
@@ -2227,11 +2227,14 @@ fn completion_learns_only_proven_acceptance_and_is_transactional() {
         let profile = s.request(h).unwrap().acceptance();
         assert_eq!(profile.rounds(), 1);
         if accepted == 1 {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(Mtp, 1), Some(0.25));
+            let p0 = profile.prefix_probability(0).unwrap();
+            let p1 = profile.prefix_probability(1).unwrap();
+            assert!(p0 > 0.5);
+            // Censored depth 1 retains its 0.5 conditional prior relative to depth 0.
+            assert!((p1 - p0 * 0.5).abs() < 1e-12);
         } else {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() < 0.5);
-            assert!(profile.prefix_probability(Mtp, 1).unwrap() < 0.25);
+            assert!(profile.prefix_probability(0).unwrap() < 0.5);
+            assert!(profile.prefix_probability(1).unwrap() < 0.25);
         }
     }
 }
@@ -2389,145 +2392,8 @@ fn fixed_and_adaptive_widths_are_independent_of_batch_capacity() {
     }
 }
 
-fn copied(consumed: u64, count: usize, grammar: bool) -> speculation::CopyProposal {
-    let mut tokens = vec![-1; 15];
-    for (index, token) in tokens[..count].iter_mut().enumerate() {
-        *token = index as i64 + 10;
-    }
-    speculation::CopyProposal {
-        consumed,
-        tokens,
-        count,
-        grammar_masks: if grammar {
-            vec![-1; (count + 1) * 248320usize.div_ceil(32)]
-        } else {
-            vec![]
-        },
-    }
-}
-
 #[test]
-fn fixed_copy_graph_masks_each_available_chain_independently() {
-    for (available, grammar, expected) in
-        [(0, false, 1), (2, false, 3), (7, false, 8), (2, true, 3)]
-    {
-        let mut s = scheduler(2, 32, 4);
-        s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-        s.proposal_source(speculation::ProposalSource::Copy)
-            .unwrap();
-        s.fixed_speculative_width(Some(8)).unwrap();
-        let mut request = spec(65, 32);
-        request.grammar_constrained = grammar;
-        let a = s.admit(request).unwrap();
-        let b = s.admit(spec(65, 32)).unwrap();
-        init(&mut s, 1);
-        for (i, h) in [a, b].into_iter().enumerate() {
-            let step = s.plan().unwrap();
-            s.commit(&step, Fence(2 + 2 * i as u64)).unwrap();
-            s.complete(
-                Fence(2 + 2 * i as u64),
-                &records(h, 2 + 2 * i as u64, 65, 1, 9, 1),
-                Default::default(),
-            )
-            .unwrap();
-            retain_prompt(&mut s, 3 + 2 * i as u64);
-        }
-        s.set_copy_proposal(a, copied(65, available, grammar))
-            .unwrap();
-        s.set_copy_proposal(b, copied(65, 7, false)).unwrap();
-        let step = s.plan().unwrap();
-        assert_eq!((step.batch_capacity, step.token_capacity), (2, 8));
-        assert_eq!(step.lanes[0].tokens, expected);
-        assert_eq!(step.lanes[1].tokens, 8);
-        assert!(step.requires_feedback);
-        s.commit(&step, Fence(6)).unwrap();
-        assert!(s.plan().is_none());
-        let mut complete = bounded_vector_records(a, 6, 66, 2, &[40], 8, 1, step.lanes[0].tokens);
-        let other = vector_records(b, 6, 66, 2, &[41], 8, 1);
-        complete[b.slot as usize] = other[b.slot as usize].clone();
-        for h in [a, b] {
-            complete[h.slot as usize]
-                .vector
-                .as_mut()
-                .unwrap()
-                .draft_cache_consumed = -1;
-        }
-        let events = s.complete(Fence(6), &complete, Default::default()).unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(s.request(a).unwrap().copy_proposal().is_none());
-        assert_eq!(s.plan().unwrap().token_capacity, 8);
-        assert_eq!(s.plan().unwrap().lanes[0].tokens, 1);
-        assert!(s.set_copy_proposal(a, copied(65, 7, grammar)).is_err());
-        s.cancel(a).unwrap();
-        s.cancel(b).unwrap();
-        assert_eq!((s.free_page_count(), s.free_snapshot_count()), (31, 3));
-    }
-}
-
-#[test]
-fn copy_source_rounds_leave_the_mtp_population_alone() {
-    let mut s = scheduler(1, 32, 4);
-    s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    s.proposal_source(speculation::ProposalSource::Copy).unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let geometric = s.forecasts.population.clone();
-    let h = s.admit(spec(65, 32)).unwrap();
-    init(&mut s, 1);
-    let prefill = s.plan().unwrap();
-    s.commit(&prefill, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 65, 1, 9, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 3);
-    s.set_copy_proposal(h, copied(65, 3, false)).unwrap();
-    let step = s.plan().unwrap();
-    assert_eq!(step.lanes[0].tokens, 4);
-    s.commit(&step, Fence(4)).unwrap();
-    let mut complete = bounded_vector_records(h, 4, 66, 2, &[40], 8, 1, 4);
-    complete[h.slot as usize].vector.as_mut().unwrap().draft_cache_consumed = -1;
-    s.complete(Fence(4), &complete, Default::default()).unwrap();
-    // The request's own copy estimates saw the round; the population did not move.
-    assert_eq!(s.request(h).unwrap().acceptance.rounds(), 1);
-    assert_eq!(s.forecasts.population, geometric);
-    s.cancel(h).unwrap();
-    let next = s.admit(spec(65, 32)).unwrap();
-    for depth in 0..15 {
-        assert_eq!(s.request(next).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Mtp, depth),
-            Some(f64::from(geometric[depth])));
-    }
-}
-
-#[test]
-fn copy_source_uses_no_draft_page_and_fixed_graph_masks_host_stops() {
-    let mut s = scheduler(1, 2, 2);
-    s.limits.max_sequence_tokens = 128;
-    s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    s.proposal_source(speculation::ProposalSource::Copy)
-        .unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let mut request = spec(64, 64);
-    request.host_stops = true;
-    let h = s.admit(request).unwrap();
-    init(&mut s, 1);
-    let prefill = s.plan().unwrap();
-    s.commit(&prefill, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 64, 1, 9, 1), Default::default())
-        .unwrap();
-    retain_prompt(&mut s, 3);
-    assert_eq!(s.request(h).unwrap().pages().count(), 1);
-    assert!(s.set_copy_proposal(h, copied(64, 1, false)).is_err());
-    s.set_copy_proposal(h, copied(64, 0, false)).unwrap();
-    assert_eq!(s.plan().unwrap().token_capacity, 8);
-    assert_eq!(s.plan().unwrap().lanes[0].tokens, 1);
-    s.cancel(h).unwrap();
-    assert_eq!(s.free_page_count(), 1);
-    // MTP requires a private draft page in addition to these two target pages.
-    let mut mtp = scheduler(1, 2, 2);
-    mtp.limits.max_sequence_tokens = 128;
-    mtp.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    assert!(mtp.admit(spec(64, 64)).is_err());
-}
-
-#[test]
-fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validation() {
+fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
     let capabilities = SchedulerCapabilities {
             completion_token_capacity: 16,        vocabulary: 32,
         page_tokens: 64,
@@ -2542,6 +2408,7 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
         completion_inputs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
+        core_parameters: vec![],
     };
     let limits = SchedulerLimits {
         request_slots: 1,
@@ -2561,9 +2428,9 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
             conditioning: vec![],
             max_new_tokens: 8,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -2589,15 +2456,6 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
     )
     .unwrap();
     retain_prompt(&mut s, 4);
-    let mut proposal = speculation::CopyProposal {
-        consumed: 4,
-        tokens: vec![32, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-        count: 1,
-        grammar_masks: vec![],
-    };
-    assert!(s.set_copy_proposal(handle, proposal.clone()).is_err());
-    proposal.tokens[0] = 31;
-    s.set_copy_proposal(handle, proposal).unwrap();
     for bad in [
         SchedulerCapabilities {
             completion_token_capacity: 16,
@@ -2610,6 +2468,21 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            ..capabilities.clone()
+        },
+        SchedulerCapabilities {
+            core_parameters: vec![
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+            ],
             ..capabilities
         },
     ] {
@@ -2668,16 +2541,14 @@ fn scheduler_uses_only_loaded_verification_shapes() {
 fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
-    assert_eq!(capacities(1000), [128, 256, 512, 1000]);
+    assert_eq!(capacities(1000), [256, 512, 1000]);
     assert_eq!(
         capacities(4096),
-        [128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
+        [256, 512, 1024, 2048, 3072, 4096]
     );
     assert_eq!(
         capacities(8192),
-        [
-            128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192
-        ]
+        [256, 512, 1024, 2048, 4096, 6144, 8192]
     );
 }
 
@@ -2840,6 +2711,7 @@ fn inbound_request_waits_unscheduled_then_restores_like_a_gpu_prefix_hit() {
             chain_pages: ticket.pages.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     assert!(scheduler.take_publications().is_empty());
@@ -3035,6 +2907,7 @@ fn inbound_restore_above_a_resident_checkpoint_pins_the_ancestor_until_completio
             chain_pages: chain.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     init(&mut scheduler, 4);
@@ -3380,6 +3253,270 @@ fn cancelled_inbound_waiter_leaves_ticket_resources_until_finish_inbound() {
     assert_eq!(scheduler.stats().cached_checkpoints, 0);
 }
 
+fn publish_distinct_prompt(
+    scheduler: &mut RequestScheduler,
+    offset: u32,
+    fence: u64,
+) -> CheckpointId {
+    let mut request = spec(64, 1);
+    request.prompt = (offset..offset + 64).collect();
+    let handle = scheduler.admit(request).unwrap();
+    init(scheduler, fence);
+    let step = scheduler.plan().unwrap();
+    scheduler.commit(&step, Fence(fence + 1)).unwrap();
+    scheduler
+        .complete(
+            Fence(fence + 1),
+            &records(handle, fence + 1, 64, 1, 88, 2),
+            Default::default(),
+        )
+        .unwrap();
+    freeze(scheduler, handle, fence + 2);
+    scheduler.finish(handle).unwrap().unwrap()
+}
+
+#[test]
+fn finish_inbound_fresh_admission_protects_restored_checkpoint_over_cold_scan() {
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let admitted = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = admitted.ticket.unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler.request(admitted.handle).unwrap().prefix().unwrap();
+    // Cancel before inference so `retire` unpins `restored` without refreshing recency.
+    scheduler.cancel(admitted.handle).unwrap();
+
+    // A newer un-reused cold scan finishes at a higher epoch but remains probationary.
+    let scan = publish_distinct_prompt(&mut scheduler, 1000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, scan);
+    assert!(scheduler.cache().checkpoint(restored).is_ok());
+}
+
+#[test]
+fn finish_inbound_preempted_and_cancelled_tickets_remain_probationary() {
+    // 1. All waiters cancelled before transfer completion -> plain touch (probationary).
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let admitted = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = admitted.ticket.unwrap();
+    scheduler.cancel(admitted.handle).unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler.take_publications()[0].id;
+    let scan = publish_distinct_prompt(&mut scheduler, 1000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 2. Preempted re-admission carrying prior CheckpointAccounting -> plain touch (probationary).
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    let readmitted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    let ticket = readmitted.ticket.unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler
+        .request(readmitted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    scheduler.cancel(readmitted.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 2000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+}
+
+#[test]
+fn finish_inbound_cancelling_fresh_waiter_leaves_preempted_waiter_probationary() {
+    let mut scheduler = host_scheduler(3, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+
+    let fresh = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = fresh.ticket.unwrap();
+
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    assert_eq!(key, ticket.key);
+    let preempted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    assert!(preempted.ticket.is_none());
+
+    // Cancel the fresh waiter before transfer completion; only the preempted waiter remains.
+    scheduler.cancel(fresh.handle).unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler
+        .request(preempted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    scheduler.cancel(preempted.handle).unwrap();
+
+    let scan = publish_distinct_prompt(&mut scheduler, 3000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+}
+
+#[test]
+fn finish_inbound_existing_checkpoint_requires_live_fresh_waiter_for_promotion() {
+    // 1. Waiterless restore matching an existing probationary checkpoint refreshes recency only.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let waiterless = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = waiterless.ticket.unwrap();
+    scheduler.cancel(waiterless.handle).unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(scheduler.stats().cached_checkpoints, 1);
+    let scan = publish_distinct_prompt(&mut scheduler, 4000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, existing);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 2. Preempted-only restore matching an existing probationary checkpoint refreshes recency only.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    let preempted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    let ticket = preempted.ticket.unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler.request(preempted.handle).unwrap().prefix(),
+        Some(existing)
+    );
+    scheduler.cancel(preempted.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 5000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, existing);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 3. Live fresh waiter matching an existing probationary checkpoint promotes it.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let fresh = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = fresh.ticket.unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler.request(fresh.handle).unwrap().prefix(),
+        Some(existing)
+    );
+    scheduler.cancel(fresh.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 6000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, scan);
+    assert!(scheduler.cache().checkpoint(existing).is_ok());
+}
+
 #[test]
 fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit() {
     let mut scheduler = host_scheduler(1, 8, 4);
@@ -3475,6 +3612,7 @@ fn pinned_checkpoints_survive_eviction_pressure_until_unpinned() {
 
 fn prefill_to_publication_boundary(tokens: usize, boundary: usize) -> (RequestScheduler, RequestHandle) {
     let mut scheduler = host_scheduler(1, 8, 4);
+    permissive_checkpoint_costs(&mut scheduler, 1, Some(STANDARD_PREFILL_CAPACITIES));
     let handle = scheduler
         .admit(RequestSpec {
             message_boundaries: vec![boundary],
@@ -3519,6 +3657,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: first_page.clone(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(system).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let step = scheduler.plan().unwrap();
@@ -3571,6 +3710,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: pages[..2].to_vec(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(prompt).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let terminal = scheduler.cache().checkpoint(terminal).unwrap();
@@ -3788,6 +3928,51 @@ fn growable_request_longer_than_the_pool_finishes_instead_of_yielding() {
 }
 
 #[test]
+fn growable_request_with_shared_prefix_longer_than_pool_finishes_instead_of_preempting() {
+    let mut scheduler = scheduler(2, 4, 4);
+    // First populate a 2-page (128-token) prefix checkpoint in the 4-page pool.
+    let seed_spec = spec(128, 1);
+    let seed_prompt = seed_spec.prompt.clone();
+    let seed = scheduler.admit(seed_spec).unwrap();
+    let mut fence = 1;
+    while scheduler.request(seed).unwrap().phase != RequestPhase::Finishing {
+        sample_round(&mut scheduler, fence);
+        fence += 1;
+        assert!(fence < 100);
+    }
+    let checkpoint = scheduler.finish(seed).unwrap().unwrap();
+
+    // Admit a growable request reusing those 2 shared pages, plus a short prompt extension.
+    let mut prompt = seed_prompt;
+    prompt.extend(std::iter::repeat_n(9u32, 12));
+    let handle = scheduler
+        .admit(RequestSpec {
+            prompt,
+            growable_output: true,
+            ..spec(1, 400)
+        })
+        .unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().prefix(), Some(checkpoint));
+    assert_eq!(scheduler.request(handle).unwrap().shared_pages.len(), 2);
+
+    // Decode until hitting the 4-page (256-token) pool limit. Because shared_pages count toward
+    // held pages, refill_reservations must finish the request early instead of preempting it.
+    while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+        sample_round(&mut scheduler, fence);
+        fence += 1;
+        assert!(fence < 1000, "the request never finished");
+        assert!(
+            !scheduler.request(handle).unwrap().preempted(),
+            "a request at the physical KV pool limit must finish early rather than preempt"
+        );
+    }
+    let request = scheduler.request(handle).unwrap();
+    assert!(!request.preempted());
+    assert!(request.consumed_tokens + 2 > 4 * 64);
+    assert_eq!(scheduler.stats().preemptions, 0);
+}
+
+#[test]
 fn requests_that_cannot_grow_keep_their_reservation_and_are_never_preempted() {
     let mut scheduler = scheduler(2, 8, 4);
     let reserved = scheduler.admit(spec(60, 190)).unwrap();
@@ -3946,7 +4131,7 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         assert_eq!(scheduler.forecasts.population.len(), capacity - 1);
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
-        assert_eq!(request.acceptance.curve(speculation::ProposalSource::Mtp, 0, false).len(), capacity - 1);
+        assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
         let powered = scheduler.powered_curve(request, false);
         assert_eq!(powered.len(), capacity - 1);
         assert_eq!(scheduler.expected_speculative_tokens(request, capacity),
@@ -3967,4 +4152,273 @@ fn state_slot_extent_uses_storage_geometry_independently_of_completion_capacity(
     let scheduler = RequestScheduler::new([0; 32], fixture.limits.clone(), capabilities).unwrap();
     assert_eq!(scheduler.execution_rows(), 1024);
     assert_eq!(scheduler.snapshot_slot(SnapshotId(3)).0, 1028);
+}
+
+#[test]
+fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy_cores() {
+    let plan_for = |batches: &[usize], speculative: bool, concurrency: usize| {
+        let mut s = scheduler(32, 512, 64);
+        let graphs = duration_graphs_for_batches(32, batches);
+        s.measured_graph_durations(&graphs).unwrap();
+        if speculative {
+            s.enable_speculation(&[1, 8]).unwrap();
+            let shapes: Vec<_> = batches
+                .iter()
+                .copied()
+                .filter(|&b| b <= 32)
+                .flat_map(|b| [(b, 1), (b, 8)])
+                .collect();
+            s.speculative_graphs(&shapes).unwrap();
+        }
+        for &batch in batches.iter().filter(|&&b| b <= 32) {
+            let ns = 6_000_000 + batch as u64 * 100_000;
+            s.costs.set_measured(&ScheduledStep {
+                kind: GraphKind::Decode,
+                batch_capacity: batch,
+                token_capacity: 1,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                lanes: vec![],
+                mixed: None,
+                requires_feedback: false,
+            }, ns);
+            if speculative {
+                for width in [1usize, 8] {
+                    s.costs.set_measured(&ScheduledStep {
+                        kind: GraphKind::Speculative,
+                        batch_capacity: batch,
+                        token_capacity: width,
+                        draft_tokens: width - 1,
+                        packed_token_capacity: batch * width,
+                        lanes: vec![],
+                        mixed: None,
+                        requires_feedback: false,
+                    }, ns + (width as u64 - 1) * 100_000);
+                }
+            }
+        }
+        let handles: Vec<_> = (0..concurrency).map(|_| s.admit(spec(64, 32)).unwrap()).collect();
+        for h in &handles {
+            let r = s.request_mut(*h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+        }
+        s.plan().unwrap()
+    };
+
+    // 1) Core with intermediate batch buckets (6, 12, 24) selects B=6 for C=5, B=12 for C=10,
+    //    and B=24 for C=20 across both ordinary decode and speculative rounds.
+    let intermediate = [1, 2, 4, 6, 8, 12, 16, 24, 32];
+    for (concurrency, expected_batch) in [(5usize, 6usize), (10, 12), (20, 24)] {
+        for speculative in [false, true] {
+            let step = plan_for(&intermediate, speculative, concurrency);
+            assert_eq!(
+                step.kind,
+                if speculative { GraphKind::Speculative } else { GraphKind::Decode }
+            );
+            assert_eq!(step.batch_capacity, expected_batch);
+            assert_eq!(step.lanes.len(), concurrency);
+        }
+    }
+
+    // 2) Legacy power-of-two core (1, 2, 4, 8, 16, 32) schedules C=5 -> B=8, C=10 -> B=16,
+    //    C=20 -> B=32 across both ordinary decode and speculative rounds.
+    let power_of_two = [1, 2, 4, 8, 16, 32];
+    for (concurrency, expected_legacy_batch) in [(5usize, 8usize), (10, 16), (20, 32)] {
+        for speculative in [false, true] {
+            let step = plan_for(&power_of_two, speculative, concurrency);
+            assert_eq!(
+                step.kind,
+                if speculative { GraphKind::Speculative } else { GraphKind::Decode }
+            );
+            assert_eq!(step.batch_capacity, expected_legacy_batch);
+            assert_eq!(step.lanes.len(), concurrency);
+        }
+    }
+
+    // 3) Arbitrary non-power-of-two prepared catalog (e.g., 1, 3, 7, 11) is enumerated
+    //    directly from the core's graph metadata without hardcoded bucket lists.
+    let custom = [1, 3, 7, 11];
+    for (concurrency, expected_custom_batch) in [(2usize, 3usize), (5, 7), (9, 11)] {
+        for speculative in [false, true] {
+            let step = plan_for(&custom, speculative, concurrency);
+            assert_eq!(
+                step.kind,
+                if speculative { GraphKind::Speculative } else { GraphKind::Decode }
+            );
+            assert_eq!(step.batch_capacity, expected_custom_batch);
+            assert_eq!(step.lanes.len(), concurrency);
+        }
+    }
+}
+
+#[test]
+fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atomically() {
+    let mut s = scheduler(2, 64, 16);
+    let h = s.admit(spec(64, 16)).unwrap();
+
+    // Init -> Prefill -> boundary Snapshot.
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(2)).unwrap();
+    // Rejects toggling while GPU work is pending without mutating scheduler state.
+    assert!(s.set_grammar_constrained(h, true).is_err());
+    assert!(!s.request(h).unwrap().grammar_constrained);
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Prefill);
+    assert!(s.finish_for_park(h).is_err());
+
+    s.complete(Fence(2), &records(h, 2, 64, 1, 7, 1), Default::default())
+        .unwrap();
+    // Mid-request prompt boundary Snapshot allows set_grammar_constrained when pending == 0.
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Snapshot);
+    assert!(s.request(h).unwrap().boundary_capture.is_some());
+    s.set_grammar_constrained(h, true).unwrap();
+    assert!(s.request(h).unwrap().grammar_constrained);
+
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &records(h, 3, 64, 1, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+
+    // Toggling grammar_constrained changes feedback requirements so stale plans are rejected.
+    let stale_plan = s.plan().unwrap();
+    assert_eq!(stale_plan.kind, GraphKind::Decode);
+    assert!(stale_plan.requires_feedback);
+    s.set_grammar_constrained(h, false).unwrap();
+    assert!(!s.request(h).unwrap().grammar_constrained);
+    assert!(s.commit(&stale_plan, Fence(4)).is_err());
+
+    // pause_for_park requires pending > 0 and rejects pending == 0 without mutating state.
+    assert!(s.pause_for_park(h).is_err());
+    assert!(!s.request(h).unwrap().paused_for_park);
+
+    // Commit a non-feedback decode frame and pause_for_park while pending == 1.
+    let decode = s.plan().unwrap();
+    assert_eq!(decode.kind, GraphKind::Decode);
+    assert!(!decode.requires_feedback);
+    s.commit(&decode, Fence(4)).unwrap();
+    assert_eq!(s.request(h).unwrap().pending(), 1);
+    s.pause_for_park(h).unwrap();
+    // Paused slot must not schedule a second pipelined frame while draining.
+    assert!(s.plan().is_none());
+
+    // Complete draining frame -> finish_for_park arms a terminal Snapshot.
+    s.complete(Fence(4), &records(h, 4, 65, 2, 8, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().pending(), 0);
+    s.finish_for_park(h).unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Snapshot);
+    assert!(s.request(h).unwrap().terminal_snapshot.is_some());
+    // Terminal Snapshot rejects set_grammar_constrained without mutating flag.
+    assert!(s.set_grammar_constrained(h, true).is_err());
+    assert!(!s.request(h).unwrap().grammar_constrained);
+
+    let term_snap = s.plan().unwrap();
+    assert_eq!(term_snap.kind, GraphKind::Snapshot);
+    s.commit(&term_snap, Fence(5)).unwrap();
+    s.complete(Fence(5), &records(h, 5, 65, 2, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.finish(h).unwrap().is_some());
+}
+
+#[test]
+fn sampling_prefill_tail_chunk_chains_behind_non_feedback_prefill_and_blocks_following() {
+    let mut s = scheduler(2, 64, 8);
+    // 600-token prompt splits into two GraphKind::Prefill chunks (max chunk 512):
+    // chunk 0 (512 tokens, non-feedback) + chunk 1 (88 tokens, sampling tail with feedback).
+    let h = s.admit(spec(600, 8)).unwrap();
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+
+    // Chunk 0: non-feedback Prefill (tokens 0..512).
+    let chunk0 = s.plan().unwrap();
+    assert_eq!(chunk0.kind, GraphKind::Prefill);
+    assert_eq!(chunk0.lanes[0].tokens, 512);
+    assert!(!chunk0.requires_feedback);
+    assert!(!s.plan_requires_empty_queue(&chunk0));
+    s.commit(&chunk0, Fence(2)).unwrap();
+
+    // Chunk 1: sampling GraphKind::Prefill tail (tokens 512..600) must chain directly behind chunk 0
+    // (no empty-queue drain bubble), while still setting requires_feedback = true so nothing follows.
+    let chunk1 = s
+        .plan()
+        .expect("sampling Prefill tail chunk must chain behind non-feedback Prefill");
+    assert_eq!(chunk1.kind, GraphKind::Prefill);
+    assert_eq!(chunk1.lanes[0].start_position, 512);
+    assert_eq!(chunk1.lanes[0].tokens, 88);
+    assert!(chunk1.requires_feedback);
+    assert!(s.plan_requires_feedback(&chunk1));
+    assert!(!s.plan_requires_empty_queue(&chunk1));
+    s.commit(&chunk1, Fence(3)).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    // Chunk 1 armed the prompt-end anchor checkpoint capture at Fence(3).
+    let armed = s
+        .request(h)
+        .unwrap()
+        .checkpoint_capture
+        .expect("chained sampling prefill tail must arm prompt checkpoint capture");
+    assert_eq!(armed.fence, Fence(3));
+    assert!(!s.free_snapshots.contains(&armed.snapshot));
+    // Nothing may queue behind the sampling tail chunk until it completes.
+    assert!(s.plan().is_none());
+
+    // Completing chunk 0 leaves chunk 1 (requires_feedback = true) in flight -> still blocks,
+    // AND must preserve chunk 1's armed checkpoint capture without releasing its snapshot.
+    s.complete(Fence(2), &records(h, 2, 512, 0, -1, 1), Default::default())
+        .unwrap();
+    assert!(s.plan().is_none());
+    let preserved = s
+        .request(h)
+        .unwrap()
+        .checkpoint_capture
+        .expect("completing predecessor chunk must not drop chained tail's armed capture");
+    assert_eq!(preserved.snapshot, armed.snapshot);
+    assert_eq!(preserved.fence, Fence(3));
+    assert!(!s.free_snapshots.contains(&armed.snapshot));
+
+    // Completing chunk 1 consumes the armed capture and enters Snapshot.
+    s.complete(Fence(3), &records(h, 3, 600, 1, 7, 1), Default::default())
+        .unwrap();
+    assert_eq!(
+        s.request(h).unwrap().phase,
+        RequestPhase::Snapshot,
+        "chained sampling prefill tail must enter Snapshot to publish its prompt checkpoint"
+    );
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(4)).unwrap();
+    s.complete(Fence(4), &records(h, 4, 600, 1, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+    assert!(
+        s.request(h).unwrap().prefix.is_some(),
+        "prompt checkpoint must publish into the prefix cache after chained tail Snapshot"
+    );
+
+    // Grammar-constrained sampling Prefill tail must still require an empty queue.
+    let mut s_gram = scheduler(2, 64, 8);
+    let mut gspec = spec(600, 8);
+    gspec.grammar_constrained = true;
+    let hg = s_gram.admit(gspec).unwrap();
+    let init_g = s_gram.plan().unwrap();
+    s_gram.commit(&init_g, Fence(1)).unwrap();
+    s_gram
+        .complete(Fence(1), &records(hg, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+    let c0_g = s_gram.plan().unwrap();
+    assert!(s_gram.plan_requires_empty_queue(&c0_g));
 }

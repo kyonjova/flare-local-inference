@@ -14,14 +14,18 @@ use crate::{
 
 use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
-/// Frame-completion wake for threads that would otherwise poll a running frame in a
-/// `sched_yield` loop. On Linux aarch64 cores with FEAT_WFxT (HWCAP2_WFXT, e.g. the Cortex-X925/A725
-/// cores of GB10), the copy stream writes each frame's fence to a mapped host word right after
-/// the frame's `transferred` event, and [`GraphExecutor::park`] waits in WFET with the exclusive
-/// monitor armed on that word. The event query in [`GraphExecutor::poll`] stays the only
-/// completion signal; the word can only end a park early, best effort (it relies on the GPU's
-/// write to the coherent mapped word clearing the monitor). `PARK_LIMIT_US` is the longest
-/// intentional wait per park; scheduling can add to it.
+/// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
+/// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
+/// aarch64 SoCs with FEAT_WFxT (HWCAP2_WFXT, e.g. GB10), the copy stream writes each frame's
+/// fence to a mapped host word right after the frame's `transferred` event, and
+/// [`GraphExecutor::park`] waits in WFET with the exclusive monitor armed on that word. On Linux
+/// integrated SoCs without FEAT_WFxT (e.g. Jetson Orin), [`GraphExecutor::park`] uses per-graph
+/// GPU execution duration to sleep in bounded OS `nanosleep` intervals during the body of a frame
+/// (so Linux `schedutil` can lower CPU frequency instead of starving the GPU on shared power),
+/// switching to a low-latency landing wait right before predicted completion (hardware WFE on
+/// aarch64 `EVTSTRM` SoCs, or spin-yield otherwise). The event query in [`GraphExecutor::poll`]
+/// stays the only completion signal; the wake word can only end a wait early, best effort.
+#[cfg_attr(not(all(target_arch = "aarch64", target_os = "linux")), allow(dead_code))]
 struct CompletionWake {
     word: PinnedHost,
     device: usize,
@@ -31,12 +35,19 @@ struct CompletionWake {
 mod host_wait {
     use std::sync::OnceLock;
 
+    const HWCAP_EVTSTRM: libc::c_ulong = 1 << 11;
     const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
 
-    pub(super) fn available() -> bool {
+    pub(super) fn wfxt_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
         *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_WFXT != 0)
+    }
+
+    pub(super) fn evtstrm_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
+        *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP) } & HWCAP_EVTSTRM != 0)
     }
 
     pub(super) fn ticks() -> u64 {
@@ -58,7 +69,7 @@ mod host_wait {
     ///
     /// # Safety
     /// `word` must point to a live, 4-byte aligned u32 in coherent memory, and WFxT must be available.
-    pub(super) unsafe fn wait_change(word: *const u32, old: u32, deadline: u64) {
+    pub(super) unsafe fn wait_change_wfet(word: *const u32, old: u32, deadline: u64) {
         unsafe {
             std::arch::asm!(
                 "sevl",
@@ -76,13 +87,128 @@ mod host_wait {
             );
         }
     }
+
+    /// Park until `word` may differ from `old` or the architectural event stream wakes the core.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory, and EVTSTRM must be
+    /// available so WFE wakes periodically even if a store does not clear the local monitor.
+    pub(super) unsafe fn wait_change_wfe(word: *const u32, old: u32) {
+        unsafe {
+            std::arch::asm!(
+                "sevl",
+                "wfe",
+                "ldxr {tmp:w}, [{word}]",
+                "eor {tmp:w}, {tmp:w}, {old:w}",
+                "cbnz {tmp:w}, 2f",
+                "wfe",
+                "2:",
+                word = in(reg) word,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
 }
 
-/// Longest intentional wait per park. The GPU's wake-word write may end it early; anything that
-/// cannot touch the word (a peer's socket message, a new request, a deadline check) waits for the
-/// deadline, GB10's ~100-130 us WFE event stream, or a spurious wake, whichever comes first.
+/// Longest intentional wait per park in WFET on FEAT_WFxT cores (DGX Spark / GB10).
+/// Anything that cannot touch the wake word (a peer's socket message, a new request, a deadline
+/// check) waits for this deadline, GB10's ~100-130 us WFE event stream, or a spurious wake.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-const PARK_LIMIT_US: u64 = 100;
+const WFET_PARK_LIMIT_US: u64 = 100;
+
+/// Minimum sleep duration worth issuing a Linux `nanosleep` syscall given 50 us default timer slack.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PARK_MIN_SLEEP_US: u64 = 100;
+/// Wake this many microseconds before predicted GPU completion to enter the landing wait.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PARK_LANDING_US: u64 = 600;
+/// Upper bound per OS sleep so incoming requests, cancellations, and peer messages stay responsive
+/// and sudden frame-time drops are observed promptly in [`GraphExecutor::poll`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PARK_MAX_SLEEP_US: u64 = 500;
+/// Return to bounded OS sleep if a frame runs this many microseconds past its predicted duration.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PARK_OVERSHOOT_CAP_US: u64 = 1_000;
+/// Bounded OS sleep step for unmeasured graphs and frames that run past the landing window.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PARK_FALLBACK_SLEEP_US: u64 = 250;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkAction {
+    /// Put the thread to sleep in `TASK_INTERRUPTIBLE` so Linux `schedutil` can lower CPU clocks.
+    Sleep(std::time::Duration),
+    /// Enter the low-latency completion landing wait (WFE on aarch64 EVTSTRM, spin-yield otherwise).
+    Land,
+}
+
+/// Update a graph's conservative GPU duration estimate in nanoseconds.
+/// Adapts faster downward (1/2) than upward (1/4) so predictive sleeps wake before GPU completion
+/// even when frame time drops on shorter chunks or smaller contexts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn update_duration_estimate(estimate_ns: u64, observed_ns: u64) -> u64 {
+    if observed_ns == 0 {
+        return estimate_ns;
+    }
+    if estimate_ns == 0 {
+        return observed_ns;
+    }
+    if observed_ns < estimate_ns {
+        estimate_ns - (estimate_ns - observed_ns) / 2
+    } else {
+        estimate_ns + (observed_ns - estimate_ns) / 4
+    }
+}
+
+/// Choose between a bounded OS sleep and the low-latency landing wait on an integrated SoC.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decide_park(elapsed_us: u64, expected_us: u64) -> ParkAction {
+    if expected_us == 0 {
+        return ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US));
+    }
+    if let Some(until_landing) = expected_us
+        .saturating_sub(PARK_LANDING_US)
+        .checked_sub(elapsed_us)
+    {
+        if until_landing >= PARK_MIN_SLEEP_US {
+            return ParkAction::Sleep(std::time::Duration::from_micros(
+                until_landing.min(PARK_MAX_SLEEP_US),
+            ));
+        }
+    }
+    if elapsed_us > expected_us.saturating_add(PARK_OVERSHOOT_CAP_US) {
+        return ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US));
+    }
+    ParkAction::Land
+}
+
+enum ParkMode {
+    /// Discrete GPUs and non-Linux hosts keep zero-overhead spin-yield polling.
+    Spin,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    Wfet(CompletionWake),
+    #[cfg(target_os = "linux")]
+    Predictive {
+        #[cfg(target_arch = "aarch64")]
+        wfe_wake: Option<CompletionWake>,
+    },
+}
+
+impl ParkMode {
+    fn wake(&self) -> Option<&CompletionWake> {
+        match self {
+            Self::Spin => None,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Wfet(wake) => Some(wake),
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Predictive { wfe_wake } => wfe_wake.as_ref(),
+            #[cfg(all(not(target_arch = "aarch64"), target_os = "linux"))]
+            Self::Predictive {} => None,
+        }
+    }
+}
 
 pub struct Upload<'a> {
     pub buffer: &'a str,
@@ -314,7 +440,7 @@ struct Pending {
     prompt_rows: usize,
     fence: Fence,
     graph_index: usize,
-    grammar: bool,
+    blocks_following: bool,
     dispatched: Instant,
     queued: bool,
 }
@@ -346,12 +472,10 @@ impl Readback {
         })
     }
 
-    unsafe fn enqueue_copy(&self, stream: &Stream, source: usize, nbytes: usize) -> Result<()> {
+    fn device_copy_destination(&self) -> Option<u64> {
         match self {
-            Self::MappedHost { .. } => Ok(()),
-            // SAFETY: The caller retains the device source and this pinned
-            // destination until the transfer stream completes.
-            Self::DeviceCopy(host) => unsafe { stream.download(host, source, nbytes) },
+            Self::MappedHost { .. } => None,
+            Self::DeviceCopy(host) => Some(host.address() as u64),
         }
     }
 
@@ -383,6 +507,87 @@ impl Readback {
             }
             Self::DeviceCopy(host) => host.bytes(),
         }
+    }
+}
+
+/// Stack-allocated batcher coalescing linear per-frame DtoH telemetry readbacks
+/// (`completion_records`, `prompt_logprobs`, `proposal_confidence`,
+/// `completion_speculative_survival`, `readiness_timestamps`) into one
+/// `cuMemcpyBatchAsync_v2` call with automatic `BATCH_BYTES` chunking and zero
+/// heap allocation.
+struct ReadbackCopyBatch {
+    destinations: [u64; 8],
+    sources: [u64; 8],
+    sizes: [usize; 8],
+    len: usize,
+    bytes: usize,
+}
+
+impl ReadbackCopyBatch {
+    fn new() -> Self {
+        Self {
+            destinations: [0; 8],
+            sources: [0; 8],
+            sizes: [0; 8],
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push_and_flush(
+        &mut self,
+        destination: u64,
+        source: u64,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < nbytes {
+            if self.len == self.sizes.len() || self.bytes == BATCH_BYTES {
+                self.flush(submit)?;
+            }
+            let chunk = (nbytes - offset).min(BATCH_BYTES - self.bytes);
+            self.destinations[self.len] = destination + offset as u64;
+            self.sources[self.len] = source + offset as u64;
+            self.sizes[self.len] = chunk;
+            self.len += 1;
+            self.bytes += chunk;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn push_readback(
+        &mut self,
+        readback: &Readback,
+        source: usize,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(dst) = readback.device_copy_destination() {
+            self.push_and_flush(dst, source as u64, nbytes, submit)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let count = self.len;
+        self.len = 0;
+        self.bytes = 0;
+        submit(
+            &self.destinations[..count],
+            &self.sources[..count],
+            &self.sizes[..count],
+        )
     }
 }
 
@@ -447,7 +652,7 @@ struct Resources {
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
-    wake: Option<CompletionWake>,
+    park_mode: ParkMode,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -460,6 +665,10 @@ pub struct GraphExecutor {
     startup_ready: bool,
     next_sequence: u64,
     completed: Fence,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    graph_duration_ns: Vec<u64>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    last_completion_at: Option<Instant>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     _thread_bound: PhantomData<Rc<()>>,
@@ -537,18 +746,46 @@ impl GraphExecutor {
             })
         };
         let frames = [frame()?, frame()?];
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let wake = if host_wait::available() {
-            let word = copy.mapped_host_buffer(64)?;
-            let device = copy.mapped_address(&word)?;
-            static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-            ANNOUNCED.call_once(|| eprintln!("[flare] frame completion wait: WFET"));
-            Some(CompletionWake { word, device })
+        let graph_count = manifest.graphs.len();
+        #[cfg(target_os = "linux")]
+        let park_mode = if model.is_integrated(manifest.device)? {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if host_wait::wfxt_available() {
+                    let word = copy.mapped_host_buffer(64)?;
+                    let device = copy.mapped_address(&word)?;
+                    ParkMode::Wfet(CompletionWake { word, device })
+                } else {
+                    let wfe_wake = if host_wait::evtstrm_available() {
+                        let word = copy.mapped_host_buffer(64)?;
+                        let device = copy.mapped_address(&word)?;
+                        Some(CompletionWake { word, device })
+                    } else {
+                        None
+                    };
+                    ParkMode::Predictive { wfe_wake }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                ParkMode::Predictive {}
+            }
         } else {
-            None
+            ParkMode::Spin
         };
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-        let wake = None;
+        #[cfg(not(target_os = "linux"))]
+        let park_mode = ParkMode::Spin;
+        #[cfg(target_os = "linux")]
+        let graph_duration_ns = if matches!(park_mode, ParkMode::Predictive { .. }) {
+            vec![0; graph_count]
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let graph_duration_ns = {
+            let _ = graph_count;
+            Vec::new()
+        };
         let engram = manifest
             .engram
             .clone()
@@ -563,13 +800,15 @@ impl GraphExecutor {
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
-                wake,
+                park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
             startup_next: 0,
             startup_ready: false,
             next_sequence: 1,
             completed: Fence(0),
+            graph_duration_ns,
+            last_completion_at: None,
             poison: None,
             shutdown: None,
             _thread_bound: PhantomData,
@@ -590,6 +829,7 @@ impl GraphExecutor {
         let completed = resources.model.event()?;
         let started = Instant::now();
         let result = (|| -> Result<()> {
+            self.manifest.check_async_transfers()?;
             // Pinned buffers remain alive until the event confirms all transfers.
             unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
             resources.model.launch(graph.handle)?;
@@ -600,8 +840,11 @@ impl GraphExecutor {
                     return Err("startup tuning graph completion deadline expired".into());
                 }
                 if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+                self.manifest.check_async_transfers()?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
+            if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+            self.manifest.check_async_transfers()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -650,6 +893,14 @@ impl GraphExecutor {
     pub fn manifest(&self) -> &ExecutionManifest {
         &self.manifest
     }
+
+    /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
+    pub fn persistent_worker_snapshot(&self) -> Option<super::PersistentWorkerSnapshot> {
+        self.manifest
+            .persistent_workers
+            .first()
+            .and_then(super::PersistentWorkerDescriptor::snapshot)
+    }
     pub fn completed_fence(&self) -> Fence {
         self.completed
     }
@@ -687,41 +938,94 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
-    /// Wait briefly for the oldest pending frame instead of yielding the CPU. Returns false,
-    /// without waiting, when no frame is pending, the wake word already reached the frame, or
-    /// this CPU has no WFxT; the caller then keeps its own polling step.
+    /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
+    /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
+    /// return `false` immediately to preserve minimum-latency spin-yield polling.
     pub fn park(&self) -> bool {
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         {
             let Some(resources) = self.resources.as_ref() else { return false };
-            let Some(wake) = resources.wake.as_ref() else { return false };
-            let Some(target) = resources
+            if matches!(resources.park_mode, ParkMode::Spin) {
+                return false;
+            }
+            let Some(pending) = resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .map(|pending| pending.fence.0)
-                .min()
+                .min_by_key(|pending| pending.fence)
             else {
                 return false;
             };
-            let word = wake.word.address() as *const u32;
-            // SAFETY: The mapped word is live, aligned and written only by the copy stream.
-            let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
-                .load(std::sync::atomic::Ordering::Acquire);
-            if (seen.wrapping_sub(target as u32) as i32) >= 0 {
-                return false;
+            match &resources.park_mode {
+                ParkMode::Spin => false,
+                #[cfg(target_arch = "aarch64")]
+                ParkMode::Wfet(wake) => {
+                    let word = wake.word.address() as *const u32;
+                    // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+                    let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                        return false;
+                    }
+                    let deadline = host_wait::ticks()
+                        + host_wait::frequency() * WFET_PARK_LIMIT_US / 1_000_000;
+                    // SAFETY: `Wfet` is constructed only when HWCAP2_WFXT is available.
+                    unsafe { host_wait::wait_change_wfet(word, seen, deadline) };
+                    true
+                }
+                ParkMode::Predictive {
+                    #[cfg(target_arch = "aarch64")]
+                    wfe_wake,
+                } => {
+                    // For a frame pipelined behind an earlier frame, GPU execution begins once
+                    // the earlier frame finishes rather than when this frame was queued.
+                    let gpu_start = match self.last_completion_at {
+                        Some(completed) if completed > pending.dispatched => completed,
+                        _ => pending.dispatched,
+                    };
+                    let elapsed_us = gpu_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    let expected_us = self
+                        .graph_duration_ns
+                        .get(pending.graph_index)
+                        .copied()
+                        .unwrap_or(0)
+                        / 1_000;
+                    match decide_park(elapsed_us, expected_us) {
+                        ParkAction::Sleep(duration) => {
+                            std::thread::sleep(duration);
+                            true
+                        }
+                        ParkAction::Land => {
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(wake) = wfe_wake.as_ref() {
+                                let word = wake.word.address() as *const u32;
+                                // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+                                let seen = unsafe {
+                                    std::sync::atomic::AtomicU32::from_ptr(word as *mut u32)
+                                }
+                                .load(std::sync::atomic::Ordering::Acquire);
+                                if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                                    return false;
+                                }
+                                // SAFETY: `wfe_wake` is constructed only when HWCAP_EVTSTRM is available.
+                                unsafe { host_wait::wait_change_wfe(word, seen) };
+                                return true;
+                            }
+                            false
+                        }
+                    }
+                }
             }
-            let deadline = host_wait::ticks() + host_wait::frequency() * PARK_LIMIT_US / 1_000_000;
-            // SAFETY: As above; `available` gated the creation of `wake`.
-            unsafe { host_wait::wait_change(word, seen, deadline) };
-            true
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self.resources;
+            false
+        }
     }
 
     pub fn outstanding(&self) -> usize {
@@ -734,6 +1038,57 @@ impl GraphExecutor {
         })
     }
 
+    fn pending_all_non_feedback_prefill(&self) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .all(|pending| {
+                !pending.blocks_following
+                    && self.manifest.graphs[pending.graph_index].kind == GraphKind::Prefill
+            })
+    }
+
+    fn submission_step_constraints(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<(bool, bool)> {
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        let blocks_following = blocks_following || !graph.kind.pipelines();
+        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
+            graph.kind,
+            requires_empty_queue,
+            blocks_following,
+            self.pending_all_non_feedback_prefill(),
+        );
+        Ok((must_be_empty, blocks_following))
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
+
+    pub(crate) fn can_submit_step(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Ok((must_be_empty, _)) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)
+        else {
+            return false;
+        };
+        self.can_submit(must_be_empty)
+    }
+
     /// Validate a coordinated submission without touching CUDA or advancing its fence.
     pub(super) fn validate_submission(
         &mut self,
@@ -741,13 +1096,35 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar
+            || !self
+                .manifest
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
+        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+    }
+
+    pub(super) fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
-        if !self.can_submit(grammar || !matches!(self.manifest.graphs[graph].kind,
-            GraphKind::Decode | GraphKind::Speculative)) {
+        let (must_be_empty, _) =
+            self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
+        if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        if crate::engram::consumes(self.manifest.graphs[graph].kind) {
+        let kind = self.manifest.graphs[graph].kind;
+        if crate::engram::consumes(kind) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -775,6 +1152,24 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar_constrained
+            || !self
+                .manifest
+                .graphs
+                .get(graph_index)
+                .is_some_and(|g| g.kind.pipelines());
+        self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
+    }
+
+    /// Submit a graph separating whether it requires an empty queue ahead of it from
+    /// whether it blocks following submissions until completion.
+    pub(crate) fn submit_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -788,28 +1183,29 @@ impl GraphExecutor {
                 "startup tuning has not completed",
             ));
         }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let graph =
-            self.manifest.graphs.get(graph_index).ok_or_else(|| {
-                Error::execution(ExecutionError::State, "graph index out of range")
-            })?;
-        let grammar_constrained = grammar_constrained
-            || !matches!(graph.kind, GraphKind::Decode | GraphKind::Speculative);
+        let graph = &self.manifest.graphs[graph_index];
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && grammar_constrained)
+        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
         {
             return Ok(None);
         }
@@ -855,7 +1251,7 @@ impl GraphExecutor {
             prompt_rows,
             fence,
             graph_index,
-            grammar: grammar_constrained,
+            blocks_following,
             dispatched,
             queued,
         });
@@ -881,16 +1277,64 @@ impl GraphExecutor {
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
                 + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds both completion rows; index selects one
-            // row in that retained allocation. The copy stream waits for the model
-            // event, and the pinned output is not read or reused before transferred
-            // completes. Shutdown drains both streams before releasing either owner.
+            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
+            // row in each retained allocation. The copy stream waits for the model event,
+            // and pinned destinations are not read or reused before `transferred` completes.
+            // Shutdown drains both streams before releasing any owner.
+            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
+            // submission on the copy stream.
             unsafe {
-                resources.copy.download(
-                    &frame.output,
-                    address,
+                let mut downloads = ReadbackCopyBatch::new();
+                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                    resources.copy.copy_batch(dst, src, sizes)
+                };
+                downloads.push_and_flush(
+                    frame.output.address() as u64,
+                    address as u64,
                     self.manifest.completion_bytes(),
+                    &mut submit_downloads,
                 )?;
+                if prompt_rows != 0 {
+                    let b = self.manifest.buffer("prompt_logprobs")?;
+                    downloads.push_readback(
+                        frame.prompt_logprobs.as_ref().unwrap(),
+                        b.address + index * b.nbytes / 2,
+                        prompt_rows * super::PROMPT_FIELDS * 4,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if graph.confidence_width > 0 {
+                    let confidence = self.manifest.buffer("proposal_confidence")?;
+                    downloads.push_readback(
+                        frame.confidence.as_ref().unwrap(),
+                        confidence.address + index * confidence.nbytes / 2,
+                        confidence.nbytes / 2,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if reads_speculative_survival(graph) {
+                    if let Some(readback) = &frame.survival {
+                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if crate::engram::consumes(graph.kind) {
+                    if let Some(readback) = &frame.readiness {
+                        let buffer = self.manifest.buffer("readiness_timestamps")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                downloads.flush(&mut submit_downloads)?;
                 if logprobs != 0 {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
@@ -899,34 +1343,9 @@ impl GraphExecutor {
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
                 }
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    frame.prompt_logprobs.as_ref().unwrap().enqueue_copy(&resources.copy,
-                        b.address + index * b.nbytes / 2, prompt_rows * super::PROMPT_FIELDS * 4)?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    frame.confidence.as_ref().unwrap().enqueue_copy(
-                        &resources.copy, confidence.address + index * confidence.nbytes / 2, confidence.nbytes / 2,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
-                }
-                if crate::engram::consumes(graph.kind) {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
-                }
             }
             resources.copy.record(&frame.transferred)?;
-            if let Some(wake) = &resources.wake {
+            if let Some(wake) = resources.park_mode.wake() {
                 // SAFETY: Resources retain the mapped word until close drains both streams.
                 unsafe { resources.copy.write_value(wake.device, fence.0 as u32) }?;
             }
@@ -972,6 +1391,10 @@ impl GraphExecutor {
                 self.poison = Some(error.clone());
                 return Err(error);
             }
+        }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
         let pending = frame.pending.take().unwrap();
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
@@ -1037,6 +1460,11 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = self.graph_duration_ns.get_mut(pending.graph_index) {
+            self.last_completion_at = Some(Instant::now());
+            *slot = update_duration_estimate(*slot, elapsed_ns);
+        }
         let readiness = if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             frame.readiness.as_ref().map(|readback| {
                 // SAFETY: The frame's transfer event completed before decoding its retained readback.
@@ -1186,9 +1614,9 @@ pub(super) struct ResolvedUploads<'uploads, 'bytes, 'storage> {
     bindings: &'storage [ResolvedUpload],
     frame_index: ResolvedUpload,
     submission_sequence: ResolvedUpload,
-    logprobs: u64,
+    pub(super) logprobs: u64,
     logprob_width: usize,
-    logprob_token_ids: Vec<Vec<u32>>,
+    pub(super) logprob_token_ids: Vec<Vec<u32>>,
 }
 
 impl ResolvedUploads<'_, '_, '_> {
@@ -1353,15 +1781,19 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             if logprob_token_ids.is_empty() {
                 logprob_token_ids.resize_with(capacity, Vec::new);
             }
+            let start = slot * super::MAX_LOGPROB_TOKEN_IDS * 4;
+            let len = count as usize * 4;
             let ids = uploads
                 .iter()
-                .find(|u| {
-                    u.buffer == "logprob_token_ids"
-                        && u.offset == slot * super::MAX_LOGPROB_TOKEN_IDS * 4
-                        && u.bytes.len() == count as usize * 4
+                .find_map(|u| {
+                    if u.buffer != "logprob_token_ids" || u.offset > start {
+                        return None;
+                    }
+                    let rel = start - u.offset;
+                    u.bytes.get(rel..rel.checked_add(len)?)
                 })
                 .ok_or("missing requested logprob token ID prefix")?;
-            for id in ids.bytes.chunks_exact(4) {
+            for id in ids.chunks_exact(4) {
                 let id = i32::from_ne_bytes(id.try_into().unwrap());
                 if id < 0 || logprob_token_ids[slot].contains(&(id as u32)) {
                     return Err("invalid or duplicate requested logprob token ID".into());
@@ -1646,6 +2078,68 @@ mod input_copy_tests {
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
     }
+
+    #[test]
+    fn readback_copy_batch_coalesces_steady_telemetry_and_splits_oversized_copies() {
+        let collect_calls = |ops: &[(u64, u64, usize)]| -> Vec<Vec<(u64, u64, usize)>> {
+            let mut batch = ReadbackCopyBatch::new();
+            let mut calls: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+            let mut record = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+                assert!(!sizes.is_empty());
+                assert!(sizes.iter().all(|&s| s > 0));
+                assert!(sizes.iter().sum::<usize>() <= BATCH_BYTES);
+                calls.push(
+                    dst.iter()
+                        .zip(src)
+                        .zip(sizes)
+                        .map(|((&d, &s), &n)| (d, s, n))
+                        .collect(),
+                );
+                Ok(())
+            };
+            for &(d, s, n) in ops {
+                batch.push_and_flush(d, s, n, &mut record).unwrap();
+            }
+            batch.flush(&mut record).unwrap();
+            // Flushing an already-empty batch must be a no-op.
+            batch.flush(&mut record).unwrap();
+            calls
+        };
+
+        // Steady-state decode telemetry readbacks coalesce into one batch call.
+        let steady = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x2000, 0xB000, 0), // zero-byte skipped
+            (0x3000, 0xC000, 320),
+            (0x4000, 0xD000, 48),
+        ]);
+        assert_eq!(steady.len(), 1);
+        assert_eq!(
+            steady[0],
+            vec![
+                (0x1000, 0xA000, 2816),
+                (0x3000, 0xC000, 320),
+                (0x4000, 0xD000, 48),
+            ]
+        );
+
+        // Oversized readback (> BATCH_BYTES) splits cleanly across driver limits preserving all ranges.
+        let big = BATCH_BYTES + 1024;
+        let split = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x10_0000, 0x20_0000, big),
+        ]);
+        assert_eq!(split.len(), 2);
+        let flattened: Vec<(u64, u64, usize)> = split.into_iter().flatten().collect();
+        assert_eq!(flattened[0], (0x1000, 0xA000, 2816));
+        let mut cursor = 0usize;
+        for &(d, s, n) in &flattened[1..] {
+            assert_eq!(d, 0x10_0000 + cursor as u64);
+            assert_eq!(s, 0x20_0000 + cursor as u64);
+            cursor += n;
+        }
+        assert_eq!(cursor, big);
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -1749,7 +2243,14 @@ mod confidence_tests {
                     model.record(&produced).unwrap();
                     copy.wait(&produced).unwrap();
                     unsafe {
-                        confidence.enqueue_copy(&copy, address, BYTES).unwrap();
+                        let mut downloads = ReadbackCopyBatch::new();
+                        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                            copy.copy_batch(dst, src, sizes)
+                        };
+                        downloads
+                            .push_readback(&confidence, address, BYTES, &mut submit_downloads)
+                            .unwrap();
+                        downloads.flush(&mut submit_downloads).unwrap();
                     }
                     copy.record(&transferred).unwrap();
                     while !transferred.completed().unwrap() {
@@ -1783,5 +2284,43 @@ mod confidence_tests {
                 .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn duration_estimate_adapts_faster_downward_than_upward() {
+        assert_eq!(update_duration_estimate(0, 0), 0);
+        assert_eq!(update_duration_estimate(0, 10_000), 10_000);
+        assert_eq!(update_duration_estimate(10_000, 0), 10_000);
+        // Shorter observation moves halfway down immediately.
+        assert_eq!(update_duration_estimate(10_000, 6_000), 8_000);
+        // Longer observation moves one quarter upward.
+        assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
+    }
+
+    #[test]
+    fn predictive_park_cruises_lands_and_bounds_overshoot_on_integrated_socs() {
+        // Unmeasured integrated SoC frame sleeps in bounded steps rather than burning shared power.
+        assert_eq!(
+            decide_park(0, 0),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
+        );
+        // Sub-landing frame enters the low-latency landing wait immediately.
+        assert_eq!(decide_park(0, 500), ParkAction::Land);
+        // 120 ms frame sleeps in 500 us chunks until 600 us before predicted completion, then lands.
+        assert_eq!(
+            decide_park(0, 120_000),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_MAX_SLEEP_US))
+        );
+        assert_eq!(
+            decide_park(119_250, 120_000),
+            ParkAction::Sleep(std::time::Duration::from_micros(150))
+        );
+        assert_eq!(decide_park(119_350, 120_000), ParkAction::Land);
+        assert_eq!(decide_park(120_500, 120_000), ParkAction::Land);
+        // Overshoot past expected + PARK_OVERSHOOT_CAP_US falls back to bounded sleep.
+        assert_eq!(
+            decide_park(121_001, 120_000),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
+        );
     }
 }

@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Host preflight diagnostics for multi-GPU tensor-parallel serving over PCIe on Linux.
+//! Host preflight diagnostics for tensor-parallel serving on Linux.
+
+#[cfg(any(target_os = "linux", test))]
+mod spark;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,37 +25,36 @@ const NVIDIA_PARAMS_PATH: &str = "/proc/driver/nvidia/params";
 const CMDLINE_PATH: &str = "/proc/cmdline";
 const SYSFS_ROOT: &str = "/sys";
 
-const EXPECTED_REGISTRY_DWORDS: [(&str, &str, u64, &str); 5] = [
-    ("nvidia.registry_dwords.force_p2p", "ForceP2P", 0x11, "0x11"),
+const EXPECTED_REGISTRY_DWORDS: [(&str, &str, &[u64], &str); 4] = [
+    (
+        "nvidia.registry_dwords.force_p2p",
+        "ForceP2P",
+        &[0x11],
+        "0x11",
+    ),
     (
         "nvidia.registry_dwords.rm_force_p2p_type",
         "RMForceP2PType",
-        1,
+        &[1],
         "1",
     ),
     (
         "nvidia.registry_dwords.rm_pcie_p2p_type",
         "RMPcieP2PType",
-        2,
-        "2",
+        &[1, 2],
+        "1 or 2",
     ),
     (
         "nvidia.registry_dwords.grdma_pci_topo_check_override",
         "GrdmaPciTopoCheckOverride",
-        1,
-        "1",
-    ),
-    (
-        "nvidia.registry_dwords.enable_resizable_bar",
-        "EnableResizableBar",
-        1,
+        &[1],
         "1",
     ),
 ];
 
 const NVIDIA_MODPROBE_REMEDIATION: &str = "Configure /etc/modprobe.d/nvidia.conf with: \
 options nvidia NVreg_EnablePCIERelaxedOrderingMode=1 NVreg_EnableResizableBar=1 \
-NVreg_RegistryDwords=\"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1\" \
+NVreg_RegistryDwords=\"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\" \
 and reload the driver or reboot.";
 
 const IOMMU_REMEDIATION: &str =
@@ -64,6 +66,7 @@ const IOMMU_REMEDIATION: &str =
 pub enum CheckStatus {
     Pass,
     Fail,
+    Warn,
     Unverified,
     NotApplicable,
 }
@@ -73,6 +76,7 @@ impl CheckStatus {
         match self {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::Warn => "WARN",
             Self::Unverified => "UNVERIFIED",
             Self::NotApplicable => "N/A",
         }
@@ -86,7 +90,7 @@ impl CheckStatus {
         let code = match self {
             Self::Pass => "1;32",
             Self::Fail => "1;31",
-            Self::Unverified => "1;33",
+            Self::Warn | Self::Unverified => "1;33",
             Self::NotApplicable => "2",
         };
         format!("\x1b[{code}m{label}\x1b[0m")
@@ -218,11 +222,13 @@ fn diagnose(requested_gpus: &[i32]) -> Result<Report> {
     {
         let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
         let probe = probe_linux_gpus(requested_gpus, inherited.as_deref())?;
+        let sysfs = Path::new(SYSFS_ROOT);
         Ok(evaluate_linux_host(
             probe,
-            Path::new(SYSFS_ROOT),
+            sysfs,
             Path::new(NVIDIA_PARAMS_PATH),
             Path::new(CMDLINE_PATH),
+            flare_helios::execution::roce_fabric::discover,
         ))
     }
     #[cfg(not(target_os = "linux"))]
@@ -260,11 +266,13 @@ struct GpuProbe {
     notes: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn evaluate_linux_host(
     probe: GpuProbe,
     sysfs_root: &Path,
     nvidia_params_path: &Path,
     cmdline_path: &Path,
+    discover: impl FnOnce() -> flare_helios::Result<flare_helios::execution::roce_fabric::Fabric>,
 ) -> Report {
     let gpu_bdfs: Vec<String> = probe.gpus.iter().map(|g| g.pci_bus_id.clone()).collect();
     let ancestor_chains = collect_ancestor_chains(sysfs_root, &gpu_bdfs);
@@ -275,51 +283,66 @@ fn evaluate_linux_host(
         Interconnect::Pcie | Interconnect::Mixed
     );
 
+    let spark_check = spark::check_host(sysfs_root, discover);
     let mut notes = probe.notes;
-    if probe.interconnect == Interconnect::NvLink {
+    let mut checks = if probe.interconnect == Interconnect::NvLink {
         notes.push(
             "All selected GPU pairs have NVLink P2P; PCIe TP>1 tuning checks are not required."
                 .into(),
         );
-        return Report {
-            platform: "linux",
-            interconnect: probe.interconnect,
-            pcie_tp_checks_required: false,
-            gpus: probe.gpus,
-            bridges,
-            notes,
-            checks: vec![Check {
-                id: "pcie.interconnect".into(),
-                name: "PCIe TP>1 preflight".into(),
-                status: CheckStatus::NotApplicable,
-                expected: None,
-                actual: Some("NVLink".into()),
-                detail: "Selected GPUs are connected over NVLink.".into(),
-                remediation: None,
-            }],
-            ok: true,
-            all_verified: true,
+        vec![Check {
+            id: "pcie.interconnect".into(),
+            name: "PCIe TP>1 preflight".into(),
+            status: CheckStatus::NotApplicable,
+            expected: None,
+            actual: Some("NVLink".into()),
+            detail: "Selected GPUs are connected over NVLink.".into(),
+            remediation: None,
+        }]
+    } else if spark_check.is_some() && !pcie_tp_checks_required {
+        let (status, detail) = if probe.interconnect == Interconnect::SingleGpu {
+            (
+                CheckStatus::NotApplicable,
+                "PCIe TP>1 checks require at least two selected GPUs.",
+            )
+        } else {
+            (
+                CheckStatus::Unverified,
+                "No GPUs were selected or detected for PCIe topology checks.",
+            )
         };
-    }
+        vec![Check {
+            id: "pcie.interconnect".into(),
+            name: "PCIe TP>1 preflight".into(),
+            status,
+            expected: None,
+            actual: Some(probe.interconnect.description().into()),
+            detail: detail.into(),
+            remediation: None,
+        }]
+    } else {
+        if matches!(
+            probe.interconnect,
+            Interconnect::SingleGpu | Interconnect::NoGpus
+        ) {
+            notes.push(
+                "Fewer than two GPUs selected; reporting host readiness for PCIe TP>1 serving."
+                    .into(),
+            );
+        }
 
-    if matches!(
-        probe.interconnect,
-        Interconnect::SingleGpu | Interconnect::NoGpus
-    ) {
-        notes.push(
-            "Fewer than two GPUs selected; reporting host readiness for PCIe TP>1 serving.".into(),
-        );
-    }
+        let params_text = std::fs::read_to_string(nvidia_params_path);
+        let params_result = params_text
+            .as_deref()
+            .map_err(|error| format!("cannot read {}: {error}", nvidia_params_path.display()));
+        let mut checks = check_nvidia_params(params_result);
+        let cmdline = std::fs::read_to_string(cmdline_path).ok();
+        checks.push(check_iommu(sysfs_root, &gpu_bdfs, cmdline.as_deref()));
+        checks.push(check_acs(sysfs_root, &bridges));
+        checks
+    };
 
-    let params_text = std::fs::read_to_string(nvidia_params_path);
-    let params_result = params_text
-        .as_deref()
-        .map_err(|error| format!("cannot read {}: {error}", nvidia_params_path.display()));
-    let mut checks = check_nvidia_params(params_result);
-
-    let cmdline = std::fs::read_to_string(cmdline_path).ok();
-    checks.push(check_iommu(sysfs_root, &gpu_bdfs, cmdline.as_deref()));
-    checks.push(check_acs(sysfs_root, &bridges));
+    checks.extend(spark_check);
 
     Report {
         platform: "linux",
@@ -379,74 +402,34 @@ pub(crate) fn format_run_check_error(failed: &[Check]) -> String {
 /// the first non-NVLink pair. Returns `None` when NVML cannot be loaded or queried.
 #[cfg(target_os = "linux")]
 fn all_pairs_nvlink_by_pci_bdfs(gpu_bdfs: &[String]) -> Option<bool> {
-    use std::ffi::{CString, c_char, c_int, c_uint, c_void};
-
-    type Device = *mut c_void;
-    const NVML_P2P_CAPS_INDEX_NVLINK: c_uint = 2;
-    const NVML_P2P_STATUS_OK: c_uint = 0;
+    use flare_helios::nvml::{Nvml, P2P_CAPS_INDEX_NVLINK, P2P_STATUS_OK};
+    use std::ffi::CString;
 
     if gpu_bdfs.len() <= 1 {
         return Some(false);
     }
-    // SAFETY: Only the system NVML library is loaded and kept alive for the duration of this call.
-    let library = unsafe { libloading::Library::new("libnvidia-ml.so.1") }.ok()?;
-    // SAFETY: Function signatures match nvml.h; shutdown balances init before library drop.
-    unsafe {
-        let init = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")
-            .ok()?;
-        let shutdown = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")
-            .ok()?;
-        let get_by_pci = library
-            .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByPciBusId_v2\0",
-            )
-            .ok()?;
-        let get_p2p = library
-            .get::<unsafe extern "C" fn(Device, Device, c_uint, *mut c_uint) -> c_int>(
-                b"nvmlDeviceGetP2PStatus\0",
-            )
-            .ok()?;
-        if init() != 0 {
-            return None;
-        }
-        let result = (|| -> Option<bool> {
-            let mut handles = Vec::with_capacity(gpu_bdfs.len());
-            for bdf in gpu_bdfs {
-                let c_bdf = CString::new(bdf.as_str()).ok()?;
-                let mut device: Device = std::ptr::null_mut();
-                if get_by_pci(c_bdf.as_ptr(), &mut device) != 0 {
-                    return None;
-                }
-                handles.push(device);
-            }
-            for i in 0..handles.len() {
-                for j in (i + 1)..handles.len() {
-                    let mut status: c_uint = 0;
-                    if get_p2p(
-                        handles[i],
-                        handles[j],
-                        NVML_P2P_CAPS_INDEX_NVLINK,
-                        &mut status,
-                    ) != 0
-                        || status != NVML_P2P_STATUS_OK
-                    {
-                        return Some(false);
-                    }
-                }
-            }
-            Some(true)
-        })();
-        let _ = shutdown();
-        result
+    let nvml = Nvml::load().ok()?;
+    let mut handles = Vec::with_capacity(gpu_bdfs.len());
+    for bdf in gpu_bdfs {
+        let c_bdf = CString::new(bdf.as_str()).ok()?;
+        let device = nvml.device_by_pci_bus_id(&c_bdf).ok()?;
+        handles.push(device);
     }
+    for i in 0..handles.len() {
+        for j in (i + 1)..handles.len() {
+            let status = nvml.device_p2p_status(handles[i], handles[j], P2P_CAPS_INDEX_NVLINK)?;
+            if status != Ok(P2P_STATUS_OK) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Render a human-readable `flare doctor` report into `canvas`.
 pub fn render(report: &Report, mut canvas: Canvas) -> String {
     let color = canvas.is_color();
-    canvas.open("Flare doctor · PCIe TP>1 preflight");
+    canvas.open("Flare doctor · Host preflight");
     canvas.row("platform", report.platform);
     canvas.row("interconnect", report.interconnect.description());
     canvas.row(
@@ -493,7 +476,7 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
 
     let mut remediations = Vec::new();
     for check in &report.checks {
-        if matches!(check.status, CheckStatus::Fail | CheckStatus::Unverified)
+        if matches!(check.status, CheckStatus::Fail | CheckStatus::Warn | CheckStatus::Unverified)
             && let Some(hint) = &check.remediation
             && !remediations.contains(hint)
         {
@@ -507,26 +490,12 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
         }
     }
 
-    let passed = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Pass)
-        .count();
-    let failed = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Fail)
-        .count();
-    let unverified = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::Unverified)
-        .count();
-    let na = report
-        .checks
-        .iter()
-        .filter(|c| c.status == CheckStatus::NotApplicable)
-        .count();
+    let count = |status| report.checks.iter().filter(|c| c.status == status).count();
+    let passed = count(CheckStatus::Pass);
+    let failed = count(CheckStatus::Fail);
+    let warnings = count(CheckStatus::Warn);
+    let unverified = count(CheckStatus::Unverified);
+    let na = count(CheckStatus::NotApplicable);
 
     let mut summary = Vec::new();
     if passed > 0 {
@@ -534,6 +503,11 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
     }
     if failed > 0 {
         summary.push(format!("{failed} failed"));
+    }
+    if warnings == 1 {
+        summary.push("1 warning".into());
+    } else if warnings > 1 {
+        summary.push(format!("{warnings} warnings"));
     }
     if unverified > 0 {
         summary.push(format!("{unverified} unverified"));
@@ -546,13 +520,11 @@ pub fn render(report: &Report, mut canvas: Canvas) -> String {
     if failed > 0 {
         canvas.row("status", &CheckStatus::Fail.styled(color));
     } else if unverified > 0 {
-        canvas.row(
-            "status",
-            &format!(
-                "{} (run with sudo to complete privileged checks)",
-                CheckStatus::Unverified.styled(color)
-            ),
-        );
+        canvas.row("status", &CheckStatus::Unverified.styled(color));
+    } else if warnings > 0 {
+        canvas.row("status", &CheckStatus::Warn.styled(color));
+    } else if passed == 0 && na > 0 {
+        canvas.row("status", &CheckStatus::NotApplicable.styled(color));
     } else {
         canvas.row("status", &CheckStatus::Pass.styled(color));
     }
@@ -678,12 +650,12 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
 
     let dwords_raw = params.get("RegistryDwords").map(String::as_str).unwrap_or("");
     let dwords = parse_registry_dwords(dwords_raw);
-    for (id, key, expected_val, expected_display) in EXPECTED_REGISTRY_DWORDS {
+    for (id, key, expected_vals, expected_display) in EXPECTED_REGISTRY_DWORDS {
         let actual = dwords.get(key).cloned();
         let matches = actual
             .as_deref()
             .and_then(parse_u64_param)
-            .is_some_and(|v| v == expected_val);
+            .is_some_and(|v| expected_vals.contains(&v));
         checks.push(Check {
             id: id.into(),
             name: format!("RegistryDwords {key}"),
@@ -1224,23 +1196,8 @@ fn probe_linux_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuPro
 
 #[cfg(target_os = "linux")]
 fn probe_nvml_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuProbe> {
-    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-
-    type Device = *mut c_void;
-
-    #[repr(C)]
-    struct PciInfo {
-        _bus_id_legacy: [c_char; 16],
-        _domain: c_uint,
-        _bus: c_uint,
-        _device: c_uint,
-        _device_id: c_uint,
-        _subsystem_id: c_uint,
-        bus_id: [c_char; 32],
-    }
-
-    const NVML_P2P_CAPS_INDEX_NVLINK: c_uint = 2;
-    const NVML_P2P_STATUS_OK: c_uint = 0;
+    use flare_helios::nvml::{Device, Nvml, P2P_CAPS_INDEX_NVLINK, P2P_STATUS_OK};
+    use std::ffi::CString;
 
     // Resolve explicit --gpus or inherited CUDA_VISIBLE_DEVICES before loading NVML.
     let explicit_selection: Option<Vec<String>> = if !requested.is_empty() {
@@ -1262,201 +1219,120 @@ fn probe_nvml_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuProb
         None
     };
 
-    // SAFETY: Only the system NVML library is loaded and kept alive for the duration of this call.
-    let library = unsafe { libloading::Library::new("libnvidia-ml.so.1") }
-        .map_err(|error| format!("cannot load libnvidia-ml.so.1: {error}"))?;
+    let nvml = Nvml::load()?;
+    let total = nvml
+        .device_count()
+        .map_err(|code| format!("nvmlDeviceGetCount_v2 failed with NVML error {code}"))?;
 
-    // SAFETY: Function signatures and PciInfo match nvml.h; all output pointers are valid.
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        let code = init();
-        if code != 0 {
-            return Err(format!("nvmlInit_v2 failed with NVML error {code}").into());
-        }
-        let result = (|| -> Result<GpuProbe> {
-            let get_count = library
-                .get::<unsafe extern "C" fn(*mut c_uint) -> c_int>(b"nvmlDeviceGetCount_v2\0")?;
-            let get_by_index = library.get::<unsafe extern "C" fn(c_uint, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByIndex_v2\0",
-            )?;
-            let get_by_uuid = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> c_int>(
-                    b"nvmlDeviceGetHandleByUUID\0",
-                )?;
-            let get_name = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetName\0",
-                )?;
-            let get_uuid = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetUUID\0",
-                )?;
-            let get_pci = library.get::<unsafe extern "C" fn(Device, *mut PciInfo) -> c_int>(
-                b"nvmlDeviceGetPciInfo_v3\0",
-            )?;
-            let get_p2p = library
-                .get::<unsafe extern "C" fn(Device, Device, c_uint, *mut c_uint) -> c_int>(
-                    b"nvmlDeviceGetP2PStatus\0",
-                )
-                .ok();
-
-            let mut total: c_uint = 0;
-            let code = get_count(&mut total);
-            if code != 0 {
-                return Err(format!("nvmlDeviceGetCount_v2 failed with NVML error {code}").into());
-            }
-
-            let mut handles: Vec<(u32, Device)> = Vec::new();
-            if let Some(entries) = explicit_selection {
-                // Build UUID lookup table only if a shortened UUID prefix is encountered.
-                let mut all_uuids: Option<Vec<(u32, String, Device)>> = None;
-                for (visible_idx, entry) in entries.iter().enumerate() {
-                    let mut device: Device = std::ptr::null_mut();
-                    let nvml_idx = if let Ok(index) = entry.parse::<u32>() {
-                        let code = get_by_index(index, &mut device);
-                        if code != 0 {
-                            return Err(format!(
-                                "GPU {index} is unavailable (nvmlDeviceGetHandleByIndex_v2 error {code})"
-                            )
-                            .into());
-                        }
-                        index
-                    } else if entry.len() == 40 {
-                        let c_uuid = CString::new(entry.as_str())?;
-                        let code = get_by_uuid(c_uuid.as_ptr(), &mut device);
-                        if code != 0 {
-                            return Err(format!(
-                                "GPU {entry} is unavailable (nvmlDeviceGetHandleByUUID error {code})"
-                            )
-                            .into());
-                        }
-                        visible_idx as u32
-                    } else {
-                        let list = match all_uuids.as_ref() {
-                            Some(list) => list,
-                            None => {
-                                let mut list = Vec::with_capacity(total as usize);
-                                for idx in 0..total {
-                                    let mut candidate: Device = std::ptr::null_mut();
-                                    if get_by_index(idx, &mut candidate) == 0 {
-                                        let mut buf = [0 as c_char; 96];
-                                        if get_uuid(candidate, buf.as_mut_ptr(), 96) == 0 {
-                                            let uuid = CStr::from_ptr(buf.as_ptr())
-                                                .to_string_lossy()
-                                                .into_owned();
-                                            list.push((idx, uuid, candidate));
-                                        }
-                                    }
-                                }
-                                all_uuids.insert(list)
-                            }
-                        };
-                        let matches: Vec<_> = list
-                            .iter()
-                            .filter(|(_, uuid, _)| uuid.starts_with(entry.as_str()))
-                            .collect();
-                        let [matched] = matches.as_slice() else {
-                            return Err(format!(
-                                "CUDA_VISIBLE_DEVICES entry {entry:?} does not uniquely identify one GPU"
-                            )
-                            .into());
-                        };
-                        device = matched.2;
-                        matched.0
-                    };
-                    handles.push((nvml_idx, device));
-                }
+    let mut handles: Vec<(u32, Device)> = Vec::new();
+    if let Some(entries) = explicit_selection {
+        // Build UUID lookup table only if a shortened UUID prefix is encountered.
+        let mut all_uuids: Option<Vec<(u32, String, Device)>> = None;
+        for (visible_idx, entry) in entries.iter().enumerate() {
+            let (nvml_idx, device) = if let Ok(index) = entry.parse::<u32>() {
+                let device = nvml.device_by_index(index).map_err(|code| {
+                    format!("GPU {index} is unavailable (nvmlDeviceGetHandleByIndex_v2 error {code})")
+                })?;
+                (index, device)
+            } else if entry.len() == 40 {
+                let c_uuid = CString::new(entry.as_str())?;
+                let device = nvml.device_by_uuid(&c_uuid).map_err(|code| {
+                    format!("GPU {entry} is unavailable (nvmlDeviceGetHandleByUUID error {code})")
+                })?;
+                let nvml_idx = nvml
+                    .device_index(device)
+                    .and_then(|res| res.ok())
+                    .unwrap_or(visible_idx as u32);
+                (nvml_idx, device)
             } else {
-                for index in 0..total {
-                    let mut device: Device = std::ptr::null_mut();
-                    let code = get_by_index(index, &mut device);
-                    if code != 0 {
-                        return Err(format!(
-                            "nvmlDeviceGetHandleByIndex_v2({index}) failed with NVML error {code}"
-                        )
-                        .into());
+                let list = match all_uuids.as_ref() {
+                    Some(list) => list,
+                    None => {
+                        let mut list = Vec::with_capacity(total as usize);
+                        for idx in 0..total {
+                            if let Ok(candidate) = nvml.device_by_index(idx)
+                                && let Ok(uuid) = nvml.device_uuid(candidate)
+                            {
+                                list.push((idx, uuid, candidate));
+                            }
+                        }
+                        all_uuids.insert(list)
                     }
-                    handles.push((index, device));
-                }
-            }
-
-            let mut gpus = Vec::with_capacity(handles.len());
-            for &(index, device) in &handles {
-                let mut name_buf = [0 as c_char; 256];
-                let name = if get_name(device, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0
-                {
-                    CStr::from_ptr(name_buf.as_ptr())
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    format!("NVIDIA GPU {index}")
                 };
-                let mut uuid_buf = [0 as c_char; 96];
-                let uuid = if get_uuid(device, uuid_buf.as_mut_ptr(), uuid_buf.len() as c_uint) == 0
-                {
-                    CStr::from_ptr(uuid_buf.as_ptr())
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    String::new()
-                };
-                let mut pci: PciInfo = std::mem::zeroed();
-                let code = get_pci(device, &mut pci);
-                if code != 0 {
+                let matches: Vec<_> = list
+                    .iter()
+                    .filter(|(_, uuid, _)| uuid.starts_with(entry.as_str()))
+                    .collect();
+                let [matched] = matches.as_slice() else {
                     return Err(format!(
-                        "nvmlDeviceGetPciInfo_v3({index}) failed with NVML error {code}"
+                        "CUDA_VISIBLE_DEVICES entry {entry:?} does not uniquely identify one GPU"
                     )
                     .into());
-                }
-                let raw_bus_id = CStr::from_ptr(pci.bus_id.as_ptr()).to_string_lossy();
-                let pci_bus_id = normalize_pci_bdf(&raw_bus_id)
-                    .unwrap_or_else(|| raw_bus_id.to_ascii_lowercase());
-                gpus.push(InspectedGpu {
-                    index,
-                    name,
-                    pci_bus_id,
-                    uuid,
-                });
-            }
-
-            let interconnect = if handles.is_empty() {
-                Interconnect::NoGpus
-            } else if handles.len() == 1 {
-                Interconnect::SingleGpu
-            } else if let Some(get_p2p) = get_p2p {
-                let mut nvlink_pairs = 0usize;
-                let mut pcie_pairs = 0usize;
-                for i in 0..handles.len() {
-                    for j in (i + 1)..handles.len() {
-                        let mut status: c_uint = 0;
-                        let code =
-                            get_p2p(handles[i].1, handles[j].1, NVML_P2P_CAPS_INDEX_NVLINK, &mut status);
-                        if code == 0 && status == NVML_P2P_STATUS_OK {
-                            nvlink_pairs += 1;
-                        } else {
-                            pcie_pairs += 1;
-                        }
-                    }
-                }
-                match (nvlink_pairs > 0, pcie_pairs > 0) {
-                    (true, false) => Interconnect::NvLink,
-                    (true, true) => Interconnect::Mixed,
-                    (false, _) => Interconnect::Pcie,
-                }
-            } else {
-                Interconnect::Pcie
+                };
+                (matched.0, matched.2)
             };
-
-            Ok(GpuProbe {
-                gpus,
-                interconnect,
-                notes: Vec::new(),
-            })
-        })();
-        let _ = shutdown();
-        result
+            handles.push((nvml_idx, device));
+        }
+    } else {
+        for index in 0..total {
+            let device = nvml.device_by_index(index).map_err(|code| {
+                format!("nvmlDeviceGetHandleByIndex_v2({index}) failed with NVML error {code}")
+            })?;
+            handles.push((index, device));
+        }
     }
+
+    let mut gpus = Vec::with_capacity(handles.len());
+    for &(index, device) in &handles {
+        let name = nvml
+            .device_name(device)
+            .unwrap_or_else(|_| format!("NVIDIA GPU {index}"));
+        let uuid = nvml.device_uuid(device).unwrap_or_default();
+        let pci = nvml.device_pci_info(device).map_err(|code| {
+            format!("nvmlDeviceGetPciInfo_v3({index}) failed with NVML error {code}")
+        })?;
+        let raw_bus_id = pci.bus_id_lossy();
+        let pci_bus_id =
+            normalize_pci_bdf(&raw_bus_id).unwrap_or_else(|| raw_bus_id.to_ascii_lowercase());
+        gpus.push(InspectedGpu {
+            index,
+            name,
+            pci_bus_id,
+            uuid,
+        });
+    }
+
+    let interconnect = if handles.is_empty() {
+        Interconnect::NoGpus
+    } else if handles.len() == 1 {
+        Interconnect::SingleGpu
+    } else {
+        let mut nvlink_pairs = 0usize;
+        let mut pcie_pairs = 0usize;
+        for i in 0..handles.len() {
+            for j in (i + 1)..handles.len() {
+                let is_nvlink = nvml
+                    .device_p2p_status(handles[i].1, handles[j].1, P2P_CAPS_INDEX_NVLINK)
+                    .is_some_and(|status| status == Ok(P2P_STATUS_OK));
+                if is_nvlink {
+                    nvlink_pairs += 1;
+                } else {
+                    pcie_pairs += 1;
+                }
+            }
+        }
+        match (nvlink_pairs > 0, pcie_pairs > 0) {
+            (true, false) => Interconnect::NvLink,
+            (true, true) => Interconnect::Mixed,
+            (false, _) => Interconnect::Pcie,
+        }
+    };
+
+    Ok(GpuProbe {
+        gpus,
+        interconnect,
+        notes: Vec::new(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1502,23 +1378,91 @@ mod tests {
 ResmanDebugLevel: 4294967295
 EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 1
-RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1"
+RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1"
 "#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gb10_and_n1x_without_cx7_skip_fabric_preflight() {
+        use flare_helios::core::naming::GB10_DEVICES;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path();
+        let gpu = sysfs.join("bus/pci/devices/000f:01:00.0");
+        fs::create_dir_all(&gpu).unwrap();
+        fs::write(gpu.join("vendor"), "0x10de\n").unwrap();
+        let report = |interconnect| {
+            evaluate_linux_host(
+                GpuProbe {
+                    gpus: Vec::new(),
+                    interconnect,
+                    notes: Vec::new(),
+                },
+                sysfs,
+                &sysfs.join("params"),
+                &sysfs.join("cmdline"),
+                || panic!("RoCE discovery must be skipped when there is no CX7 adapter"),
+            )
+        };
+
+        fs::write(gpu.join("device"), "0x2b85\n").unwrap();
+        assert!(
+            report(Interconnect::SingleGpu)
+                .checks
+                .iter()
+                .all(|check| check.id != "spark.cx7")
+        );
+
+        for device in GB10_DEVICES {
+            fs::write(gpu.join("device"), format!("0x{device:04x}\n")).unwrap();
+            let report = report(Interconnect::SingleGpu);
+            assert!(report.ok);
+            assert_eq!(report.checks.len(), 2);
+            assert!(
+                report.checks.iter().any(|check| check.id == "pcie.interconnect")
+            );
+            let cx7 = report
+                .checks
+                .iter()
+                .find(|check| check.id == "spark.cx7")
+                .unwrap();
+            assert!(
+                report.checks.iter().all(|check| check.status == CheckStatus::NotApplicable)
+            );
+            assert_eq!(
+                serde_json::to_value(cx7).unwrap()["status"],
+                "not_applicable"
+            );
+            assert!(!render(&report, Canvas::sized(100, false)).contains("PASS"));
+        }
+
+        let report = report(Interconnect::NoGpus);
+        assert!(report.ok);
+        assert!(!report.all_verified);
+        let pcie = report
+            .checks
+            .iter()
+            .find(|check| check.id == "pcie.interconnect")
+            .unwrap();
+        assert_eq!(pcie.status, CheckStatus::Unverified);
+    }
 
     #[test]
     fn nvidia_params_parser_and_checks_validate_all_required_fields() {
         let checks = check_nvidia_params(Ok(HEALTHY_NVIDIA_PARAMS));
-        assert_eq!(checks.len(), 7);
+        assert_eq!(checks.len(), 6);
         assert!(
             checks.iter().all(|c| c.status == CheckStatus::Pass),
             "{checks:#?}"
         );
 
-        // Decimal ForceP2P=17 equals 0x11; extra whitespace and extra keys are accepted.
+        // Decimal ForceP2P=17 equals 0x11; RMPcieP2PType=1 (forced BAR1) and 2 (auto) are both
+        // accepted; extra whitespace and extra keys (including redundant EnableResizableBar=1 in
+        // RegistryDwords) are accepted.
         let variant = r#"
 EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 1
-RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=2; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;"
+RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=1; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;"
 "#;
         let checks = check_nvidia_params(Ok(variant));
         assert!(
@@ -1526,10 +1470,30 @@ RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=
             "{checks:#?}"
         );
 
+        // Out-of-range RMPcieP2PType=3 or omitted RMPcieP2PType fails.
+        for bad_val in [Some("3"), None] {
+            let dwords = match bad_val {
+                Some(v) => format!(
+                    "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType={v};GrdmaPciTopoCheckOverride=1"
+                ),
+                None => "ForceP2P=0x11;RMForceP2PType=1;GrdmaPciTopoCheckOverride=1".to_owned(),
+            };
+            let text = format!(
+                "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"{dwords}\"\n"
+            );
+            let checks = check_nvidia_params(Ok(&text));
+            let by_id: BTreeMap<&str, &Check> =
+                checks.iter().map(|c| (c.id.as_str(), c)).collect();
+            assert_eq!(
+                by_id["nvidia.registry_dwords.rm_pcie_p2p_type"].status,
+                CheckStatus::Fail
+            );
+        }
+
         // Missing or wrong values fail individually with expected/actual details.
         let broken = r#"
 EnablePCIERelaxedOrderingMode: 0
-EnableResizableBar: 1
+EnableResizableBar: 0
 RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
 "#;
         let checks = check_nvidia_params(Ok(broken));
@@ -1538,7 +1502,10 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
             CheckStatus::Fail
         );
-        assert_eq!(by_id["nvidia.enable_resizable_bar"].status, CheckStatus::Pass);
+        assert_eq!(
+            by_id["nvidia.enable_resizable_bar"].status,
+            CheckStatus::Fail
+        );
         assert_eq!(
             by_id["nvidia.registry_dwords.force_p2p"].status,
             CheckStatus::Fail
@@ -1555,9 +1522,9 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             by_id["nvidia.registry_dwords.grdma_pci_topo_check_override"].status,
             CheckStatus::Fail
         );
-        assert_eq!(
-            by_id["nvidia.registry_dwords.enable_resizable_bar"].status,
-            CheckStatus::Fail
+        assert!(
+            !by_id.contains_key("nvidia.registry_dwords.enable_resizable_bar"),
+            "EnableResizableBar is verified via the top-level driver param, not duplicated in RegistryDwords"
         );
         assert!(
             by_id["nvidia.registry_dwords.force_p2p"]
@@ -1733,6 +1700,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert_eq!(reads, vec![(0x100, 4), (0x120, 4)]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn iommu_check_distinguishes_off_identity_dma_and_old_kernels() {
         let dir = tempfile::tempdir().unwrap();
@@ -1774,6 +1742,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert_eq!(fallback_unknown.status, CheckStatus::Unverified);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn acs_check_against_synthetic_sysfs_reports_pass_fail_and_unverified() {
         let dir = tempfile::tempdir().unwrap();
@@ -1851,6 +1820,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             dir.path(),
             &dir.path().join("missing-params"),
             &dir.path().join("missing-cmdline"),
+            || panic!("RoCE discovery must be skipped on this host"),
         );
         assert!(report.ok);
         assert!(!report.pcie_tp_checks_required);
@@ -1879,7 +1849,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         // Healthy params + IOMMU pass `evaluate_run_basic_checks` even when ACS config is absent/enabled.
         fs::write(
             &params,
-            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1\"\n",
+            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n",
         )
         .unwrap();
         let healthy = evaluate_run_basic_checks(&bdfs, dir.path(), &params, &cmdline);
@@ -1909,7 +1879,9 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             interconnect: Interconnect::Pcie,
             notes: Vec::new(),
         };
-        let report = evaluate_linux_host(pcie_probe, dir.path(), &params, &cmdline);
+        let report = evaluate_linux_host(pcie_probe, dir.path(), &params, &cmdline, || {
+            panic!("RoCE discovery must be skipped on this host")
+        });
         assert!(!report.ok);
         let plain = render(&report, Canvas::sized(100, false));
         assert!(plain.contains("Flare doctor"), "{plain}");

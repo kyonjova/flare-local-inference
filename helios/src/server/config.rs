@@ -17,6 +17,139 @@ use crate::{
 };
 use serde_json::Value;
 
+#[derive(PartialEq, Eq)]
+struct FrontendCacheKey {
+    assets: Option<Value>,
+    frontend: Option<Value>,
+    template_defaults: Option<Value>,
+    contract_frontend: Option<Value>,
+}
+
+pub(crate) struct PreloadedFrontend {
+    key: FrontendCacheKey,
+    frontend: Frontend,
+}
+
+fn frontend_cache_key(object: &serde_json::Map<String, Value>) -> FrontendCacheKey {
+    FrontendCacheKey {
+        assets: object.get("assets").cloned(),
+        frontend: object.get("frontend").cloned(),
+        template_defaults: object.get("template_defaults").cloned(),
+        contract_frontend: object
+            .get("model_contract")
+            .and_then(|c| c.get("frontend"))
+            .cloned(),
+    }
+}
+
+fn load_frontend_inner(
+    object: &serde_json::Map<String, Value>,
+    frontend_settings: &FrontendSettings,
+    contract_frontend: &crate::model::contract::FrontendContract,
+) -> Result<Frontend> {
+    let assets = object
+        .get("assets")
+        .and_then(Value::as_object)
+        .ok_or("assets must contain verified frontend descriptors")?;
+    let jinja = matches!(
+        frontend_settings.prompt_encoder,
+        crate::frontend::PromptEncoder::Jinja
+    );
+    let expected = if jinja {
+        &["tokenizer", "chat_template"][..]
+    } else {
+        &["tokenizer"][..]
+    };
+    if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
+        return Err(
+            format!("runtime assets must contain exactly {}", expected.join(" and ")).into(),
+        );
+    }
+    let asset = |name: &str| -> Result<Asset> {
+        let descriptor = assets
+            .get(name)
+            .ok_or_else(|| format!("missing asset {name}"))?;
+        Ok(Asset {
+            range: match (descriptor.get("offset"), descriptor.get("nbytes")) {
+                (None, None) => None,
+                (Some(offset), Some(size)) => Some((
+                    offset.as_u64().ok_or("invalid asset offset")?,
+                    usize::try_from(size.as_u64().ok_or("invalid asset size")?)
+                        .map_err(|_| "asset size exceeds usize")?,
+                )),
+                _ => return Err("asset range requires offset and nbytes".into()),
+            },
+            path: descriptor
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("asset path must be a string")?
+                .into(),
+            sha256: descriptor
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or("asset sha256 must be a string")?
+                .into(),
+        })
+    };
+    let mut defaults = match object.get("template_defaults") {
+        None => serde_json::Map::new(),
+        Some(Value::Object(defaults)) => defaults.clone(),
+        _ => return Err("template_defaults must be an object".into()),
+    };
+    defaults
+        .entry("add_generation_prompt")
+        .or_insert(Value::Bool(true));
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: asset("tokenizer")?,
+            tokens: frontend_settings.tokenizer.clone(),
+            chat_template: jinja.then(|| asset("chat_template")).transpose()?,
+        },
+        defaults,
+        frontend_settings,
+    )?;
+    let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
+    let frontend = frontend.with_controls(declared);
+    frontend.prepare_token_bytes()?;
+    Ok(frontend)
+}
+
+/// Pre-load the tokenizer and chat template from prepared server config on a background CPU thread.
+pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFrontend> {
+    let object = server_config
+        .as_object()
+        .ok_or("server configuration must be a JSON object")?;
+    let frontend_settings: FrontendSettings = serde_json::from_value(
+        object
+            .get("frontend")
+            .ok_or("prepared frontend settings are required")?
+            .clone(),
+    )
+    .map_err(|error| {
+        crate::ExecutionError::Manifest(crate::Failure::caused_by(
+            "invalid prepared frontend settings",
+            error,
+        ))
+    })?;
+    let contract: crate::model::PreparedContract = serde_json::from_value(
+        object
+            .get("model_contract")
+            .ok_or("prepared model contract is required")?
+            .clone(),
+    )
+    .map_err(|error| {
+        crate::ExecutionError::Manifest(crate::Failure::caused_by(
+            "invalid prepared model contract",
+            error,
+        ))
+    })?;
+    let frontend = load_frontend_inner(object, &frontend_settings, &contract.frontend)?;
+    Ok(PreloadedFrontend {
+        key: frontend_cache_key(object),
+        frontend,
+    })
+}
+
 pub struct Bootstrap {
     pub model: ModelConfig,
     pub frontend: Frontend,
@@ -25,7 +158,15 @@ pub struct Bootstrap {
 }
 impl Bootstrap {
     pub fn load(json: &str, manifest: &ExecutionManifest) -> Result<Self> {
-        Self::load_inner(json, manifest).map_err(|error| match error {
+        Self::load_with_preloaded(json, manifest, None)
+    }
+
+    pub(crate) fn load_with_preloaded(
+        json: &str,
+        manifest: &ExecutionManifest,
+        preloaded: Option<PreloadedFrontend>,
+    ) -> Result<Self> {
+        Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
             crate::Error::Execution(crate::ExecutionError::State(_)) => {
                 crate::ExecutionError::Manifest(crate::Failure::caused_by(error.to_string(), error))
                     .into()
@@ -34,7 +175,11 @@ impl Bootstrap {
         })
     }
 
-    fn load_inner(json: &str, manifest: &ExecutionManifest) -> Result<Self> {
+    fn load_inner(
+        json: &str,
+        manifest: &ExecutionManifest,
+        preloaded: Option<PreloadedFrontend>,
+    ) -> Result<Self> {
         let value: Value = serde_json::from_str(json).map_err(|error| {
             crate::ExecutionError::Manifest(crate::Failure::caused_by(
                 format!("invalid server configuration JSON: {error}"),
@@ -180,18 +325,6 @@ impl Bootstrap {
                         .ok_or("speculative_fixed_width must be an integer or null")
                 })
                 .transpose()?,
-            history_drafts: match object.get("history_drafts") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err("history_drafts must be a boolean".into()),
-            },
-            speculative_proposal_source: crate::scheduler::speculation::ProposalSource::parse(
-                match object.get("speculative_proposal_source") {
-                    None => "mtp",
-                    Some(Value::String(source)) => source,
-                    _ => return Err("speculative_proposal_source must be mtp or copy".into()),
-                },
-            )?,
             speculative_widths: object
                 .get("speculative_widths")
                 .map(|v| {
@@ -224,61 +357,10 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
-        let assets = object
-            .get("assets")
-            .and_then(Value::as_object)
-            .ok_or("assets must contain verified frontend descriptors")?;
-        let jinja = matches!(frontend_settings.prompt_encoder, crate::frontend::PromptEncoder::Jinja);
-        let expected = if jinja { &["tokenizer", "chat_template"][..] } else { &["tokenizer"][..] };
-        if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
-            return Err(format!("runtime assets must contain exactly {}", expected.join(" and ")).into());
-        }
-        let asset = |name: &str| -> Result<Asset> {
-            let descriptor = assets
-                .get(name)
-                .ok_or_else(|| format!("missing asset {name}"))?;
-            Ok(Asset {
-                range: match (descriptor.get("offset"), descriptor.get("nbytes")) {
-                    (None, None) => None,
-                    (Some(offset), Some(size)) => Some((
-                        offset.as_u64().ok_or("invalid asset offset")?,
-                        usize::try_from(size.as_u64().ok_or("invalid asset size")?)
-                            .map_err(|_| "asset size exceeds usize")?,
-                    )),
-                    _ => return Err("asset range requires offset and nbytes".into()),
-                },
-                path: descriptor
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or("asset path must be a string")?
-                    .into(),
-                sha256: descriptor
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .ok_or("asset sha256 must be a string")?
-                    .into(),
-            })
+        let frontend = match preloaded {
+            Some(preloaded) if preloaded.key == frontend_cache_key(object) => preloaded.frontend,
+            _ => load_frontend_inner(object, &frontend_settings, &model.contract.frontend)?,
         };
-        let mut defaults = match object.get("template_defaults") {
-            None => serde_json::Map::new(),
-            Some(Value::Object(defaults)) => defaults.clone(),
-            _ => return Err("template_defaults must be an object".into()),
-        };
-        defaults
-            .entry("add_generation_prompt")
-            .or_insert(Value::Bool(true));
-        let frontend = Frontend::load_with_settings(
-            FrontendAssets {
-                tokenizer: asset("tokenizer")?,
-                tokens: frontend_settings.tokenizer.clone(),
-                chat_template: jinja.then(|| asset("chat_template")).transpose()?,
-            },
-            defaults,
-            &frontend_settings,
-        )?;
-        let declared = crate::model::declared_control_tokens(&frontend, &model.contract.frontend)?;
-        let frontend = frontend.with_controls(declared);
-        if model.max_top_logprobs != 0 { frontend.prepare_token_bytes()?; }
         if frontend_settings
             .image
             .as_ref()
@@ -439,28 +521,7 @@ impl ServerConfig {
 }
 
 pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
-    let live_patches = vision
-        .features_per_request
-        .checked_mul(vision.patches_per_feature)
-        .ok_or("prepared image patch capacity overflow")?;
-    let max_patches_per_image = vision
-        .patch_capacities
-        .last()
-        .copied()
-        .ok_or("vision requires a captured patch capacity")?
-        .min(live_patches);
-    let max_total_patches = context_tokens.checked_mul(vision.patches_per_feature)
-        .ok_or("image context patch capacity overflow")?;
-    if context_tokens == 0 || context_tokens > i32::MAX as usize {
-        return Err("image context capacity must fit positive int32 indices".into());
-    }
-    Ok(ImageLimits {
-        max_images: context_tokens,
-        max_patches_per_image,
-        max_total_patches,
-        patches_per_feature: vision.patches_per_feature,
-        ..ImageLimits::default()
-    })
+    ImageLimits::for_vision(vision, context_tokens)
 }
 
 #[cfg(test)]
@@ -491,7 +552,10 @@ mod tests {
             assert_eq!(limits.patches_per_feature, merge);
             assert_eq!(limits.max_image_tokens_per_prompt(), features * 3);
             assert_eq!(limits.max_image_tokens_per_image(), graph_patches.min(total) / merge);
+            let expected_retention = ((graph_patches.min(total) as u64) * 4096).clamp(16 << 20, 64 << 20);
+            assert_eq!(limits.source_retention_bytes().unwrap(), expected_retention);
             let processor = ImageProcessor::load(ImageSettings::Moonvit {}, limits).unwrap();
+            assert_eq!(processor.preparation_counts().decoded_source_capacity, expected_retention);
             let geometry = processor.geometry(3584, 3584);
             if graph_patches == 65536 {
                 let geometry = geometry.unwrap();
@@ -603,6 +667,8 @@ mod tests {
                 kind: crate::model::contract::ToolParserKind::Atem,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             syntax["reasoning"] = json!(crate::model::contract::ReasoningParser {
                 kind: crate::model::contract::ReasoningParserKind::RecipientHeaders,
@@ -677,6 +743,42 @@ mod tests {
                         .contains("thinking_token_budget")
                 );
             }
+        }
+        {
+            let mut tml_tokenizer = tokenizer.clone();
+            tml_tokenizer
+                .add_special_tokens(
+                    crate::output::tml::CONTROL_MARKERS
+                        .iter()
+                        .map(|&s| tokenizers::AddedToken::from(s, true)),
+                )
+                .unwrap();
+            let mut configured = config.clone();
+            configured["frontend"]["prompt_encoder"] = json!(3);
+            configured["thinking_token_budget"] = json!(16);
+            configured["assets"]["tokenizer"] = asset(
+                "tml-budget-tokenizer.json",
+                tml_tokenizer.to_string(false).unwrap().as_bytes(),
+            );
+            configured["model_contract"]["frontend"]["assistant_marker"] = json!("<|message_model|>");
+            configured["model_contract"]["frontend"]["reasoning"] =
+                json!(crate::model::contract::ReasoningParser {
+                    kind: crate::model::contract::ReasoningParserKind::ContentHeaders,
+                    open: "<|content_thinking|>".into(),
+                    close: "<|end_message|>".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers: vec![],
+                });
+            configured["model_contract"]["frontend"]["tools"] =
+                json!(crate::model::contract::ToolParser {
+                    kind: crate::model::contract::ToolParserKind::TmlJson,
+                    wrapping_newlines: 0,
+                    tag_separator: String::new(),
+                    open: String::new(),
+                    close: String::new(),
+                });
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.thinking_token_budget, Some(16));
         }
         for (selector, expected) in [
             (1, PromptEncoder::DeepseekV4),
@@ -843,6 +945,8 @@ mod tests {
             kind: crate::model::contract::ToolParserKind::QwenCoder,
             wrapping_newlines: 1,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         declared["model_contract"]["frontend"]["reasoning"] =
             json!(crate::model::contract::ReasoningParser {
@@ -879,5 +983,27 @@ mod tests {
                 .contains("invalid prepared frontend settings"),
             "{error}"
         );
+
+        // Preloading a config that omits `template_defaults` must not cause a cache hit when a
+        // subsequent load passes an explicit `"template_defaults": null`.
+        let mut omitted = declared;
+        omitted.as_object_mut().unwrap().remove("template_defaults");
+        let preloaded = preload_frontend(&omitted).unwrap();
+        let mut with_null = omitted;
+        with_null["template_defaults"] = Value::Null;
+        let uncached_err = Bootstrap::load(&with_null.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        let cached_err =
+            Bootstrap::load_with_preloaded(&with_null.to_string(), &manifest, Some(preloaded))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(
+            uncached_err.contains("template_defaults must be an object"),
+            "{uncached_err}"
+        );
+        assert_eq!(cached_err, uncached_err);
     }
 }

@@ -15,11 +15,12 @@ object paths or pointer values. Tensors under types without a declared
 classification are reported as unavailable instead of being treated as weights.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from types import MappingProxyType
 import math
 import re
+import weakref
 
 from . import runtime_core_pb2 as proto
 
@@ -69,6 +70,207 @@ def declare_module_buffers(type_key, fields):
     if not isinstance(type_key, str) or not type_key:
         raise ValueError('declared module types need a module-qualified name')
     MODULE_BUFFER_FIELDS[type_key] = frozenset(fields)
+
+
+@dataclass(frozen=True)
+class PartitionPart:
+    """One byte-geometry slice belonging to an LCM shard inside a tensor view."""
+
+    shard_index: int
+    byte_offset: int
+    outer_rows: int
+    outer_stride_bytes: int
+    atom_row_bytes: int
+    inner_count: int = 1
+    inner_stride_bytes: int = 0
+
+    def __post_init__(self):
+        if type(self.shard_index) is not int or self.shard_index < 0:
+            raise ValueError('partition part shard_index must be a nonnegative integer')
+        if type(self.byte_offset) is not int or self.byte_offset < 0:
+            raise ValueError('partition part byte_offset must be a nonnegative integer')
+        if type(self.outer_rows) is not int or self.outer_rows <= 0:
+            raise ValueError('partition part outer_rows must be a positive integer')
+        if type(self.atom_row_bytes) is not int or self.atom_row_bytes <= 0:
+            raise ValueError('partition part atom_row_bytes must be a positive integer')
+        if type(self.inner_count) is not int or self.inner_count <= 0:
+            raise ValueError('partition part inner_count must be a positive integer')
+        if type(self.inner_stride_bytes) is not int or self.inner_stride_bytes < 0:
+            raise ValueError('partition part inner_stride_bytes must be a nonnegative integer')
+        if self.inner_count == 1:
+            if self.inner_stride_bytes != 0:
+                raise ValueError('partition part inner_stride_bytes must be 0 when inner_count is 1')
+            inner_span = self.atom_row_bytes
+        else:
+            if self.inner_stride_bytes < self.atom_row_bytes:
+                raise ValueError('partition part inner_stride_bytes must be >= atom_row_bytes')
+            inner_span = (self.inner_count - 1) * self.inner_stride_bytes + self.atom_row_bytes
+        if type(self.outer_stride_bytes) is not int or self.outer_stride_bytes < inner_span:
+            raise ValueError('partition part outer_stride_bytes must cover its inner span')
+
+    def to_dict(self) -> dict:
+        return {
+            'shard_index': self.shard_index,
+            'byte_offset': self.byte_offset,
+            'outer_rows': self.outer_rows,
+            'outer_stride_bytes': self.outer_stride_bytes,
+            'atom_row_bytes': self.atom_row_bytes,
+            'inner_count': self.inner_count,
+            'inner_stride_bytes': self.inner_stride_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class Replicated:
+    """Tensor bytes are expected to match across all deployments and ranks."""
+
+    def to_dict(self) -> dict:
+        return {'kind': 'replicated'}
+
+
+@dataclass(frozen=True)
+class Opaque:
+    """Tensor bytes are deployment- or rank-specific with no cross-TP slicing."""
+
+    def to_dict(self) -> dict:
+        return {'kind': 'opaque'}
+
+
+@dataclass(frozen=True)
+class Partitioned:
+    """Tensor bytes assemble from LCM shard atoms described by byte geometry."""
+
+    lcm_shards: int
+    parts: tuple[PartitionPart, ...]
+
+    def __post_init__(self):
+        if type(self.lcm_shards) is not int or self.lcm_shards <= 0:
+            raise ValueError('partitioned spec lcm_shards must be a positive integer')
+        parts = tuple(self.parts)
+        if not parts or any(not isinstance(part, PartitionPart) for part in parts):
+            raise ValueError('partitioned spec requires at least one PartitionPart')
+        for part in parts:
+            if part.shard_index >= self.lcm_shards:
+                raise ValueError(
+                    f'partition part shard_index {part.shard_index} exceeds lcm_shards {self.lcm_shards}'
+                )
+        object.__setattr__(self, 'parts', parts)
+
+    def to_dict(self) -> dict:
+        return {
+            'kind': 'partitioned',
+            'lcm_shards': self.lcm_shards,
+            'parts': [part.to_dict() for part in self.parts],
+        }
+
+
+_PARTITIONS: dict[int, dict] = {}
+
+
+def _drop_partition(key: int) -> None:
+    _PARTITIONS.pop(key, None)
+
+
+def annotate_partition(tensor, spec: Replicated | Partitioned | Opaque):
+    """Attach a generic LCM partition descriptor to a live tensor without retaining it."""
+    if not isinstance(spec, (Replicated, Partitioned, Opaque)):
+        raise TypeError('partition spec must be Replicated, Partitioned, or Opaque')
+    key = id(tensor)
+    fingerprint = (
+        tensor.data_ptr(),
+        tensor.numel(),
+        tensor.element_size(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+    _PARTITIONS[key] = {
+        'reference': weakref.ref(tensor, lambda _ref, k=key: _drop_partition(k)),
+        'fingerprint': fingerprint,
+        'spec': spec,
+    }
+    return tensor
+
+
+def lookup_partition(tensor) -> Replicated | Partitioned | Opaque | None:
+    """Return the partition descriptor attached to `tensor`, or None when unannotated."""
+    entry = _PARTITIONS.get(id(tensor))
+    if entry is None:
+        return None
+    owner = entry['reference']()
+    if owner is not tensor:
+        _drop_partition(id(tensor))
+        return None
+    fingerprint = (
+        tensor.data_ptr(),
+        tensor.numel(),
+        tensor.element_size(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+    if entry['fingerprint'] != fingerprint:
+        raise ValueError(
+            "tensor storage or layout changed after annotate_partition: "
+            f"expected fingerprint {entry['fingerprint']} for {entry['spec']!r}, "
+            f"got {fingerprint}"
+        )
+    return entry['spec']
+
+
+def partition_dim0(tensor, lcm_shards: int, shard_indices: Sequence[int]) -> Partitioned:
+    """Build a contiguous dim-0 partition descriptor across `shard_indices`."""
+    indices = tuple(int(index) for index in shard_indices)
+    if not indices:
+        raise ValueError('partition_dim0 requires at least one shard index')
+    if tensor.ndim < 1 or not tensor.is_contiguous():
+        raise ValueError('partition_dim0 requires a contiguous tensor with at least one axis')
+    total_bytes = tensor.numel() * tensor.element_size()
+    if tensor.shape[0] % len(indices) != 0 or total_bytes % len(indices) != 0:
+        raise ValueError(
+            f'dim-0 extent {tensor.shape[0]} is not divisible by {len(indices)} shard indices'
+        )
+    part_bytes = total_bytes // len(indices)
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard,
+                byte_offset=pos * part_bytes,
+                outer_rows=1,
+                outer_stride_bytes=part_bytes,
+                atom_row_bytes=part_bytes,
+            )
+            for pos, shard in enumerate(indices)
+        ),
+    )
+
+
+def partition_dim1(tensor, lcm_shards: int, shard_indices: Sequence[int]) -> Partitioned:
+    """Build a contiguous dim-1 column-sharded partition descriptor across `shard_indices`."""
+    indices = tuple(int(index) for index in shard_indices)
+    if not indices:
+        raise ValueError('partition_dim1 requires at least one shard index')
+    if tensor.ndim < 2 or not tensor.is_contiguous():
+        raise ValueError('partition_dim1 requires a contiguous tensor with at least two axes')
+    if tensor.shape[1] % len(indices) != 0:
+        raise ValueError(
+            f'dim-1 extent {tensor.shape[1]} is not divisible by {len(indices)} shard indices'
+        )
+    outer_rows = int(tensor.shape[0])
+    row_bytes = int(tensor.stride(0)) * tensor.element_size()
+    atom_row_bytes = row_bytes // len(indices)
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard,
+                byte_offset=pos * atom_row_bytes,
+                outer_rows=outer_rows,
+                outer_stride_bytes=row_bytes,
+                atom_row_bytes=atom_row_bytes,
+            )
+            for pos, shard in enumerate(indices)
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -228,9 +430,12 @@ def _members(value):
     return [(f'.{field.name}', getattr(value, field.name)) for field in fields(value)]
 
 
-def reproduction_arguments(model, plan, *, compiled_forwards, multi_host=False):
-    """Build canonical `ignition export` arguments reproducing `plan` without host-local paths."""
+def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+    """Build canonical `<prog> export` arguments reproducing `plan` without host-local paths."""
+    from dataclasses import replace
     from pathlib import Path
+    from ignition.parameters import ParameterContext
+    from ignition.registry import current_prog
 
     if model.directory is not None:
         target = Path(model.directory).name
@@ -238,136 +443,101 @@ def reproduction_arguments(model, plan, *, compiled_forwards, multi_host=False):
         target = f'{plan.checkpoint.repository}@{plan.checkpoint.revision}'
     else:
         target = plan.checkpoint.repository
-    args = ['ignition', 'export', target]
-    if multi_host:
-        args.extend(['--ranks', str(plan.world_size)])
-        if plan.roce_ring:
-            args.append('--roce-ring')
-        if plan.roce_chain:
-            args.append('--roce-chain')
-    else:
-        gpus = '0' if plan.world_size == 1 else f'0-{plan.world_size - 1}'
-        args.extend(['--gpus', gpus])
-    supports_cp = any(costs.page_tokens for costs in plan.recipe.ranks.values())
-    if not plan.context_parallel:
-        if supports_cp:
-            args.append('--no-context-parallel')
-    elif plan.context_parallel_size is not None and plan.context_parallel_size != plan.world_size:
-        args.extend(['--dcp-size', str(plan.context_parallel_size)])
-    args.extend(['--max-concurrency', str(plan.concurrency)])
-    if plan.recipe.max_images:
-        if plan.language_model_only:
-            args.append('--language-model-only')
-        else:
-            args.extend(['--image-concurrency', str(plan.image_concurrency)])
-    args.extend(['--prefill-chunk-size', str(plan.prefill_chunk)])
-    if plan.expert_scale_compression is not None:
-        args.extend(['--expert-scale-compression', plan.expert_scale_compression])
-    if getattr(plan, 'prompt_logprobs', False):
-        args.append('--prompt-logprobs')
-    if plan.mixed_prefill:
-        args.append('--mixed-prefill')
-    if plan.recipe.speculation is not None:
-        if (s := plan.speculation) is None:
-            args.append('--no-mtp')
-        else:
-            if s.method is not None:
-                args.extend(['--speculative-method', s.method])
-            args.extend(['--mtp-draft-tokens', str(s.draft_tokens)])
-            if s.mtp_only:
-                args.append('--mtp-only')
-            if not s.adaptive:
-                args.append('--no-mtp-adaptive-verification')
-            if s.draft_tokens > 0:
-                if plan.speculative_token_capacity:
-                    args.extend(['--speculative-token-capacity', str(plan.speculative_token_capacity)])
-                if s.packed_verification and s.graph_budget is not None:
-                    args.extend(['--speculative-graph-budget', str(s.graph_budget)])
-                if s.draft_body_quantization is not None:
-                    args.extend(['--draft-body-quantization', s.draft_body_quantization])
-                if s.draft_head_quantization is not None:
-                    args.extend(['--draft-head-quantization', s.draft_head_quantization])
-                if s.markov_head_quantization is not None:
-                    args.extend(['--markov-head-quantization', s.markov_head_quantization])
-                if s.vocabulary_parallel_sampling:
-                    args.append('--vocabulary-parallel-sampling')
-    if plan.online_mxfp8:
-        args.append('--online-mxfp8')
-        if plan.online_mxfp8_scope:
-            args.extend(['--online-mxfp8-scope', plan.online_mxfp8_scope])
-    if plan.mla_compute_mode and plan.mla_compute_mode != 'auto':
-        args.extend(['--mla-compute-mode', plan.mla_compute_mode])
-    if plan.force_moe_decode_a16:
-        args.append('--force-moe-decode-a16')
-    if getattr(plan, 'native_dense_activations', False):
-        args.append('--native-dense-activations')
-    if plan.shard_hyperconnections:
-        args.append('--shard-hyperconnections')
-    if plan.joint_tuning:
-        args.append('--joint-tuning')
-    if not plan.stream_overlap and plan.recipe.stream_overlap:
-        args.append('--no-stream-overlap')
-    if plan.collective_tuning:
-        args.extend(['--collective-tuning', plan.collective_tuning])
-    if effort := getattr(plan, 'autotune_effort', ''):
-        args.extend(['--autotune-effort', effort])
-    if getattr(plan, 'lock_gpu_clocks', False):
-        args.append('--lock-gpu-clocks')
-    if not compiled_forwards:
-        args.append('--no-compile')
-    return args
+    params = plan.parameters
+    updates = {}
+    if compiled_forwards is not None:
+        updates['compiled_forwards'] = bool(compiled_forwards)
+    if multi_host is not None:
+        updates['multi_host'] = bool(multi_host)
+    if params.tensor_parallel is None:
+        updates['tensor_parallel'] = plan.world_size
+    if updates:
+        params = replace(params, **updates)
+    context = ParameterContext(
+        recipe=plan.recipe,
+        checkpoint=plan.checkpoint,
+        root=params,
+        defaults=plan.recipe.parameters,
+        gpus=plan.gpus,
+        world_size=plan.world_size,
+    )
+    program = current_prog() if prog is None else prog
+    return [program, 'export', target, *params.reproduction_args(context)]
 
 
-def from_plan(model, plan, *, compiled_forwards, multi_host=False):
+SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
+SCOPE_COMBINE = 'PREPARATION_PARAMETER_SCOPE_COMBINE'
+SCOPE_TARGET_WEIGHT = 'PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT'
+SCOPE_DRAFT_WEIGHT = 'PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT'
+
+
+def _preparation_value(value):
+    if isinstance(value, bool):
+        return {'bool_value': value}
+    if isinstance(value, int):
+        return {'uint_value': value} if value >= 0 else {'int_value': value}
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('preparation parameter float value must be finite')
+        return {'float_value': value}
+    if isinstance(value, str):
+        return {'string_value': value}
+    if isinstance(value, (list, tuple)):
+        return {'list_value': {'values': [_preparation_value(item) for item in value]}}
+    raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
+
+
+def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+    """Build a `PreparationManifest` exclusively from `plan.parameters` and checkpoint provenance."""
+    from dataclasses import replace
+    from ignition.parameters import ParameterContext, ParameterScope
     from .source_identity import source_identity
 
-    result = dict(version=1, recipe=plan.recipe.name, source_identity=source_identity(),
-        checkpoint_repository=plan.checkpoint.repository,
-        checkpoint_revision=plan.checkpoint.revision if model.directory is None else '',
-        local_checkpoint=model.directory is not None, tensor_parallel=plan.world_size,
-        max_concurrency=plan.concurrency, prefill_chunk=plan.prefill_chunk,
-        image_concurrency=plan.image_concurrency, context_parallel=plan.context_parallel,
-        context_parallel_size=(plan.context_parallel_size or plan.world_size) if plan.context_parallel else 0,
-        stream_overlap=plan.stream_overlap, mixed_prefill=plan.mixed_prefill,
-        prompt_logprobs=bool(getattr(plan, 'prompt_logprobs', False)),
-        mla_compute_mode=plan.mla_compute_mode, roce_ring=plan.roce_ring, roce_chain=plan.roce_chain,
-        online_mxfp8=plan.online_mxfp8, online_mxfp8_scope=plan.online_mxfp8_scope, language_model_only=plan.language_model_only,
-        compiled_forwards=compiled_forwards, reserve_bytes=plan.reserve_bytes,
-        collective_tuning=plan.collective_tuning,
-        autotune_effort=getattr(plan, 'autotune_effort', ''),
-        native_dense_activations=bool(getattr(plan, 'native_dense_activations', False)),
-        lock_gpu_clocks=bool(getattr(plan, 'lock_gpu_clocks', False)),
-        reproduction_args=reproduction_arguments(
-            model, plan, compiled_forwards=compiled_forwards, multi_host=multi_host))
-    if plan.collective_ladder is not None:
-        import json
+    params = plan.parameters
+    updates = {}
+    if compiled_forwards is not None:
+        updates['compiled_forwards'] = bool(compiled_forwards)
+    if multi_host is not None:
+        updates['multi_host'] = bool(multi_host)
+    if params.tensor_parallel is None:
+        updates['tensor_parallel'] = plan.world_size
+    if updates:
+        params = replace(params, **updates)
 
-        result["collective_ladder_json"] = json.dumps(plan.collective_ladder, separators=(",", ":"), sort_keys=True)
-    if plan.expert_scale_compression is not None:
-        result['expert_scale_compression'] = plan.expert_scale_compression
-    if plan.force_moe_decode_a16:
-        result['force_moe_decode_a16'] = True
-    if plan.shard_hyperconnections:
-        result['shard_hyperconnections'] = True
-    if plan.joint_tuning:
-        result['joint_tuning'] = True
-    if (s := plan.speculation) is not None:
-        result['speculation'] = dict(draft_tokens=s.draft_tokens,
-            mtp_only=s.mtp_only,
-            adaptive=s.adaptive,
-            token_capacity=plan.speculative_token_capacity, packed_verification=s.packed_verification,
-            draft_prefix_selection=s.draft_prefix_selection,
-            vocabulary_parallel_sampling=s.vocabulary_parallel_sampling)
-        if s.method is not None:
-            result['speculation']['method'] = s.method
-        if s.packed_verification and s.draft_tokens > 0 and s.graph_budget is None:
-            raise ValueError('packed speculative rebuild metadata requires an explicit graph budget')
-        if s.graph_budget is not None:
-            result['speculation']['graph_budget'] = s.graph_budget
-        for field in ('draft_body_quantization', 'draft_head_quantization', 'markov_head_quantization'):
-            if (value := getattr(s, field)) is not None:
-                result['speculation'][field] = value
-    return result
+    context = ParameterContext(
+        recipe=plan.recipe,
+        checkpoint=plan.checkpoint,
+        root=params,
+        defaults=plan.recipe.parameters,
+        gpus=plan.gpus,
+        world_size=plan.world_size,
+    )
+    entries: dict[str, tuple[str, object]] = {}
+    for key, scope, value in params.manifest_parameters(context):
+        if scope is ParameterScope.NONE or value is None:
+            continue
+        scope_name = scope.value if isinstance(scope, ParameterScope) else scope
+        if key in entries:
+            raise ValueError(f'duplicate preparation parameter key {key!r}')
+        entries[key] = (scope_name, value)
+
+    parameters = [
+        {'key': key, 'scope': scope, 'value': _preparation_value(value)}
+        for key, (scope, value) in sorted(entries.items())
+    ]
+    return {
+        'version': 1,
+        'recipe': plan.recipe.name,
+        'source_identity': source_identity(),
+        'checkpoint_repository': plan.checkpoint.repository,
+        'checkpoint_revision': plan.checkpoint.revision if model.directory is None else '',
+        'local_checkpoint': model.directory is not None,
+        'reproduction_args': reproduction_arguments(
+            model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host,
+            prog=prog,
+        ),
+        'parameters': parameters,
+    }
 
 
 def weight_views(roots):
@@ -377,6 +547,7 @@ def weight_views(roots):
     each field name; cycles in container ownership do not recurse indefinitely.
     """
     import torch
+    from .source_identity import is_prepared_object_module
 
     def walk(value, name, owner, ancestors):
         if isinstance(value, torch.Tensor):
@@ -397,7 +568,7 @@ def weight_views(roots):
         elif is_dataclass(value) and not isinstance(value, type):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{field.name}', getattr(value, field.name)) for field in fields(value))
-        elif type(value).__module__.startswith(('b12x.', 'ignition.')) and hasattr(value, '__dict__'):
+        elif is_prepared_object_module(type(value).__module__) and hasattr(value, '__dict__'):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{key}', child) for key, child in vars(value).items())
         else:
@@ -435,6 +606,9 @@ def weight_payload_declaration(declaration):
             if recorded.get('packing_parameters') is not None:
                 entry['packing_parameters'] = recorded['packing_parameters']
             entry['statistics_domain'] = recorded['statistics_domain']
+        partition = lookup_partition(tensor)
+        if partition is not None:
+            entry['partition'] = partition.to_dict()
         views.append(entry)
     by_name = {entry['name']: entry for entry in views}
     for alias, canonical in declaration.aliases:

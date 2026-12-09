@@ -56,7 +56,7 @@ mod memory {
 
     use crate::{
         cache::PrefixHistory,
-        offload::{registrar::CudaRegistrar, transfer::Transfers},
+        offload::{registrar::CudaRegistrar, transfer::Copiers},
     };
 
     const IDENTITY: [u8; 32] = [7; 32];
@@ -123,7 +123,7 @@ mod memory {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
         ));
         let mut store = MemoryStore::new(IDENTITY, pool, transfers.clone()).unwrap();
         let consumed = u64::from(pages) * pt;
@@ -141,6 +141,7 @@ mod memory {
             chain_pages: sources.iter().map(|id| PageId(*id)).collect(),
             tail_pages: pages as usize,
             slot: StateSlotId(source_slot),
+            prefill_saved_ns: 0,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -283,7 +284,7 @@ mod memory {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
         ));
         let mut store = MemoryStore::new(IDENTITY, pool, transfers.clone()).unwrap();
 
@@ -302,6 +303,7 @@ mod memory {
             chain_pages: sources.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(source_slot),
+            prefill_saved_ns: 0,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -453,7 +455,7 @@ mod memory {
         .unwrap();
         small.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &small).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&small)).unwrap(),
         ));
         let mut store = MemoryStore::new(IDENTITY, small, transfers).unwrap();
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -482,6 +484,7 @@ mod memory {
             chain_pages: targets.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(target_slot),
+            prefill_saved_ns: 0,
         };
         assert_ne!(second.key, checkpoint.key);
         assert_eq!(store.store(&second).unwrap(), StoreOutcome::Queued);
@@ -517,6 +520,7 @@ mod memory {
             chain_pages: targets.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(target_slot),
+            prefill_saved_ns: 0,
         };
         assert_eq!(store.store(&third).unwrap(), StoreOutcome::Queued);
         assert!(!store.index().contains(&second.key));
@@ -557,7 +561,7 @@ mod composite {
 
     use crate::{
         cache::PrefixHistory,
-        offload::{registrar::CudaRegistrar, transfer::Transfers},
+        offload::{registrar::CudaRegistrar, transfer::Copiers},
     };
 
     const IDENTITY: [u8; 32] = [0x3c; 32];
@@ -585,7 +589,7 @@ mod composite {
         pool: SlabPool,
     ) -> Staged {
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.to_vec(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.to_vec(), Some(&pool)).unwrap(),
         ));
         Staged::new(
             Some(pool),
@@ -647,7 +651,7 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -701,6 +705,7 @@ mod composite {
                 chain_pages: root_pages.clone(),
                 tail_pages: 3,
                 slot: StateSlotId(1 + pair * 2),
+                prefill_saved_ns: 0,
             };
             let child = PublishedCheckpoint {
                 capture_role: flare_selene::CaptureRole::Endpoint,
@@ -711,6 +716,7 @@ mod composite {
                 chain_pages: root_pages.iter().copied().chain([child_page]).collect(),
                 tail_pages: 1,
                 slot: StateSlotId(2 + pair * 2),
+                prefill_saved_ns: 0,
             };
             let mut events = Vec::new();
             assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
@@ -798,6 +804,7 @@ mod composite {
             chain_pages: root_pages.clone(),
             tail_pages: 3,
             slot: StateSlotId(5),
+            prefill_saved_ns: 0,
         };
         let child = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -808,6 +815,7 @@ mod composite {
             chain_pages: root_pages.clone(),
             tail_pages: 0,
             slot: StateSlotId(6),
+            prefill_saved_ns: 0,
         };
         let grandchild = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -822,6 +830,7 @@ mod composite {
                 .collect(),
             tail_pages: 1,
             slot: StateSlotId(5),
+            prefill_saved_ns: 0,
         };
         let mut events = Vec::new();
         for checkpoint in [&root, &child, &grandchild] {
@@ -853,7 +862,7 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -1001,7 +1010,7 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -1045,6 +1054,7 @@ mod composite {
                 },
                 tail_pages: 3,
                 slot: source_slot,
+                prefill_saved_ns: 0,
             })
             .collect();
         let gpu_bytes = 3 * rank.page_bytes() + rank.row.unit_bytes;
@@ -1263,12 +1273,12 @@ mod composite {
             .unwrap();
             pool.register(&CudaRegistrar, context).unwrap();
             let transfers = Arc::new(Mutex::new(
-                Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+                Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
             ));
             let memory = MemoryStore::new_flat(IDENTITY, pool, transfers).unwrap();
             let staging_pool = memory.pool().clone();
             let transfers = Arc::new(Mutex::new(
-                Transfers::start(&[(context, device)], geometry.clone(), &staging_pool).unwrap(),
+                Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&staging_pool)).unwrap(),
             ));
             let lock = flare_selene::testing::directory_lock(&directory).unwrap();
             let scanned = record::scan(&lock, &IDENTITY, &fingerprint, geometry[0].page_tokens, &record::rank_sizes(&geometry)).unwrap();
@@ -1416,7 +1426,7 @@ mod disk_store {
     };
 
     use flare_selene::{
-        HostStore, InboundTicket, Layout, PageId, PublishedCheckpoint, StateSlotId, StoreEvent,
+        HostStore, InboundTicket, Layout, PageId, StateSlotId, StoreEvent,
         StoreOutcome, Tier,
         disk::DiskThread,
         disk_store::{DiskStore, Staged},
@@ -1426,7 +1436,7 @@ mod disk_store {
 
     use crate::{
         cache::PrefixHistory,
-        offload::{registrar::CudaRegistrar, transfer::Transfers},
+        offload::{registrar::CudaRegistrar, transfer::Copiers},
     };
 
     const IDENTITY: [u8; 32] = [0x5a; 32];
@@ -1464,7 +1474,7 @@ mod disk_store {
         let layout = Layout::new(&geometry).unwrap();
         let fingerprint = fingerprint(&geometry);
         let page_tokens = rank.page_tokens;
-        assert!(rank.page_capacity >= 400 && rank.row_capacity >= 4);
+        assert!(rank.page_capacity >= 400 && rank.row_capacity >= 5);
 
         const SOURCE: u32 = 100;
         const RESTORED: u32 = 200;
@@ -1475,7 +1485,7 @@ mod disk_store {
         let extra_pages = pages(SOURCE + PAGES..SOURCE + PAGES + EXTRA);
         let (source_slot, child_slot, restored_slot, again_slot) = (
             StateSlotId(1),
-            StateSlotId(0),
+            StateSlotId(4),
             StateSlotId(2),
             StateSlotId(3),
         );
@@ -1555,7 +1565,7 @@ mod disk_store {
             .unwrap();
             pool.register(&CudaRegistrar, context).unwrap();
             let transfers = Arc::new(Mutex::new(
-                Transfers::start(&[(context, device)], geometry.clone(), &pool).unwrap(),
+                Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
             ));
             let disk = DiskThread::start("flare-offload-disk").unwrap();
             DiskStore::new(

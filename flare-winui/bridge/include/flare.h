@@ -22,7 +22,8 @@ enum {
 enum {
     FLARE_MODEL_LOCAL = 1, FLARE_MODEL_EXTERNAL = 2,
     FLARE_MODEL_ACTIVE = 4, FLARE_MODEL_VERIFIED = 8,
-    FLARE_MODEL_CATALOG = 16, FLARE_MODEL_RECOMMENDED = 32
+    FLARE_MODEL_CATALOG = 16, FLARE_MODEL_RECOMMENDED = 32,
+    FLARE_MODEL_SELECTED = 64, FLARE_MODEL_PREVIOUS = 128, FLARE_MODEL_HOME = 256
 };
 enum {
     FLARE_DOWNLOAD_QUEUED = 0, FLARE_DOWNLOAD_RUNNING = 1,
@@ -91,13 +92,14 @@ typedef struct flare_dashboard_point {
    core defaults. Optional booleans: 0 inherit, 1 off, 2 on. Read-only output
    fields are ignored on input; authentication secrets are never returned. */
 typedef struct flare_runtime_settings {
+    int32_t gpu, active_gpu; /* Visible device index; active_gpu is -1 when stopped. */
     flare_string memory_limit, kv_cache_limit, host;
     flare_string prefix_cache_memory, prefix_cache_disk, prefix_cache_disk_limit;
     flare_string embedding_table_storage, embedding_table_cache_size;
     flare_string prefix_cache_max_age, prefix_cache_drain_on_shutdown;
     uint64_t max_concurrency, mtp_draft_tokens;
     uint32_t port, verify_weights, has_max_concurrency, has_mtp_draft_tokens;
-    uint32_t history_drafts, adaptive_verification, pending_reload, has_api_key;
+    uint32_t adaptive_verification, pending_reload, has_api_key;
     uint32_t prefix_cache_disk_enabled;
     uint64_t last_settings_operation;
     flare_string settings_error, active_bind;
@@ -144,7 +146,12 @@ typedef struct flare_model {
     uint32_t metadata_known;
     flare_string revision_updated_at;
     uint32_t published_build_mismatch;
+    flare_string update_commit, update_updated_at, installed_updated_at;
 } flare_model;
+typedef struct flare_model_update_check {
+    uint64_t operation_id;
+    flare_string commit, updated_at;
+} flare_model_update_check;
 enum {
     FLARE_MODEL_CONTEXT = 1, FLARE_MODEL_PARAMETERS = 2,
     FLARE_MODEL_REVISION_SIZE = 4, FLARE_MODEL_RANKS = 8
@@ -204,6 +211,7 @@ uint32_t flare_snapshot_runtime_settings(const flare_snapshot* snapshot, flare_r
 uint64_t flare_app_set_runtime_settings(flare_app* app, const flare_runtime_settings* value);
 size_t flare_snapshot_model_count(const flare_snapshot* snapshot);
 uint32_t flare_snapshot_model(const flare_snapshot* snapshot, size_t index, flare_model* value);
+uint32_t flare_snapshot_model_update_check(const flare_snapshot* snapshot, flare_model_update_check* value);
 size_t flare_snapshot_download_count(const flare_snapshot* snapshot);
 uint32_t flare_snapshot_download(const flare_snapshot* snapshot, size_t index, flare_download* value);
 uint32_t flare_snapshot_trust(const flare_snapshot* snapshot, flare_trust_review* value);
@@ -220,6 +228,8 @@ uint64_t flare_app_open_model(flare_app* app, const uint16_t* path, size_t lengt
 uint64_t flare_app_download(flare_app* app, const char* repository, size_t length);
 uint64_t flare_app_clear_failed_downloads(flare_app* app);
 uint64_t flare_app_activate(flare_app* app, const char* model_id, size_t length);
+uint64_t flare_app_check_model_update(flare_app* app, const char* model_id, size_t length);
+uint64_t flare_app_update_model(flare_app* app, const char* model_id, size_t model_length, const char* commit, size_t commit_length);
 uint64_t flare_app_stop(flare_app* app);
 uint64_t flare_app_cancel(flare_app* app, uint64_t operation_id);
 uint64_t flare_app_resume(flare_app* app, uint64_t operation_id);
@@ -233,6 +243,8 @@ uint64_t flare_app_reject_publisher_key(flare_app* app, uint64_t decision_id);
 uint64_t flare_app_set_model_directory(flare_app* app, const uint16_t* path, size_t length);
 uint64_t flare_app_inspect_model(flare_app* app, const char* id, size_t length);
 uint64_t flare_app_remove_reference(flare_app* app, const char* id, size_t length);
+uint64_t flare_app_delete_model(flare_app* app, const char* id, size_t id_length,
+    const uint16_t* directory, size_t directory_length, uint32_t clear_default);
 uint64_t flare_app_locate_reference(flare_app* app, const char* id, size_t id_length, const uint16_t* path, size_t path_length);
 uint64_t flare_app_try_model(flare_app* app, const char* prompt, size_t length);
 uint32_t flare_app_cancel_preview(flare_app* app);

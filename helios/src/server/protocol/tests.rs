@@ -18,8 +18,10 @@ fn tools() -> Vec<inference::Tool> {
     vec![inference::Tool {
         name: "lookup".into(),
         namespace: None,
+        namespace_description: None,
         description: "Find a value".into(),
         parameters: json!({"type":"object"}),
+        raw_parameters: None,
         declared_parameters: true,
         strict: false,
         custom: false,
@@ -49,6 +51,40 @@ fn encoder_with_parallel(protocol: Protocol, tool_choice: ToolChoice, parallel: 
         true,
         json!({}),
     )
+}
+/// A Responses encoder whose only tool takes free-form text and validates it
+/// against a grammar.
+fn custom_tool_encoder(tool_choice: ToolChoice) -> Encoder {
+    let mut tools = tools();
+    tools[0].custom = true;
+    let mut encoder = Encoder::new(
+        Protocol::Responses,
+        "test".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage {
+            tokens: 17,
+            image_tokens: 0,
+        }],
+        tools,
+        tool_choice,
+        true,
+        true,
+        json!({}),
+    );
+    let compiler = crate::grammar::GrammarCompiler::new(
+        &crate::grammar::tests::byte_tokenizer(),
+        320,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    encoder.set_tool_grammars(std::collections::HashMap::from([(
+        "lookup".to_owned(),
+        compiler.compile_text("regex", "SELECT [a-z]+").unwrap(),
+    )]));
+    encoder
 }
 fn events() -> Vec<Event> {
     vec![
@@ -481,6 +517,8 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                     kind,
                     wrapping_newlines,
                     tag_separator: separator.into(),
+                    open: String::new(),
+                    close: String::new(),
                 });
                 let mut parser = OutputPipeline::new(OutputConfig {
                     syntax,
@@ -625,6 +663,8 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
@@ -966,9 +1006,11 @@ fn all_completion_prompt_forms_and_choice_counts() {
 fn unsupported_controls_are_rejected_before_generation() {
     for field in [
         json!({"store":true}),
-        json!({"previous_response_id":"r"}),
         json!({"conversation":"c"}),
         json!({"background":true}),
+        json!({"previous_response_id":""}),
+        json!({"store":"yes"}),
+        json!({"generate":"no"}),
         json!({"tool_choice":{"type":"function","name":"lookup"}}),
         json!({"truncation":"auto"}),
         json!({"tools":[{"type":"custom","name":"f","strict":true}]}),
@@ -981,6 +1023,37 @@ fn unsupported_controls_are_rejected_before_generation() {
             .extend(field.as_object().unwrap().clone());
         assert!(decode(Protocol::Responses, body, false).is_err());
     }
+    let stateful = decode(
+        Protocol::Responses,
+        json!({
+            "instructions": "Be brief.",
+            "previous_response_id": "resp-1",
+            "store": false,
+            "generate": false,
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(!stateful.generate);
+    assert_eq!(stateful.previous_response_id.as_deref(), Some("resp-1"));
+    assert_eq!(stateful.instructions.as_deref(), Some("Be brief."));
+    let Input::Conversation(delta) = stateful.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].role, inference::Role::Tool);
+
+    let empty_delta = decode(
+        Protocol::Responses,
+        json!({"previous_response_id": "resp-1"}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_delta.generate);
+    assert_eq!(empty_delta.previous_response_id.as_deref(), Some("resp-1"));
+    assert!(matches!(empty_delta.request.input, Input::Conversation(ref m) if m.is_empty()));
+
     for field in [
         json!({"suffix":"tail"}),
         json!({"best_of":2}),
@@ -1404,6 +1477,114 @@ fn continuous_usage_sums_choices_without_counting_finished_choices_twice() {
     encoder.finish(1, Termination::OutputLimit, 3, 9, None).unwrap();
     assert_eq!(encoder.usage_value()["completion_tokens"], 6);
     assert_eq!(encoder.usage_value()["prompt_tokens"], 17);
+}
+
+#[test]
+fn continuous_usage_reports_cached_tokens_before_finish() {
+    for protocol in [Protocol::Chat, Protocol::Completions] {
+        for cached in [0u64, 9] {
+            let mut encoder = Encoder::new(
+                protocol,
+                "c".into(),
+                "m".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: 17,
+                    image_tokens: 0,
+                }],
+                vec![],
+                ToolChoice::Auto,
+                true,
+                true,
+                json!({}),
+            );
+            encoder.set_continuous_usage(true);
+            encoder.report_cached_tokens(0, cached);
+            let start = encoder.start();
+            if protocol == Protocol::Chat {
+                assert_eq!(start.len(), 1);
+                assert_eq!(
+                    start[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    cached
+                );
+                assert_eq!(start[0].data["usage"]["completion_tokens"], 0);
+            }
+            encoder.observe_generated_token(0);
+            let frames = encoder.apply(0, vec![Event::Content("hi".into())]).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(
+                frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                cached
+            );
+            assert_eq!(frames[0].data["usage"]["completion_tokens"], 1);
+            let terminal = encoder.finish(0, Termination::Eos, 1, cached, None).unwrap();
+            let usage_frames: Vec<_> = terminal
+                .iter()
+                .filter(|frame| frame.data["usage"].is_object())
+                .collect();
+            assert_eq!(usage_frames.len(), 2);
+            for frame in usage_frames {
+                assert_eq!(
+                    frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    cached
+                );
+                assert_eq!(frame.data["usage"]["completion_tokens"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn continuous_usage_multi_choice_reports_first_choice_cached_tokens_per_prompt() {
+    let mut encoder = Encoder::new(
+        Protocol::Completions,
+        "c".into(),
+        "m".into(),
+        1,
+        2,
+        vec![
+            PromptUsage {
+                tokens: 10,
+                image_tokens: 0,
+            },
+            PromptUsage {
+                tokens: 12,
+                image_tokens: 0,
+            },
+        ],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    encoder.set_continuous_usage(true);
+    for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        encoder.report_cached_tokens(choice, cached);
+        encoder.observe_generated_token(choice);
+    }
+    let frames = encoder
+        .apply(1, vec![Event::Content("sibling".into())])
+        .unwrap();
+    assert_eq!(
+        frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+        8
+    );
+    for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        let terminal = encoder
+            .finish(choice, Termination::OutputLimit, 1, cached, None)
+            .unwrap();
+        for frame in terminal
+            .iter()
+            .filter(|frame| frame.data["usage"].is_object())
+        {
+            assert_eq!(
+                frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                8
+            );
+        }
+    }
 }
 
 #[test]
@@ -1850,8 +2031,10 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
+                raw_parameters: None,
                 declared_parameters: true,
                 strict: true,
                 custom: false,
@@ -2192,6 +2375,8 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
+                open: String::new(),
+                close: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -2215,8 +2400,10 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
+                raw_parameters: None,
                 declared_parameters: true,
                 strict: true,
                 custom: false,
@@ -2312,5 +2499,1893 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             "{} truncated call reached the response",
             case.name
         );
+
+        // Strict calls missing only their outer closing tag still fail at EOS.
+        if let Some(unclosed_strict) = match case.kind {
+            ToolParserKind::QwenCoder => Some("<function=lookup><parameter=q>ok</parameter>"),
+            ToolParserKind::GlmArgumentTags => {
+                Some("<tool_call>lookup<arg_key>q</arg_key><arg_value>ok</arg_value>")
+            }
+            _ => None,
+        } {
+            let mut parser = make_parser();
+            let mut encoder = make_encoder();
+            let _ = encoder.start();
+            assert_eq!(
+                stream_wire(
+                    &mut parser,
+                    &mut encoder,
+                    unclosed_strict,
+                    &controls,
+                    case.name
+                )
+                .unwrap(),
+                0,
+                "{} unclosed strict call streamed early",
+                case.name
+            );
+            assert!(
+                parser.finish(Termination::Eos).is_err(),
+                "{} unclosed strict call unexpectedly succeeded at EOS",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{Input as OutputInput, OutputConfig, OutputPipeline, tagged},
+    };
+
+    struct Case {
+        name: &'static str,
+        kind: ToolParserKind,
+        wrapping_newlines: u32,
+        declared_unclosed: &'static str,
+        undeclared_unclosed: &'static str,
+        two_calls_second_unclosed: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "glm",
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<tool_call>lookup<arg_key>query</arg_key><arg_value>café</arg_value>",
+            undeclared_unclosed: "<tool_call>missing__lookup<arg_key>query</arg_key><arg_value>café</arg_value>",
+            two_calls_second_unclosed: "<tool_call>lookup<arg_key>query</arg_key><arg_value>first</arg_value></tool_call><tool_call>lookup<arg_key>query</arg_key><arg_value>second</arg_value>",
+        },
+        Case {
+            name: "qwen",
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 1,
+            declared_unclosed: "Answer.\n\n<tool_call>\n<function=lookup>\n<parameter=query>\ncafé\n</parameter>\n",
+            undeclared_unclosed: "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncafé\n</parameter>\n",
+            two_calls_second_unclosed: "<tool_call><function=lookup><parameter=query>first</parameter></function></tool_call><tool_call><function=lookup><parameter=query>second</parameter>",
+        },
+        Case {
+            name: "mimo",
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<tool_call><function=lookup><parameter=query>café</parameter>",
+            undeclared_unclosed: "<tool_call><function=missing__lookup><parameter=query>café</parameter>",
+            two_calls_second_unclosed: "<tool_call><function=lookup><parameter=query>first</parameter></function></tool_call><tool_call><function=lookup><parameter=query>second</parameter>",
+        },
+        Case {
+            name: "gemma",
+            kind: ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<|tool_call>call:lookup{query:<|\"|>café<|\"|>}",
+            undeclared_unclosed: "<|tool_call>call:missing__lookup{query:<|\"|>café<|\"|>}",
+            two_calls_second_unclosed: "<|tool_call>call:lookup{query:<|\"|>first<|\"|>}<tool_call|><|tool_call>call:lookup{query:<|\"|>second<|\"|>}",
+        },
+        Case {
+            name: "minimax",
+            kind: ToolParserKind::MiniMaxXml,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>café]<]minimax[>[</query>",
+            undeclared_unclosed: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='missing__lookup'>]<]minimax[>[<query>café]<]minimax[>[</query>",
+            two_calls_second_unclosed: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>first]<]minimax[>[</query>]<]minimax[>[</invoke>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>second]<]minimax[>[</query>",
+        },
+    ];
+    let declared_tool = json!({"type":"function","function":{
+        "name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}
+    }});
+
+    for case in cases {
+        let make_parser = || {
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.reasoning = None;
+            syntax.tools = Some(ToolParser {
+                kind: case.kind,
+                wrapping_newlines: case.wrapping_newlines,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+            });
+            OutputPipeline::new(OutputConfig {
+                syntax,
+                control_tokens: vec![],
+                content: tagged::OutputConfig {
+                    structured: false,
+                    start: tagged::OutputStart::Content,
+                    tools: vec![declared_tool.clone()],
+                },
+            })
+        };
+
+        for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+            // 1. Auto mode with declared unclosed call at EOS (char-by-char streaming).
+            let mut parser = make_parser();
+            let mut enc = encoder(protocol);
+            let mut frames = enc.start();
+            for (at, ch) in case.declared_unclosed.char_indices() {
+                let parsed = parser
+                    .push(OutputInput::Text(&case.declared_unclosed[at..at + ch.len_utf8()]))
+                    .unwrap();
+                frames.extend(enc.apply(0, parsed).unwrap());
+            }
+            let tail = parser.finish(Termination::Eos).unwrap();
+            frames.extend(enc.apply(0, tail).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            let response = enc.response();
+            let expected = json!({"query":"café"});
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(response["choices"][0]["finish_reason"], "tool_calls", "{}", case.name);
+                    assert_eq!(response["choices"][0]["message"]["content"], "Answer.", "{}", case.name);
+                    let call = &response["choices"][0]["message"]["tool_calls"][0];
+                    assert_eq!(call["function"]["name"], "lookup", "{}", case.name);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+                        expected
+                    );
+                    assert!(frames.last().unwrap().done);
+                }
+                Protocol::Messages => {
+                    assert_eq!(response["stop_reason"], "tool_use", "{}", case.name);
+                    assert_eq!(response["content"][0]["text"], "Answer.", "{}", case.name);
+                    assert_eq!(response["content"][1]["name"], "lookup", "{}", case.name);
+                    assert_eq!(response["content"][1]["input"], expected);
+                    assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+                }
+                Protocol::Responses => {
+                    assert_eq!(response["status"], "completed", "{}", case.name);
+                    assert_eq!(response["output"][0]["content"][0]["text"], "Answer.", "{}", case.name);
+                    let call = &response["output"][1];
+                    assert_eq!(call["name"], "lookup", "{}", case.name);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+                        expected
+                    );
+                    assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                }
+                _ => unreachable!(),
+            }
+            let streamed_arguments: String = frames
+                .iter()
+                .filter_map(|frame| match protocol {
+                    Protocol::Chat => frame.data["choices"][0]["delta"]["tool_calls"][0]
+                        ["function"]["arguments"]
+                        .as_str(),
+                    Protocol::Messages => frame.data["delta"]["partial_json"].as_str(),
+                    Protocol::Responses
+                        if frame.data["type"] == "response.function_call_arguments.delta" =>
+                    {
+                        frame.data["delta"].as_str()
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&streamed_arguments).unwrap(),
+                expected,
+                "{} {protocol:?}",
+                case.name
+            );
+
+            // 1b. Required tool_choice succeeds on declared unclosed EOS call.
+            let mut parser = make_parser();
+            let mut req_ok = encoder_with_choice(protocol, ToolChoice::Required);
+            let _ = req_ok.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            req_ok.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            req_ok.apply(0, ev2).unwrap();
+            req_ok.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            match protocol {
+                Protocol::Chat => assert_eq!(req_ok.response()["choices"][0]["finish_reason"], "tool_calls"),
+                Protocol::Messages => assert_eq!(req_ok.response()["stop_reason"], "tool_use"),
+                Protocol::Responses => assert_eq!(req_ok.response()["status"], "completed"),
+                _ => unreachable!(),
+            }
+
+            // 2. Named tool_choice omits answer text and succeeds on unclosed EOS call.
+            let mut parser = make_parser();
+            let mut named = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
+            let _ = named.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            named.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            named.apply(0, ev2).unwrap();
+            named.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            let named_resp = named.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert!(named_resp["choices"][0]["message"]["content"].is_null(), "{}", case.name);
+                    assert_eq!(named_resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
+                }
+                Protocol::Messages => {
+                    assert_eq!(named_resp["content"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(named_resp["content"][0]["name"], "lookup");
+                }
+                Protocol::Responses => {
+                    assert_eq!(named_resp["output"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(named_resp["output"][0]["name"], "lookup");
+                }
+                _ => unreachable!(),
+            }
+
+            // 3. Auto accepts undeclared unclosed EOS call; Required and Named reject it.
+            let mut parser = make_parser();
+            let mut events = parser.push(OutputInput::Text(case.undeclared_unclosed)).unwrap();
+            events.extend(parser.finish(Termination::Eos).unwrap());
+            let mut auto_enc = encoder(protocol);
+            auto_enc.apply(0, events.clone()).unwrap();
+            auto_enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+            let mut required_enc = encoder_with_choice(protocol, ToolChoice::Required);
+            assert!(required_enc.apply(0, events.clone()).is_err(), "{} {protocol:?}", case.name);
+            let mut wrong_named = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
+            assert!(wrong_named.apply(0, events).is_err(), "{} {protocol:?}", case.name);
+
+            // 4. parallel_tool_calls: false keeps call 1 and discards unclosed call 2 at EOS.
+            let mut parser = make_parser();
+            let mut single = Encoder::new(
+                protocol,
+                format!("single_{}", case.name),
+                "model".into(),
+                0,
+                1,
+                vec![PromptUsage::default()],
+                vec![inference::Tool {
+                    name: "lookup".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: String::new(),
+                    parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                }],
+                ToolChoice::Auto,
+                false,
+                false,
+                Value::Null,
+            );
+            let _ = single.start();
+            let ev1 = parser.push(OutputInput::Text(case.two_calls_second_unclosed)).unwrap();
+            single.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            single.apply(0, ev2).unwrap();
+            assert!(single.tool_limit_reached, "{} {protocol:?}", case.name);
+            single.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            let single_resp = single.response();
+            match protocol {
+                Protocol::Chat => {
+                    let calls = single_resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), 1, "{}", case.name);
+                    assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"first"}"#);
+                    assert_eq!(single_resp["choices"][0]["finish_reason"], "tool_calls");
+                }
+                Protocol::Messages => {
+                    assert_eq!(single_resp["content"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(single_resp["content"][0]["input"], json!({"query":"first"}));
+                    assert_eq!(single_resp["stop_reason"], "tool_use");
+                }
+                Protocol::Responses => {
+                    assert_eq!(single_resp["output"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(single_resp["output"][0]["arguments"], r#"{"query":"first"}"#);
+                    assert_eq!(single_resp["status"], "completed");
+                }
+                _ => unreachable!(),
+            }
+
+            // 5. OutputLimit omits structurally complete unclosed call and reports limit finish reason.
+            let mut parser = make_parser();
+            let mut limited = encoder(protocol);
+            let _ = limited.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            limited.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::OutputLimit).unwrap();
+            assert!(ev2.is_empty(), "{}", case.name);
+            limited.apply(0, ev2).unwrap();
+            limited.finish(0, Termination::OutputLimit, 12, 0, None).unwrap();
+            let limited_resp = limited.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(limited_resp["choices"][0]["finish_reason"], "length", "{}", case.name);
+                    assert!(limited_resp["choices"][0]["message"]["tool_calls"].is_null());
+                }
+                Protocol::Messages => {
+                    assert_eq!(limited_resp["stop_reason"], "max_tokens", "{}", case.name);
+                    assert_eq!(limited_resp["content"].as_array().unwrap().len(), 1);
+                }
+                Protocol::Responses => {
+                    assert_eq!(limited_resp["status"], "incomplete", "{}", case.name);
+                    assert_eq!(limited_resp["output"].as_array().unwrap().len(), 1);
+                }
+                _ => unreachable!(),
+            }
+
+            // 6. UserStop omits structurally complete unclosed call and reports stop reason.
+            let mut parser = make_parser();
+            let mut stopped = encoder(protocol);
+            let _ = stopped.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            stopped.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::UserStop).unwrap();
+            assert!(ev2.is_empty(), "{}", case.name);
+            stopped.apply(0, ev2).unwrap();
+            stopped
+                .finish(0, Termination::UserStop, 12, 0, Some("STOP".into()))
+                .unwrap();
+            let stopped_resp = stopped.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(stopped_resp["choices"][0]["finish_reason"], "stop", "{}", case.name);
+                    assert!(stopped_resp["choices"][0]["message"]["tool_calls"].is_null());
+                }
+                Protocol::Messages => {
+                    assert_eq!(stopped_resp["stop_reason"], "stop_sequence", "{}", case.name);
+                    assert_eq!(stopped_resp["stop_sequence"], "STOP");
+                    assert_eq!(stopped_resp["content"].as_array().unwrap().len(), 1);
+                }
+                Protocol::Responses => {
+                    assert_eq!(stopped_resp["status"], "completed", "{}", case.name);
+                    assert_eq!(stopped_resp["output"].as_array().unwrap().len(), 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn assert_synthesized_protocol_tool_call_id(id: &str) {
+    assert_eq!(id.len(), 37, "unexpected synthesized tool-call ID length: {id}");
+    assert!(id.len() <= 40, "synthesized tool-call ID exceeds 40 chars: {id}");
+    let hex = id
+        .strip_prefix("call_")
+        .expect("synthesized tool-call ID must start with call_");
+    assert_eq!(hex.len(), 32);
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "synthesized tool-call ID must be lowercase hex: {id}"
+    );
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "synthesized tool-call ID must satisfy [a-zA-Z0-9_-]+: {id}"
+    );
+}
+
+#[test]
+fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() {
+    use std::collections::HashSet;
+
+    let run_a = "0123456789abcdef";
+    let run_b = "fedcba9876543210";
+
+    // Chat Completions: six-digit (100000) and u64::MAX request counters, multi-choice,
+    // 12 parallel calls, streaming and buffered parity, and distinct IDs across server restarts.
+    let mut chat_all_ids = HashSet::new();
+    for (run, seq) in [(run_a, 100_000u64), (run_b, 100_000), (run_a, u64::MAX)] {
+        let req_id = format!("chatcmpl-{run}-{seq}");
+        let mut enc = Encoder::new(
+            Protocol::Chat,
+            req_id,
+            "model".into(),
+            1,
+            2,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            tools(),
+            ToolChoice::Auto,
+            true,
+            true,
+            json!({}),
+        );
+        let mut frames = enc.start();
+        for choice in 0..2 {
+            let mut evs = Vec::new();
+            for index in 0..12 {
+                evs.push(Event::ToolBegin {
+                    index,
+                    name: "lookup".into(),
+                    id: None,
+                });
+                evs.push(Event::ToolArguments {
+                    index,
+                    text: format!(r#"{{"q":"c{choice}_{index}"}}"#),
+                });
+                evs.push(Event::ToolEnd { index });
+            }
+            frames.extend(enc.apply(choice, evs).unwrap());
+            frames.extend(enc.finish(choice, Termination::Eos, 12, 0, None).unwrap());
+        }
+        let response = enc.response();
+        for choice in 0..2 {
+            let streamed_ids: Vec<String> = frames
+                .iter()
+                .filter(|f| f.data["choices"][0]["index"].as_u64() == Some(choice as u64))
+                .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .filter_map(|call| call["id"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(streamed_ids.len(), 12);
+            if choice == 0 {
+                let buffered_ids: Vec<String> = response["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|call| call["id"].as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(streamed_ids, buffered_ids);
+            }
+            for id in streamed_ids {
+                assert_synthesized_protocol_tool_call_id(&id);
+                assert!(chat_all_ids.insert(id));
+            }
+        }
+    }
+
+    // Responses (function_call and custom_tool_call) and Messages (tool_use) at u64::MAX across restarts.
+    for (protocol, prefix, custom) in [
+        (Protocol::Responses, "resp", false),
+        (Protocol::Responses, "resp", true),
+        (Protocol::Messages, "msg", false),
+    ] {
+        let mut run_ids = HashSet::new();
+        for run in [run_a, run_b] {
+            let req_id = format!("{prefix}-{run}-{}", u64::MAX);
+            let mut declared = tools();
+            declared[0].custom = custom;
+            let mut enc = Encoder::new(
+                protocol,
+                req_id,
+                "model".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: 17,
+                    image_tokens: 0,
+                }],
+                declared,
+                ToolChoice::Auto,
+                true,
+                true,
+                json!({}),
+            );
+            let mut frames = enc.start();
+            let mut evs = Vec::new();
+            for index in 0..12 {
+                evs.push(Event::ToolBegin {
+                    index,
+                    name: "lookup".into(),
+                    id: None,
+                });
+                let args = if custom {
+                    format!(r#"{{"input":"payload_{index}"}}"#)
+                } else {
+                    format!(r#"{{"q":"item_{index}"}}"#)
+                };
+                evs.push(Event::ToolArguments { index, text: args });
+                evs.push(Event::ToolEnd { index });
+            }
+            frames.extend(enc.apply(0, evs).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            let response = enc.response();
+
+            let (streamed_ids, buffered_ids) = match protocol {
+                Protocol::Responses => {
+                    let expected_type = if custom {
+                        "custom_tool_call"
+                    } else {
+                        "function_call"
+                    };
+                    let added_ids: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "response.output_item.added")
+                        .map(|f| {
+                            assert_eq!(f.data["item"]["type"], expected_type);
+                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    let done_ids: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "response.output_item.done")
+                        .map(|f| {
+                            assert_eq!(f.data["item"]["type"], expected_type);
+                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    assert_eq!(added_ids, done_ids);
+                    let buffered: Vec<String> = response["output"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| {
+                            assert_eq!(item["type"], expected_type);
+                            item["call_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    (done_ids, buffered)
+                }
+                Protocol::Messages => {
+                    let streamed: Vec<String> = frames
+                        .iter()
+                        .filter(|f| f.data["type"] == "content_block_start")
+                        .map(|f| {
+                            assert_eq!(f.data["content_block"]["type"], "tool_use");
+                            f.data["content_block"]["id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    let buffered: Vec<String> = response["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|block| {
+                            assert_eq!(block["type"], "tool_use");
+                            block["id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    (streamed, buffered)
+                }
+                _ => unreachable!(),
+            };
+
+            assert_eq!(streamed_ids.len(), 12);
+            assert_eq!(streamed_ids, buffered_ids);
+            for id in buffered_ids {
+                assert_synthesized_protocol_tool_call_id(&id);
+                assert!(run_ids.insert(id));
+            }
+        }
+    }
+
+    // Strict function tools (buffered via pending_strict_calls before re-emission) also synthesize
+    // bounded, identical streaming and buffered IDs.
+    let compiler = crate::grammar::GrammarCompiler::new(
+        &crate::grammar::tests::byte_tokenizer(),
+        320,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": false
+    });
+    for (protocol, req_id) in [
+        (Protocol::Chat, format!("chatcmpl-{run_a}-100000")),
+        (Protocol::Responses, format!("resp-{run_a}-{}", u64::MAX)),
+    ] {
+        let validator =
+            crate::grammar::strict::validate_strict_tool_schema(&compiler, "lookup", &schema)
+                .unwrap();
+        let strict_tools = vec![inference::Tool {
+            name: "lookup".into(),
+            namespace: None,
+            namespace_description: None,
+            description: String::new(),
+            parameters: schema.clone(),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: true,
+            custom: false,
+            grammar: None,
+        }];
+        let mut enc = Encoder::new(
+            protocol,
+            req_id,
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            strict_tools,
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        let mut validators = std::collections::HashMap::new();
+        validators.insert("lookup".to_owned(), validator);
+        enc.set_strict_validators(validators);
+        let mut frames = enc.start();
+        frames.extend(
+            enc.apply(
+                0,
+                vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: None,
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"q":"strict"}"#.into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                ],
+            )
+            .unwrap(),
+        );
+        frames.extend(enc.finish(0, Termination::Eos, 8, 0, None).unwrap());
+        let response = enc.response();
+        let (streamed_id, buffered_id) = match protocol {
+            Protocol::Chat => (
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                    .flatten()
+                    .find_map(|call| call["id"].as_str().map(str::to_owned))
+                    .unwrap(),
+                response["choices"][0]["message"]["tool_calls"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            Protocol::Responses => (
+                frames
+                    .iter()
+                    .find(|f| f.data["type"] == "response.output_item.done")
+                    .unwrap()
+                    .data["item"]["call_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                response["output"][0]["call_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(streamed_id, buffered_id);
+        assert_synthesized_protocol_tool_call_id(&buffered_id);
+    }
+}
+
+#[test]
+fn synthesized_high_counter_tool_call_ids_round_trip_through_decode_and_template_messages() {
+    let cases = [
+        (Protocol::Chat, "chatcmpl-0123456789abcdef-100000"),
+        (
+            Protocol::Responses,
+            "resp-0123456789abcdef-18446744073709551615",
+        ),
+        (
+            Protocol::Messages,
+            "msg-0123456789abcdef-18446744073709551615",
+        ),
+    ];
+
+    for (protocol, req_id) in cases {
+        let mut enc = Encoder::new(
+            protocol,
+            req_id.into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens: 0,
+            }],
+            tools(),
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        let _ = enc.start();
+        enc.apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"q":"first"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+                Event::ToolBegin {
+                    index: 1,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                Event::ToolArguments {
+                    index: 1,
+                    text: r#"{"q":"second"}"#.into(),
+                },
+                Event::ToolEnd { index: 1 },
+            ],
+        )
+        .unwrap();
+        enc.finish(0, Termination::Eos, 12, 0, None).unwrap();
+        let response = enc.response();
+
+        let (id0, id1, follow_up) = match protocol {
+            Protocol::Chat => {
+                let message = &response["choices"][0]["message"];
+                let calls = message["tool_calls"].as_array().unwrap();
+                let id0 = calls[0]["id"].as_str().unwrap().to_owned();
+                let id1 = calls[1]["id"].as_str().unwrap().to_owned();
+                let body = json!({
+                    "messages": [
+                        {"role": "user", "content": "Look up both"},
+                        message,
+                        {"role": "tool", "tool_call_id": id1, "content": "second_result"},
+                        {"role": "tool", "tool_call_id": id0, "content": "first_result"}
+                    ],
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}]
+                });
+                (id0, id1, body)
+            }
+            Protocol::Responses => {
+                let items = response["output"].as_array().unwrap();
+                let id0 = items[0]["call_id"].as_str().unwrap().to_owned();
+                let id1 = items[1]["call_id"].as_str().unwrap().to_owned();
+                let mut input = vec![json!({"role": "user", "content": "Look up both"})];
+                input.extend(items.iter().cloned());
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id1,
+                    "output": "second_result"
+                }));
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id0,
+                    "output": "first_result"
+                }));
+                let body = json!({
+                    "input": input,
+                    "tools": [{"type": "function", "name": "lookup"}]
+                });
+                (id0, id1, body)
+            }
+            Protocol::Messages => {
+                let blocks = response["content"].as_array().unwrap();
+                let id0 = blocks[0]["id"].as_str().unwrap().to_owned();
+                let id1 = blocks[1]["id"].as_str().unwrap().to_owned();
+                let body = json!({
+                    "messages": [
+                        {"role": "user", "content": "Look up both"},
+                        {"role": "assistant", "content": blocks},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": id1, "content": "second_result"},
+                            {"type": "tool_result", "tool_use_id": id0, "content": "first_result"}
+                        ]}
+                    ],
+                    "tools": [{"name": "lookup"}],
+                    "max_tokens": 64
+                });
+                (id0, id1, body)
+            }
+            _ => unreachable!(),
+        };
+
+        assert_synthesized_protocol_tool_call_id(&id0);
+        assert_synthesized_protocol_tool_call_id(&id1);
+        assert_ne!(id0, id1);
+
+        let decoded = decode(protocol, follow_up, false).unwrap().request;
+        let Input::Conversation(messages) = decoded.input else {
+            panic!("expected conversation input");
+        };
+        let rendered = template_messages(&messages, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(rendered.len(), 4);
+        let rendered_calls = rendered[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(rendered_calls[0]["id"], id0);
+        assert_eq!(rendered_calls[1]["id"], id1);
+        // Reversed tool results are reordered to match the emitted synthesized call order.
+        assert_eq!(rendered[2]["role"], "tool");
+        assert_eq!(rendered[2]["tool_call_id"], id0);
+        assert_eq!(rendered[2]["content"], "first_result");
+        assert_eq!(rendered[3]["role"], "tool");
+        assert_eq!(rendered[3]["tool_call_id"], id1);
+        assert_eq!(rendered[3]["content"], "second_result");
+    }
+}
+
+#[test]
+fn responses_tools_echo_and_round_trip_standalone_custom_and_namespaces() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": false
+    });
+    let declared_tools = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping"
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note"
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL"
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op"}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat"}
+            ]
+        }
+    ]);
+    let expected_echoed = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping",
+            "parameters": null,
+            "strict": false
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note",
+            "format": {"type": "text"}
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL",
+                    "format": {"type": "text"}
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op", "parameters": null, "strict": false}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat", "parameters": null, "strict": false}
+            ]
+        }
+    ]);
+
+    for (choice, expected_choice) in [
+        (json!("auto"), json!("auto")),
+        (json!("none"), json!("none")),
+        (json!("required"), json!("required")),
+        (
+            json!({"type": "function", "name": "search"}),
+            json!({"type": "function", "name": "search"}),
+        ),
+        (
+            json!({"type": "custom", "name": "patch"}),
+            json!({"type": "custom", "name": "patch"}),
+        ),
+        (
+            json!({"type": "function", "name": "db__query"}),
+            json!({"type": "function", "name": "db__query"}),
+        ),
+    ] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": declared_tools, "tool_choice": choice}),
+            false,
+        )
+        .unwrap();
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_rt".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 5,
+                image_tokens: 0,
+            }],
+            decoded.request.tools.clone(),
+            decoded.request.tool_choice.clone(),
+            decoded.request.parallel_tool_calls,
+            false,
+            json!({}),
+        );
+        let started = enc.start();
+        assert_eq!(started[0].data["response"]["tools"], expected_echoed);
+        assert_eq!(started[1].data["response"]["tools"], expected_echoed);
+        assert_eq!(enc.response()["tools"], expected_echoed);
+        assert_eq!(enc.response()["tool_choice"], expected_choice);
+
+        // Round-trip: decode(encode(decode(x))) == decode(x)
+        let round_tripped = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "tools": enc.response()["tools"],
+                "tool_choice": enc.response()["tool_choice"]
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(round_tripped.request, decoded.request);
+    }
+
+    // Verify template_inputs preserves namespace description ordering before grammar instructions
+    // and adds no spurious leading newline for omitted or empty namespace descriptions.
+    let decoded = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": declared_tools}),
+        false,
+    )
+    .unwrap();
+    let round_tripped = {
+        let enc = Encoder::new(
+            Protocol::Responses,
+            "resp_tpl".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            decoded.request.tools.clone(),
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": enc.response()["tools"]}),
+            false,
+        )
+        .unwrap()
+    };
+    let frontend = {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, TokenizerSettings};
+        use sha2::{Digest, Sha256};
+        let vocabulary: tokenizers::models::bpe::Vocab = [("a".into(), 0u32), ("b".into(), 1u32)]
+            .into_iter()
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocabulary, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("<eos>", true)])
+            .unwrap();
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}";
+        let path = std::env::temp_dir().join(format!(
+            "flare-protocol-tools-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let template_path = path.with_extension("jinja");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&template_path, template).unwrap();
+        let settings: FrontendSettings =
+            serde_json::from_value(json!({"tokenizer": {}, "eos_token_ids": [eos]})).unwrap();
+        let loaded = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(Asset {
+                    path: template_path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(template.as_bytes())),
+                }),
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(template_path).unwrap();
+        loaded
+    };
+    let (m1, r1, o1) =
+        crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+    let (m2, r2, o2) =
+        crate::server::request::template_inputs(&frontend, &round_tripped.request, 0).unwrap();
+    assert_eq!((&m1, &r1, &o1), (&m2, &r2, &o2));
+    let lowered_tools = o1["tools"].as_array().unwrap();
+    let by_name = |name: &str| {
+        lowered_tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(by_name("db__query"), "Database helpers\nRun SQL");
+    assert_eq!(by_name("db__raw"), "Database helpers\nRaw SQL");
+    assert!(by_name("db__regex_sql").starts_with(
+        "Database helpers\nMatched SQL\nPut the complete tool input in the input string. It must match this regex grammar exactly:\nSELECT [a-z]+"
+    ));
+    assert_eq!(by_name("empty_desc__noop"), "No-op");
+    assert_eq!(by_name("omitted_desc__stat"), "Stat");
+
+    // Empty namespace wrapper produces no callable tools and echoes [].
+    let empty_ns = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": [{"type": "namespace", "name": "empty", "description": "Unused", "tools": []}]}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_ns.request.tools.is_empty());
+    let enc = Encoder::new(
+        Protocol::Responses,
+        "resp_empty_ns".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage::default()],
+        empty_ns.request.tools,
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    assert_eq!(enc.response()["tools"], json!([]));
+
+    // Duplicate namespace names in one request are rejected.
+    for dup_tools in [
+        json!([
+            {"type": "namespace", "name": "db", "description": "First", "tools": [{"type": "function", "name": "a"}]},
+            {"type": "namespace", "name": "db", "description": "Second", "tools": [{"type": "function", "name": "b"}]}
+        ]),
+        json!([
+            {"type": "namespace", "name": "db", "tools": []},
+            {"type": "namespace", "name": "db", "tools": [{"type": "function", "name": "a"}]}
+        ]),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": dup_tools}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("duplicate tool namespace"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_text_format_validation_echo_and_grammar_exclusion() {
+    use crate::server::inference::Constraint;
+
+    // Default when text or text.format is omitted or null: Decoded leaves text_format as None
+    // and Encoder materializes {"type": "text"}. Explicit {"type": "text"} is preserved as Some.
+    for (body, expected_decoded) in [
+        (json!({"input": "Hello"}), None),
+        (json!({"input": "Hello", "text": null}), None),
+        (json!({"input": "Hello", "text": {}}), None),
+        (json!({"input": "Hello", "text": {"format": null}}), None),
+        (
+            json!({"input": "Hello", "text": {"format": {"type": "text"}}}),
+            Some(json!({"type": "text"})),
+        ),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, expected_decoded);
+        assert_eq!(decoded.request.options.constraint, None);
+        let mut enc = encoder(Protocol::Responses);
+        enc.set_text_format(decoded.text_format);
+        assert_eq!(enc.response()["text"]["format"], json!({"type": "text"}));
+    }
+
+    // json_object echoes {"type": "json_object"} and sets Constraint::JsonObject.
+    let json_obj = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "text": {"format": {"type": "json_object"}}}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(json_obj.text_format, Some(json!({"type": "json_object"})));
+    assert_eq!(json_obj.request.options.constraint, Some(Constraint::JsonObject));
+
+    // json_schema echoes validated schema + optional metadata, omitting null/absent/extra fields.
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    let full = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "reply",
+                    "description": "Reply payload",
+                    "strict": true,
+                    "schema": schema,
+                    "extra_ignored": 42
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    let expected_full = json!({
+        "type": "json_schema",
+        "name": "reply",
+        "description": "Reply payload",
+        "strict": true,
+        "schema": schema
+    });
+    assert_eq!(full.text_format, Some(expected_full.clone()));
+    assert_eq!(
+        full.request.options.constraint,
+        Some(Constraint::Json(schema.clone()))
+    );
+
+    let minimal_and_nulls = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": null,
+                    "description": null,
+                    "strict": null,
+                    "schema": schema
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal_and_nulls.text_format,
+        Some(json!({"type": "json_schema", "schema": schema}))
+    );
+
+    // Boolean schemas match helios/src/grammar.rs and preserve strict: false.
+    for bool_schema in [true, false] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "text": {"format": {"type": "json_schema", "schema": bool_schema, "strict": false}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.text_format,
+            Some(json!({"type": "json_schema", "schema": bool_schema, "strict": false}))
+        );
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Json(json!(bool_schema)))
+        );
+    }
+
+    // Encoder echoes configured text_format in response() and all SSE lifecycle events.
+    let mut enc = encoder(Protocol::Responses);
+    enc.set_text_format(full.text_format.clone());
+    let started = enc.start();
+    assert_eq!(started[0].data["response"]["text"]["format"], expected_full);
+    assert_eq!(started[1].data["response"]["text"]["format"], expected_full);
+    assert_eq!(enc.response()["text"]["format"], expected_full);
+    let failed = enc.failure(&"boom".into());
+    assert_eq!(failed.data["response"]["text"]["format"], expected_full);
+
+    // Invalid text and text.format shapes are rejected with clear errors.
+    for (body, expected_error) in [
+        (json!({"input": "x", "text": "bad"}), "text must be a JSON object"),
+        (json!({"input": "x", "text": 1}), "text must be a JSON object"),
+        (json!({"input": "x", "text": []}), "text must be a JSON object"),
+        (json!({"input": "x", "text": {"format": "text"}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": []}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": {"type": "xml"}}}), "unsupported output format"),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": null}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": 7}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": "obj"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": []}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "name": 3}}}),
+            "name must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "description": true}}}),
+            "description must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "strict": "true"}}}),
+            "strict must be boolean",
+        ),
+    ] {
+        let err = decode(Protocol::Responses, body.clone(), false).err().unwrap();
+        assert!(
+            err.to_string().contains(expected_error),
+            "body={body} err={err}"
+        );
+    }
+
+    // grammar succeeds with omitted/null text.format (echoing {"type": "text"}) and rejects explicit text.format.
+    for body in [
+        json!({"input": "x", "grammar": "start: /ok/"}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": null}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {}}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {"format": null}}),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, None);
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Lark("start: /ok/".into()))
+        );
+    }
+    for format in [
+        json!({"type": "text"}),
+        json!({"type": "json_object"}),
+        json!({"type": "json_schema", "schema": {"type": "object"}}),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "x", "grammar": "start: /ok/", "text": {"format": format}}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
+    let image_url = "data:image/png;base64,AA==";
+    for kind in ["function_call_output", "custom_tool_call_output"] {
+        // Explicit true, false, null, and omitted.
+        for (flag_value, expected) in [
+            (Some(json!(true)), true),
+            (Some(json!(false)), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
+            let mut item = json!({
+                "type": kind,
+                "call_id": "call_1",
+                "output": [
+                    {"type": "input_text", "text": "timeout"},
+                    {"type": "input_image", "image_url": image_url}
+                ]
+            });
+            if let Some(value) = flag_value {
+                item["is_error"] = value;
+            }
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [
+                        {"role": "user", "content": "Go"},
+                        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                        item
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(messages) = &decoded.request.input else {
+                panic!()
+            };
+            assert_eq!(
+                messages[2].parts,
+                vec![Part::ToolResult {
+                    id: Some("call_1".into()),
+                    name: None,
+                    content: vec![
+                        Part::Text("timeout".into()),
+                        Part::Image(image_url.into()),
+                    ],
+                    is_error: expected,
+                }]
+            );
+
+            // Parity with Chat Completions and Anthropic Messages.
+            let chat = request(
+                Protocol::Chat,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "is_error": expected,
+                            "content": [
+                                {"type": "text", "text": "timeout"},
+                                {"type": "image_url", "image_url": {"url": image_url}}
+                            ]
+                        }
+                    ]
+                }),
+            );
+            let anthropic = request(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 8,
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": "{}"}]},
+                        {
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "is_error": expected,
+                                "content": [
+                                    {"type": "text", "text": "timeout"},
+                                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                                ]
+                            }]
+                        }
+                    ]
+                }),
+            );
+            let Input::Conversation(chat_msgs) = &chat.input else { panic!() };
+            let Input::Conversation(anth_msgs) = &anthropic.input else { panic!() };
+            for failure_text in [false, true] {
+                let resp_lowered =
+                    template_messages(messages, ToolChoice::Auto, &[], failure_text).unwrap();
+                let chat_lowered =
+                    template_messages(chat_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                let anth_lowered =
+                    template_messages(anth_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                assert_eq!(resp_lowered, chat_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered, anth_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered[2]["is_error"], expected);
+                if expected && failure_text {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "Tool execution failed:");
+                    assert_eq!(resp_lowered[2]["content"][1]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][2]["image_url"]["url"], image_url);
+                } else {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][1]["image_url"]["url"], image_url);
+                }
+            }
+        }
+
+        // Non-boolean is_error is rejected.
+        for bad in [json!("true"), json!(1), json!([]), json!({})] {
+            let err = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [{"type": kind, "call_id": "call_1", "output": "err", "is_error": bad}]
+                }),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("is_error must be boolean"),
+                "{kind} {bad}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_announced_call_is_omitted_when_the_response_truncates() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            for fragment in [Some(r#"{"query":"par"#), None] {
+                let mut encoder = encoder(protocol);
+                let _ = encoder.start();
+                let opening = encoder
+                    .apply(
+                        0,
+                        vec![Event::ToolBegin {
+                            index: 0,
+                            name: "lookup".into(),
+                            id: Some("call_1".into()),
+                        }],
+                    )
+                    .unwrap();
+                assert_eq!(opening.len(), 1, "{protocol:?} opens a call with one frame");
+                match protocol {
+                    Protocol::Chat => assert_eq!(
+                        opening[0].data["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+                        "lookup"
+                    ),
+                    Protocol::Messages => {
+                        assert_eq!(opening[0].event.as_deref(), Some("content_block_start"));
+                        assert_eq!(opening[0].data["content_block"]["input"], json!({}));
+                    }
+                    Protocol::Responses => {
+                        assert_eq!(
+                            opening[0].event.as_deref(),
+                            Some("response.output_item.added")
+                        );
+                        assert_eq!(opening[0].data["item"]["arguments"], "");
+                    }
+                    _ => unreachable!(),
+                }
+                if let Some(text) = fragment {
+                    let fragments = encoder
+                        .apply(
+                            0,
+                            vec![Event::ToolArguments {
+                                index: 0,
+                                text: text.into(),
+                            }],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        fragments.len(),
+                        1,
+                        "{protocol:?} publishes one fragment frame"
+                    );
+                }
+                let finished = encoder.finish(0, cause, 4, 0, None).unwrap();
+                assert!(!finished.is_empty(), "{protocol:?} reports its finish");
+                match protocol {
+                    Protocol::Chat => {}
+                    Protocol::Messages => assert!(
+                        finished
+                            .iter()
+                            .any(|frame| frame.event.as_deref() == Some("content_block_stop")),
+                        "{cause:?} left the announced block open"
+                    ),
+                    Protocol::Responses => assert!(
+                        finished.iter().any(
+                            |frame| frame.event.as_deref() == Some("response.output_item.done")
+                        ),
+                        "{cause:?} left the announced item open"
+                    ),
+                    _ => unreachable!(),
+                }
+                let response = encoder.response();
+                match protocol {
+                    Protocol::Chat => {
+                        assert!(
+                            response["choices"][0]["message"]
+                                .get("tool_calls")
+                                .is_none(),
+                            "{cause:?}"
+                        );
+                        let reason = if cause == Termination::OutputLimit {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                    }
+                    Protocol::Messages => {
+                        assert!(
+                            response["content"].as_array().unwrap().is_empty(),
+                            "{cause:?}"
+                        );
+                        if cause == Termination::OutputLimit {
+                            assert_eq!(response["stop_reason"], "max_tokens");
+                        }
+                    }
+                    Protocol::Responses => {
+                        assert!(
+                            response["output"].as_array().unwrap().is_empty(),
+                            "{cause:?}"
+                        );
+                        if cause == Termination::OutputLimit {
+                            assert_eq!(response["status"], "incomplete");
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_truncated_second_call_keeps_the_completed_first_call() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+        ] {
+            let mut encoder = encoder(protocol);
+            let _ = encoder.start();
+            encoder
+                .apply(
+                    0,
+                    vec![
+                        Event::ToolBegin {
+                            index: 0,
+                            name: "lookup".into(),
+                            id: Some("call_1".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 0,
+                            text: r#"{"query":"one"}"#.into(),
+                        },
+                        Event::ToolEnd { index: 0 },
+                        Event::ToolBegin {
+                            index: 1,
+                            name: "lookup".into(),
+                            id: Some("call_2".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 1,
+                            text: r#"{"query":"tw"#.into(),
+                        },
+                    ],
+                )
+                .unwrap();
+            encoder.finish(0, cause, 4, 0, None).unwrap();
+            let response = encoder.response();
+            match protocol {
+                Protocol::Chat => {
+                    let calls = response["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(calls.len(), 1, "{cause:?}");
+                    assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"one"}"#);
+                    let reason = match cause {
+                        Termination::OutputLimit => "length",
+                        Termination::UserStop => "stop",
+                        _ => "tool_calls",
+                    };
+                    assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                }
+                Protocol::Messages => {
+                    let content = response["content"].as_array().unwrap();
+                    assert_eq!(content.len(), 1, "{cause:?}");
+                    assert_eq!(content[0]["type"], "tool_use");
+                    assert_eq!(content[0]["input"], json!({"query": "one"}));
+                }
+                Protocol::Responses => {
+                    let output = response["output"].as_array().unwrap();
+                    assert_eq!(output.len(), 1, "{cause:?}");
+                    assert_eq!(output[0]["type"], "function_call");
+                    assert_eq!(output[0]["arguments"], r#"{"query":"one"}"#);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{
+            Input as OutputInput, OutputConfig, OutputPipeline,
+            tagged::{self, OutputStart},
+        },
+    };
+    let mut syntax = crate::model::testing::metadata().frontend;
+    syntax.reasoning = None;
+    syntax.tools = Some(ToolParser {
+        kind: ToolParserKind::Dsml,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    let mut parser = OutputPipeline::new(OutputConfig {
+        syntax,
+        control_tokens: vec![],
+        content: tagged::OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+        },
+    });
+    let mut encoder = encoder(Protocol::Chat);
+    let _ = encoder.start();
+    let wire = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"lookup\"><｜DSML｜parameter name=\"q\" string=\"true\">ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+    let envelope_close = wire.find("</｜DSML｜invoke>").unwrap();
+    let mut fragments = String::new();
+    let mut arguments_before_close = 0;
+    let mut named = false;
+    for (at, character) in wire.char_indices() {
+        let piece = &wire[at..at + character.len_utf8()];
+        for frame in encoder.apply(0, parser.push(OutputInput::Text(piece)).unwrap()).unwrap() {
+            for call in frame.data["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if call["function"]["name"].as_str() == Some("lookup") {
+                    named = true;
+                }
+                if let Some(arguments) = call["function"]["arguments"].as_str()
+                    && !arguments.is_empty()
+                {
+                    fragments.push_str(arguments);
+                    if at < envelope_close {
+                        arguments_before_close += 1;
+                    }
+                }
+            }
+        }
+    }
+    let tail = parser.finish(Termination::Eos).unwrap();
+    encoder.apply(0, tail).unwrap();
+    encoder.finish(0, Termination::Eos, 8, 0, None).unwrap();
+    assert!(named, "the call name never reached the wire");
+    assert!(
+        arguments_before_close > 2,
+        "only {arguments_before_close} argument frames arrived before the envelope closed"
+    );
+    let expected = r#"{"q": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}"#;
+    assert_eq!(fragments, expected);
+    let stored = encoder.response()["choices"][0]["message"]["tool_calls"][0]["function"]
+        ["arguments"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stored, expected);
+}
+
+#[test]
+fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
+    for cause in [
+        Termination::OutputLimit,
+        Termination::UserStop,
+        Termination::Cancelled,
+        Termination::ExecutionError,
+    ] {
+        // The first partial parses but fails the grammar; the second does not
+        // parse at all.
+        for partial in [r#"{"input":"nope"}"#, r#"{"input":"#] {
+            let mut encoder = custom_tool_encoder(ToolChoice::Auto);
+            let _ = encoder.start();
+            let opening = encoder
+                .apply(
+                    0,
+                    vec![
+                        Event::ToolBegin {
+                            index: 0,
+                            name: "lookup".into(),
+                            id: Some("call_1".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 0,
+                            text: partial.into(),
+                        },
+                    ],
+                )
+                .unwrap();
+            assert_eq!(opening.len(), 1, "{cause:?} {partial:?}");
+            let frames = encoder.finish(0, cause, 3, 0, None).unwrap();
+            let done: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+                .collect();
+            assert_eq!(done.len(), 1, "{cause:?} {partial:?}");
+            assert_eq!(done[0].data["item"]["type"], "custom_tool_call");
+            assert_eq!(done[0].data["item"]["status"], "incomplete");
+            assert_eq!(done[0].data["item"]["input"], "");
+            assert!(
+                !frames.iter().any(|frame| frame
+                    .event
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("response.custom_tool_call_input"))),
+                "{cause:?} {partial:?}"
+            );
+            assert_eq!(encoder.response()["output"], json!([]), "{cause:?} {partial:?}");
+        }
+    }
+}
+
+#[test]
+fn an_abandoned_function_call_reports_incomplete() {
+    for cause in [Termination::UserStop, Termination::Cancelled] {
+        let mut encoder = encoder(Protocol::Responses);
+        let _ = encoder.start();
+        let streamed = encoder
+            .apply(
+                0,
+                vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"query":"par"#.into(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(
+            streamed
+                .iter()
+                .any(|frame| frame.event.as_deref()
+                    == Some("response.function_call_arguments.delta")),
+            "{cause:?}"
+        );
+        let frames = encoder.finish(0, cause, 2, 0, None).unwrap();
+        let done: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+            .collect();
+        assert_eq!(done.len(), 1, "{cause:?}");
+        assert_eq!(done[0].data["item"]["type"], "function_call");
+        assert_eq!(done[0].data["item"]["status"], "incomplete");
+        assert_eq!(done[0].data["item"]["arguments"], r#"{"query":"par"#);
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.event.as_deref()
+                    == Some("response.function_call_arguments.done")),
+            "{cause:?}"
+        );
+        assert_eq!(encoder.response()["output"], json!([]), "{cause:?}");
+    }
+}
+
+#[test]
+fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
+    for choice in [ToolChoice::Required, ToolChoice::Named("lookup".into())] {
+        for mut encoder in [
+            custom_tool_encoder(choice.clone()),
+            encoder_with_choice(Protocol::Responses, choice.clone()),
+        ] {
+            let _ = encoder.start();
+            encoder
+                .apply(
+                    0,
+                    vec![
+                        Event::ToolBegin {
+                            index: 0,
+                            name: "lookup".into(),
+                            id: Some("call_1".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 0,
+                            text: r#"{"query":"par"#.into(),
+                        },
+                    ],
+                )
+                .unwrap();
+            let error = encoder
+                .finish(0, Termination::UserStop, 2, 0, None)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("did not produce a completed tool call"),
+                "{choice:?}: {error}"
+            );
+        }
     }
 }

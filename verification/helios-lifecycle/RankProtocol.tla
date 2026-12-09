@@ -13,7 +13,10 @@ Reserve(before, after, graph, barrier) ==
     /\ before.submitted < MaxSubmissions
     /\ Len(before.queue) < 2
     /\ IF Len(before.queue) = 0 THEN TRUE ELSE before.queue[Len(before.queue)].committed
+    /\ graph = 2 => barrier = 1
     /\ barrier = 0 \/ Len(before.queue) = 0
+       \/ (graph \in {1, 2} /\ \A i \in 1..Len(before.queue) :
+              before.queue[i].graph = 1 /\ before.queue[i].barrier = 0)
     /\ \A i \in 1..Len(before.queue) : before.queue[i].barrier = 0
     /\ LET fence == before.submitted + 1
            frame == [fence |-> fence, graph |-> graph, barrier |-> barrier,
@@ -49,33 +52,52 @@ Remove(before, after) ==
                              !.removedDone = Head(before.queue).done,
                              !.queue = Tail(@)]
 
-Next == (\E graph \in 0..1, barrier \in 0..1 : Reserve(state, state', graph, barrier))
+Next == (\E graph \in 0..2, barrier \in 0..1 : Reserve(state, state', graph, barrier))
      \/ (\E fence \in 1..MaxSubmissions, peer \in Peers : Ready(state, state', fence, peer))
      \/ (\E fence \in 1..MaxSubmissions : Commit(state, state', fence))
      \/ (\E fence \in 1..MaxSubmissions, rank \in Ranks : Complete(state, state', fence, rank))
      \/ Remove(state, state')
      \/ UNCHANGED state
 
-TypeOK == /\ state.submitted \in 0..MaxSubmissions
-          /\ state.removed \in 0..state.submitted
-          /\ state.removedDone \subseteq Ranks
-          /\ Len(state.queue) <= 2
-          /\ \A i \in 1..Len(state.queue) :
-              /\ state.queue[i].fence \in 1..state.submitted
-              /\ state.queue[i].graph \in 0..1
-              /\ state.queue[i].barrier \in 0..1
-              /\ state.queue[i].ready \subseteq Peers
-              /\ state.queue[i].committed \in BOOLEAN
-              /\ state.queue[i].done \subseteq Ranks
+WellTyped(st) ==
+    /\ st.submitted \in 0..MaxSubmissions
+    /\ st.removed \in 0..st.submitted
+    /\ st.removedDone \subseteq Ranks
+    /\ Len(st.queue) <= 2
+    /\ \A i \in 1..Len(st.queue) :
+        /\ st.queue[i].fence \in 1..st.submitted
+        /\ st.queue[i].graph \in 0..2
+        /\ st.queue[i].barrier \in 0..1
+        /\ st.queue[i].ready \subseteq Peers
+        /\ st.queue[i].committed \in BOOLEAN
+        /\ st.queue[i].done \subseteq Ranks
 
-CommitRequiresEveryPeer ==
-    \A i \in 1..Len(state.queue) : state.queue[i].committed => state.queue[i].ready = Peers
-RemovalRequiresEveryRank == state.removed > 0 => state.removedDone = Ranks
-OrderedRemoval ==
-    /\ \A i \in 1..Len(state.queue) : state.queue[i].fence > state.removed
-    /\ \A i \in 1..(Len(state.queue) - 1) : state.queue[i].fence < state.queue[i + 1].fence
-FeedbackIsExclusive ==
-    \A i \in 1..Len(state.queue) : state.queue[i].barrier = 1 => Len(state.queue) = 1
+CommitRequiresEveryPeerAt(st) ==
+    \A i \in 1..Len(st.queue) : st.queue[i].committed => st.queue[i].ready = Peers
+RemovalRequiresEveryRankAt(st) == st.removed > 0 => st.removedDone = Ranks
+OrderedRemovalAt(st) ==
+    /\ \A i \in 1..Len(st.queue) : st.queue[i].fence > st.removed
+    /\ \A i \in 1..(Len(st.queue) - 1) : st.queue[i].fence < st.queue[i + 1].fence
+FeedbackIsExclusiveAt(st) ==
+    \A i \in 1..Len(st.queue) :
+        st.queue[i].barrier = 1 =>
+            /\ i = Len(st.queue)
+            /\ (i = 2 => st.queue[1].graph = 1
+                      /\ st.queue[1].barrier = 0
+                      /\ st.queue[2].graph \in {1, 2})
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ CommitRequiresEveryPeerAt(st)
+    /\ RemovalRequiresEveryRankAt(st)
+    /\ OrderedRemovalAt(st)
+    /\ FeedbackIsExclusiveAt(st)
+
+TypeOK == WellTyped(state)
+CommitRequiresEveryPeer == CommitRequiresEveryPeerAt(state)
+RemovalRequiresEveryRank == RemovalRequiresEveryRankAt(state)
+OrderedRemoval == OrderedRemovalAt(state)
+FeedbackIsExclusive == FeedbackIsExclusiveAt(state)
 
 PeerMask(peers) == (IF 0 \in peers THEN 1 ELSE 0) + (IF 1 \in peers THEN 2 ELSE 0)
 RankMask(ranks) == PeerMask(ranks) + (IF 2 \in ranks THEN 4 ELSE 0)
@@ -94,12 +116,16 @@ Decode(v) ==
     IN [submitted |-> v[1], removed |-> v[2], removedDone |-> IF v[2] = 0 THEN {} ELSE Ranks,
         queue |-> IF v[3] = 0 THEN <<>> ELSE IF v[3] = 1 THEN <<frame(1)>> ELSE <<frame(1), frame(2)>>]
 
+ObservedState(v) == Decode(v)
+
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]
         after == Decode(edge[3])
     IN /\ Projection(before) = edge[1]
        /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
        /\ CASE action[1] = 1 -> Reserve(before, after, action[2], action[3])
             [] action[1] = 2 -> Ready(before, after, action[2], action[3])
             [] action[1] = 3 -> Commit(before, after, action[2])

@@ -7,7 +7,7 @@ rust-version = "1.88"
 publish = false
 
 [features]
-# Multi-host collectives on Linux x86_64; links libibverbs.
+# Multi-host collectives on Linux x86_64; loads libibverbs.so.1 at run time.
 roce = ["flare-helios/roce"]
 # The prefix cache pool's data channel may use RDMA when its manager offers it (experimental).
 rdma = ["flare-helios/rdma"]
@@ -45,11 +45,13 @@ httpdate = "1"
 url = "2"
 libloading = "0.8.9"
 tempfile = "3"
+# Advertises the HTTP serving endpoint over mDNS/DNS-SD; its daemon thread needs no async runtime.
+mdns-sd = { version = "0.22", default-features = false }
 
 [dev-dependencies]
 prost = "0.14"
 
-# DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which links libibverbs.
+# DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 flare-helios = { path = "../helios", features = ["runtime-core", "server", "roce"] }
 # sha2 0.10 gates ARM SHA-256 instructions behind its asm feature.

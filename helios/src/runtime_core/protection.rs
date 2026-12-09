@@ -222,9 +222,25 @@ pub struct LegacyVerified {
 }
 pub struct AuthorizedCore {
     pub(super) kind: AuthorizedKind,
+    pub(super) loadable: bool,
 }
 
 impl AuthorizedCore {
+    /// Whether this authorization verified supporting payloads and may enter a GPU loader.
+    pub fn is_loadable(&self) -> bool {
+        self.loadable
+    }
+
+    pub(super) fn require_loadable(&self) -> Result<()> {
+        if self.is_loadable() {
+            Ok(())
+        } else {
+            Err(invalid(
+                "metadata-only authorized core cannot be loaded; authorize with payload verification",
+            ))
+        }
+    }
+
     /// Canonical model ID followed by serving aliases from the signed serving contract.
     pub fn model_names(&self) -> Result<Vec<&str>> {
         let contract = match &self.kind {
@@ -234,6 +250,40 @@ impl AuthorizedCore {
         }.ok_or_else(|| invalid("core has no serving contract"))?;
         Ok(std::iter::once(contract.model_id.as_str())
             .chain(contract.served_names.iter().map(String::as_str)).collect())
+    }
+
+    /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
+    pub fn deployment_id(&self) -> Option<&str> {
+        match &self.kind {
+            AuthorizedKind::Legacy { .. } => None,
+            AuthorizedKind::Payload(core) => core
+                .source
+                .authorized
+                .verified()
+                .deployment()
+                .map(|deployment| deployment.deployment_id.as_str()),
+        }
+    }
+
+    /// Structural capability and memory profile of the authorized deployment for payload-format
+    /// cores, or `None` for legacy cores.
+    pub fn deployment_capabilities(&self) -> Result<Option<super::DeploymentCapabilities>> {
+        match &self.kind {
+            AuthorizedKind::Legacy { .. } => Ok(None),
+            AuthorizedKind::Payload(core) => {
+                let verified = core.source.authorized.verified();
+                let Some(deployment) = verified.deployment() else {
+                    return Ok(None);
+                };
+                super::DeploymentCapabilities::from_bodies(
+                    0,
+                    &verified.core().hardware_identity,
+                    deployment,
+                    verified.ranks(),
+                )
+                .map(Some)
+            }
+        }
     }
 
     /// SHA-256 of the exact signed envelope bytes this copy verified.
@@ -425,6 +475,20 @@ impl PayloadSource {
     pub(super) fn rank_position(&self, rank: usize) -> Result<usize> {
         payload_rank_position(self.authorized.verified().ranks(), rank)
     }
+    fn unique_files(&self) -> Vec<&File> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut unique = Vec::new();
+        if seen.insert(Arc::as_ptr(&self.primary) as usize) {
+            unique.push(self.primary.as_ref());
+        }
+        for file in self.files.values() {
+            if seen.insert(Arc::as_ptr(&file.file) as usize) {
+                unique.push(file.file.as_ref());
+            }
+        }
+        unique
+    }
+
     fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
         let slice = use_
             .slice
@@ -601,6 +665,32 @@ pub fn verify_core_metadata(
     Ok((index, protection.publisher))
 }
 
+/// Signed publisher and license metadata authenticated from a legacy core primary file
+/// without opening companion files or snapshot blobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedLegacyMetadata {
+    pub publisher: Publisher,
+    pub official_source: String,
+    pub license: Option<CoreLicense>,
+}
+
+/// Authenticate a legacy core signed envelope from its primary file without opening
+/// companion files or snapshot blobs.
+pub fn verify_legacy_metadata(
+    path: &Path,
+    publishers: &[Publisher],
+    rank: Option<usize>,
+) -> Result<VerifiedLegacyMetadata> {
+    let profiles = publisher_profiles(publishers)?;
+    let (_, _, payload, bytes, _) = Archive::envelope(path)?;
+    let (protection, _) = Protection::verify(&bytes, &profiles, payload, rank)?;
+    Ok(VerifiedLegacyMetadata {
+        publisher: protection.publisher,
+        official_source: protection.official_source,
+        license: protection.license,
+    })
+}
+
 impl LegacyVerified {
     pub(super) fn verified_rank(&self) -> Option<usize> {
         self.archive.protection.rank
@@ -638,7 +728,16 @@ impl LegacyVerified {
         self.archive.protection.verify_data(&self.archive)
     }
     /// Require explicit acceptance of the authenticated publisher namespace.
-    pub fn authorize(mut self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
+    pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
+        self.authorize_with_loadable(accepted, verify_weights, true)
+    }
+
+    fn authorize_with_loadable(
+        mut self,
+        accepted: &str,
+        verify_weights: bool,
+        loadable: bool,
+    ) -> Result<AuthorizedCore> {
         if accepted != self.archive.protection.publisher.namespace {
             return Err(invalid("publisher namespace acceptance does not match"));
         }
@@ -651,6 +750,7 @@ impl LegacyVerified {
                 archive: self.archive,
                 index: self.index,
             },
+            loadable,
         })
     }
 }
@@ -707,8 +807,8 @@ impl VerifiedCore {
                     .transpose()?;
                 let profiles = payload_publisher_profiles(publishers)?;
                 let metadata = payload_reader::Metadata::open(path)?;
-                let verified = payload_auth::verify(
-                    &metadata.envelope,
+                let verified = payload_auth::verify_metadata(
+                    &metadata,
                     &profiles,
                     payload_auth::Selection::Catalog,
                 )?;
@@ -734,8 +834,8 @@ impl VerifiedCore {
         }
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
-        let verified = payload_auth::verify(
-            &metadata.envelope,
+        let verified = payload_auth::verify_metadata(
+            &metadata,
             &profiles,
             payload_auth::Selection::Catalog,
         )?;
@@ -746,6 +846,198 @@ impl VerifiedCore {
             payload_auth::Selection::Deployment { deployment, rank },
         )
     }
+    /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
+    pub fn deployment_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Payload(core) => core
+                .verified
+                .deployment()
+                .map(|deployment| deployment.deployment_id.as_str()),
+        }
+    }
+
+    /// Open one specific payload deployment by its exact authenticated `deployment_id`.
+    pub fn open_deployment_id(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: &str,
+        rank: Option<u32>,
+    ) -> Result<Self> {
+        let profiles = payload_publisher_profiles(publishers)?;
+        let metadata = payload_reader::Metadata::open(path)?;
+        let verified = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let mut available = Vec::with_capacity(verified.deployment_count());
+        let mut found = None;
+        for index in 0..verified.deployment_count() {
+            let body = verified.deployment_body(index)?;
+            if body.deployment_id == deployment_id {
+                found = Some(index);
+                break;
+            }
+            available.push(body.deployment_id);
+        }
+        let deployment = found.ok_or_else(|| {
+            invalid(format!(
+                "core has no deployment named {deployment_id:?} (available: {available:?})"
+            ))
+        })?;
+        Self::open_selected(
+            path,
+            &profiles,
+            payload_auth::Selection::Deployment { deployment, rank },
+        )
+    }
+
+    /// Authenticate deployment and rank metadata for every deployment in a payload core without
+    /// opening bulk payload companions, returning their structural capability profiles.
+    pub fn deployment_capabilities(
+        path: &Path,
+        publishers: &[Publisher],
+        rank: Option<u32>,
+    ) -> Result<Vec<super::DeploymentCapabilities>> {
+        let profiles = payload_publisher_profiles(publishers)?;
+        let metadata = payload_reader::Metadata::open(path)?;
+        let catalog = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let mut out = Vec::with_capacity(catalog.deployment_count());
+        for index in 0..catalog.deployment_count() {
+            let verified = catalog.verify_deployment(index, rank)?;
+            let deployment = verified
+                .deployment()
+                .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+            out.push(super::DeploymentCapabilities::from_bodies(
+                index,
+                &verified.core().hardware_identity,
+                deployment,
+                verified.ranks(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Open a core using capability-based deployment selection against target device hardware
+    /// and effective serving [`LoadOptions`](super::LoadOptions).
+    ///
+    /// For legacy cores or payload cores with one matching deployment, behaves identically to
+    /// [`VerifiedCore::open`] / [`VerifiedCore::open_tensor_parallel`]. For multi-deployment
+    /// payload cores, evaluates all authenticated deployments matching `(architecture, tp)` by
+    /// capabilities and pre-context memory feasibility without opening bulk payload companions
+    /// for unselected deployments.
+    pub fn open_for_capabilities(
+        path: &Path,
+        publishers: &[Publisher],
+        selection: &super::CapabilitySelection,
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+    ) -> Result<(Self, Option<super::SelectedDeployment>)> {
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => {
+                Ok((Self::Legacy(LegacyVerified::open(path, publishers, rank)?), None))
+            }
+            crate::runtime_core::CoreFormat::Payload => {
+                let rank_u32 = rank
+                    .map(|r| {
+                        u32::try_from(r)
+                            .map_err(|_| invalid("rank id exceeds the core rank domain"))
+                    })
+                    .transpose()?;
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                let catalog = payload_auth::verify_metadata(
+                    &metadata,
+                    &profiles,
+                    payload_auth::Selection::Catalog,
+                )?;
+                let mut candidates = Vec::with_capacity(catalog.deployment_count());
+                for index in 0..catalog.deployment_count() {
+                    let body = catalog.deployment_body(index)?;
+                    if tensor_parallel.is_some_and(|tp| body.tensor_parallel != tp) {
+                        continue;
+                    }
+                    let verified = catalog.verify_deployment(index, rank_u32)?;
+                    let deployment = verified
+                        .deployment()
+                        .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+                    candidates.push(super::DeploymentCapabilities::from_bodies(
+                        index,
+                        &verified.core().hardware_identity,
+                        deployment,
+                        verified.ranks(),
+                    )?);
+                }
+                if candidates.is_empty() && tensor_parallel.is_some() {
+                    let available: Vec<u32> = (0..catalog.deployment_count())
+                        .map(|index| catalog.deployment_body(index).map(|b| b.tensor_parallel))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Err(invalid(format!(
+                        "core has no tensor-parallel size {} deployment (available: {available:?})",
+                        tensor_parallel.unwrap()
+                    )));
+                }
+                let chosen = super::deployment_select::select_deployment(
+                    &candidates,
+                    tensor_parallel,
+                    rank_u32,
+                    selection,
+                )?;
+                let opened = Self::open_selected(
+                    path,
+                    &profiles,
+                    payload_auth::Selection::Deployment {
+                        deployment: chosen.index,
+                        rank: rank_u32,
+                    },
+                )?;
+                Ok((opened, Some(chosen)))
+            }
+        }
+    }
+
+    /// Return the authenticated model ID and serving aliases from a core's catalog without
+    /// selecting a deployment or opening payload companions.
+    pub fn catalog_model_names(path: &Path, publishers: &[Publisher]) -> Result<Vec<String>> {
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => {
+                let verified = LegacyVerified::open(path, publishers, None)?;
+                let contract = verified
+                    .index
+                    .contract
+                    .as_ref()
+                    .ok_or_else(|| invalid("core has no serving contract"))?;
+                Ok(std::iter::once(contract.model_id.clone())
+                    .chain(contract.served_names.iter().cloned())
+                    .collect())
+            }
+            crate::runtime_core::CoreFormat::Payload => {
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                let catalog = payload_auth::verify_metadata(
+                    &metadata,
+                    &profiles,
+                    payload_auth::Selection::Catalog,
+                )?;
+                if catalog.deployment_count() == 0 {
+                    return Ok(vec![catalog.core().model_identity.clone()]);
+                }
+                let deployment = catalog.deployment_body(0)?;
+                let Some(contract) = deployment.contract.as_ref() else {
+                    return Ok(vec![catalog.core().model_identity.clone()]);
+                };
+                Ok(std::iter::once(contract.model_id.clone())
+                    .chain(contract.served_names.iter().cloned())
+                    .collect())
+            }
+        }
+    }
+
     /// Number of authenticated ranks: legacy index rank count or the selected
     /// payload deployment's ranks.
     pub fn rank_count(&self) -> usize {
@@ -808,7 +1100,8 @@ impl VerifiedCore {
     }
 
     /// Authorize signed metadata without reading payload bytes. A controller that mirrors only a
-    /// node-held core's index leaves payload verification to the serving ranks.
+    /// node-held core's index leaves payload verification to the serving ranks. The returned core
+    /// is metadata-only and rejected by GPU loaders.
     pub fn authorize_metadata(
         self,
         accepted: &str,
@@ -831,7 +1124,7 @@ impl VerifiedCore {
                 let phase = progress
                     .filter(|_| verify)
                     .map(|progress| progress.phase("Verify stored data", None));
-                let authorized = core.authorize(accepted, verify)?;
+                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads)?;
                 if let Some(phase) = phase {
                     phase.finish("stored-data contents");
                 }
@@ -844,6 +1137,7 @@ impl VerifiedCore {
                     verify_payloads,
                     progress,
                 )?),
+                loadable: verify_payloads,
             }),
         }
     }
@@ -1288,6 +1582,21 @@ impl Protection {
         self.data.iter().flat_map(|data| &data.parts)
     }
     fn verify_data(&self, archive: &Archive) -> Result<()> {
+        // Scope guard: releases page cache on function exit (success or error).
+        struct ReleaseOnDrop<'a>(&'a Archive);
+        impl<'a> Drop for ReleaseOnDrop<'a> {
+            fn drop(&mut self) {
+                // Verification reads the entire stored payload, filling the shared page cache
+                // (most visible on integrated-memory systems such as GB10). Release those clean
+                // pages on exit so the agent process leaves no cache-polluted baseline behind
+                // for the steps that follow -- the serving rank launches next, in a separate
+                // process. Advisory and best-effort: failure only leaves pages cached.
+                // Context: #630.
+                self.0.release_page_cache();
+            }
+        }
+        let _release = ReleaseOnDrop(archive);
+
         let mut block = vec![0; CHUNK];
         for range in &self.data {
             let mut hash = digest::Context::new(&digest::SHA256);
@@ -1660,7 +1969,9 @@ impl PayloadSource {
             context.update(&buffer[..count]);
             offset += count as u64;
         }
-        if context.finish().as_ref() != id {
+        let digest = context.finish();
+        crate::os::release_page_cache_range(&file.file, file.start, nbytes);
+        if digest.as_ref() != id {
             return Err(invalid("payload content verification failed"));
         }
         Ok(())
@@ -1668,17 +1979,29 @@ impl PayloadSource {
     fn supporting_payload_ids(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
         let mut ids = std::collections::BTreeSet::new();
         for rank in self.authorized.verified().ranks() {
-            for module in &rank.modules {
-                for global in &module.globals {
-                    if let Some(slice) = global
-                        .contents
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                    {
+            rank.visit_payload_uses(|use_| match use_ {
+                crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_)
+                    if use_.role == payload_wire::PayloadRole::InitialState as i32 =>
+                {
+                    if let Some(slice) = use_.slice.as_ref() {
                         ids.insert(slice.payload_id.clone());
                     }
                 }
-            }
+                crate::core::schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_)) => {
+                    if let Some(slice) = use_.slice.as_ref() {
+                        ids.insert(slice.payload_id.clone());
+                    }
+                }
+                crate::core::schema::RankPayloadUse::Initializer(..)
+                | crate::core::schema::RankPayloadUse::StridedInitializer(..)
+                | crate::core::schema::RankPayloadUse::ModuleGlobal(_, None)
+                | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+                | crate::core::schema::RankPayloadUse::ExternalExtentSegment(..)
+                | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}
+            });
         }
         for asset in &self.authorized.verified().core().assets {
             let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) else {
@@ -1696,15 +2019,21 @@ impl PayloadSource {
         let mut ids = self.supporting_payload_ids()?;
         if verify_weights {
             for rank in self.authorized.verified().ranks() {
-                for initializer in &rank.initializers {
-                    if let Some(slice) = initializer
-                        .source
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                    {
-                        ids.insert(slice.payload_id.clone());
+                rank.visit_payload_uses(|use_| match use_ {
+                    crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
+                        if let Some(slice) = use_.slice.as_ref() {
+                            ids.insert(slice.payload_id.clone());
+                        }
                     }
-                }
+                    crate::core::schema::RankPayloadUse::ModuleGlobal(..)
+                    | crate::core::schema::RankPayloadUse::Initializer(_, None)
+                    | crate::core::schema::RankPayloadUse::StridedInitializer(_, None)
+                    | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+                    | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}
+                });
             }
             if let Some(engram) = self
                 .authorized
@@ -1857,7 +2186,11 @@ impl super::payload::Files for PayloadSource {
             })
         }
     }
-    fn release_page_cache(&self) {}
+    fn release_page_cache(&self) {
+        for file in self.unique_files() {
+            crate::os::release_page_cache(file);
+        }
+    }
     fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
         Box::new(self.files.values().map(|file| file.direct()))
     }
@@ -1933,6 +2266,21 @@ impl super::payload::Files for PayloadSource {
                 && self.span(core, key)?.nbytes != allocation.stored_bytes() as u64
             {
                 return Err(invalid("allocation payload size differs from its spans"));
+            }
+        }
+        for strided in &core.strided_initializers {
+            let payload = self.span(core, &strided.resource)?;
+            let total = (strided.record_stride as u64)
+                .checked_mul(strided.record_count as u64)
+                .ok_or_else(|| invalid("strided initializer source size overflow"))?;
+            if strided
+                .offset
+                .checked_add(total)
+                .is_none_or(|end| end > payload.nbytes)
+            {
+                return Err(invalid(
+                    "strided initializer source exceeds its payload resource",
+                ));
             }
         }
         Ok(())
@@ -2070,6 +2418,7 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
                     ready_event: table.ready_event.clone(),
                     encoding: table.encoding,
                     request_buffer: table.request_buffer.clone(),
+                    prefetch_buffer: table.prefetch_buffer.clone(),
                     global_scale: table.global_scale,
                     // A rank-selective copy holds only the partitions of the ranks it verifies:
                     // keep every shard's geometry, but resolve planes only for those ranks.
@@ -2189,7 +2538,7 @@ impl PayloadVerifiedCore {
     ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
-        let verified = payload_auth::verify(&metadata.envelope, &profiles, selection)?;
+        let verified = payload_auth::verify_metadata(&metadata, &profiles, selection)?;
         let deployment = verified
             .deployment()
             .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
@@ -2323,7 +2672,9 @@ impl PayloadVerifiedCore {
             context.update(&buffer[..count]);
             offset += count as u64;
         }
-        if context.finish().as_ref() != id {
+        let digest = context.finish();
+        crate::os::release_page_cache_range(&file.file, file.start, placement.nbytes);
+        if digest.as_ref() != id {
             return Err(invalid("payload content verification failed"));
         }
         Ok(())
@@ -2426,6 +2777,7 @@ impl PayloadVerifiedCore {
                 .into_iter()
                 .map(|(name, bytes)| serde_json::json!({"name": name, "bytes": bytes}))
                 .collect::<Vec<_>>(),
+            "external_repositories": super::describe::external_repositories_json(&self.metadata.locations),
             "ranks": self.verified.ranks().len(),
             "tensor_parallel": deployment.map(|deployment| deployment.tensor_parallel),
             "cluster": deployment.and_then(|deployment| deployment.cluster.as_ref()).map(|cluster| serde_json::json!({
@@ -2584,9 +2936,15 @@ impl PayloadAuthorizedCore {
                     .iter()
                     .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
                     .map(|allocation| allocation.nbytes as u64)
-                    .sum(),
+                    .sum::<u64>()
+                    .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
             })
             .collect()
+    }
+    pub(super) fn requires_closed_ring_proxy(&self) -> bool {
+        self.cores
+            .iter()
+            .any(super::model::core_uses_closed_ring_collectives)
     }
 }
 
@@ -2632,6 +2990,9 @@ impl PayloadAuthorizedCore {
     pub fn source(&self) -> &PayloadSource {
         &self.source
     }
+    pub fn is_loadable(&self) -> bool {
+        self.source.supporting_verified
+    }
     pub fn rank_count(&self) -> usize {
         self.cores.len()
     }
@@ -2673,31 +3034,11 @@ impl PayloadAuthorizedCore {
             .find(|body| body.rank as usize == rank)
             .ok_or_else(|| invalid("rank is not part of the verified deployment"))?;
         let mut ids: std::collections::BTreeSet<Vec<u8>> = Default::default();
-        for initializer in &body.initializers {
-            if let Some(slice) = initializer
-                .source
-                .as_ref()
-                .and_then(|use_| use_.slice.as_ref())
-            {
+        body.visit_payload_uses(|use_| {
+            if let Some(slice) = use_.slice() {
                 ids.insert(slice.payload_id.clone());
             }
-        }
-        for resource in &body.resources {
-            if let Some(slice) = resource.stored.as_ref() {
-                ids.insert(slice.payload_id.clone());
-            }
-        }
-        for module in &body.modules {
-            for global in &module.globals {
-                if let Some(slice) = global
-                    .contents
-                    .as_ref()
-                    .and_then(|use_| use_.slice.as_ref())
-                {
-                    ids.insert(slice.payload_id.clone());
-                }
-            }
-        }
+        });
         for asset in &self.source.authorized.verified().core().assets {
             if let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) {
                 ids.insert(slice.payload_id.clone());
@@ -2775,6 +3116,11 @@ impl PayloadAuthorizedCore {
     /// # Safety
     /// The core must be trusted and the selected device must match its architecture.
     pub unsafe fn load(mut self, rank: usize, ordinal: i32) -> Result<super::NativeResources> {
+        if !self.is_loadable() {
+            return Err(invalid(
+                "metadata-only authorized core cannot be loaded; authorize with payload verification",
+            ));
+        }
         if rank >= self.cores.len() {
             return Err(invalid("payload rank is outside the deployment"));
         }
@@ -2948,6 +3294,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -3033,6 +3381,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -3092,7 +3442,8 @@ mod payload_core_tests {
                             &weights_path,
                             weights.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id: weights_id,
                         tensor: None,
                     }],
@@ -3163,7 +3514,9 @@ mod payload_core_tests {
                     payloads: vec![PublishPayload {
                         role: pw::PayloadRole::Weights,
                         relative: format!("weights/rank-{rank}.safetensors"),
-                        source: crate::core::export::pin_file(&weight_path, weight_len).unwrap(),
+                        source: crate::core::export::pin_file(&weight_path, weight_len)
+                            .unwrap()
+                            .into(),
                         id: weight_id,
                         tensor: None,
                     }],
@@ -3248,7 +3601,7 @@ mod payload_core_tests {
             |id: PayloadId, path: &std::path::Path, nbytes: u64, name: &str| PublishPayload {
                 role: pw::PayloadRole::Weights,
                 relative: name.into(),
-                source: crate::core::export::pin_file(path, nbytes).unwrap(),
+                source: crate::core::export::pin_file(path, nbytes).unwrap().into(),
                 id,
                 tensor: None,
             };
@@ -3266,6 +3619,7 @@ mod payload_core_tests {
                 },
             ]
         };
+        #[allow(deprecated)]
         let deployment = |id: &str, tp: u32, ranks: Vec<PublishRank>| PublishDeployment {
             body: pw::DeploymentBody {
                 deployment_id: id.into(),
@@ -3284,6 +3638,7 @@ mod payload_core_tests {
                 engram: None,
                 payloads: vec![],
                 ranks: vec![],
+                preparation: None,
             },
             payloads: vec![],
             ranks,
@@ -3401,7 +3756,9 @@ mod payload_core_tests {
                 PublishPayload {
                     role,
                     relative: name.into(),
-                    source: crate::core::export::pin_file(&path, bytes.len() as u64).unwrap(),
+                    source: crate::core::export::pin_file(&path, bytes.len() as u64)
+                        .unwrap()
+                        .into(),
                     id,
                     tensor: None,
                 },
@@ -3438,12 +3795,31 @@ mod payload_core_tests {
                 format!("initializer rank {rank}").as_bytes(),
                 pw::PayloadRole::Weights,
             );
+            let (state_id, state_len, state_payload) = payload(
+                &format!("initial-state/rank-{rank}.safetensors"),
+                format!("initial state rank {rank}").as_bytes(),
+                pw::PayloadRole::InitialState,
+            );
             let (global_id, global_len, global) = payload(
                 &format!("globals/rank-{rank}.safetensors"),
                 format!("module global rank {rank}").as_bytes(),
                 pw::PayloadRole::InitialState,
             );
             let mut body = rank_body("sm120-tp2", rank, weight_id.as_bytes(), weight_len);
+            body.allocations.push(pw::Allocation {
+                name: format!("initial-state-{rank}"),
+                nbytes: state_len,
+                alignment: 256,
+                address: Some(0x10_0000),
+                memory: 0,
+                sizing: None,
+                relocations: vec![],
+            });
+            body.initializers.push(pw::Initializer {
+                allocation: format!("initial-state-{rank}"),
+                destination_offset: 0,
+                source: Some(use_of(state_id, state_len, pw::PayloadRole::InitialState)),
+            });
             body.modules[0].globals.push(pw::ModuleGlobal {
                 symbol: format!("global_{rank}"),
                 contents: Some(use_of(global_id, global_len, pw::PayloadRole::InitialState)),
@@ -3452,7 +3828,7 @@ mod payload_core_tests {
             });
             ranks.push(PublishRank {
                 body,
-                payloads: vec![weight, global],
+                payloads: vec![weight, state_payload, global],
                 resources: resources(),
             });
         }
@@ -3745,7 +4121,7 @@ mod payload_core_tests {
     #[test]
     fn payload_stored_data_hashes_every_selected_role_and_respects_rank_scope() {
         use crate::core::reader::Metadata;
-        for role in ["frontend", "global", "engram", "executable"] {
+        for role in ["frontend", "global", "initial-state", "engram", "executable"] {
             let (root, publishers) = engram_core();
             let baseline =
                 VerifiedCore::open_tensor_parallel(&root, &publishers, 2, None).unwrap();
@@ -3755,6 +4131,7 @@ mod payload_core_tests {
             let needle = match role {
                 "frontend" => "assets/tokenizer",
                 "global" => "globals/rank-0",
+                "initial-state" => "initial-state/rank-0",
                 "engram" => "engram/shared-weights",
                 "executable" => "deployments/sm120-tp2/rank-0/graphs",
                 _ => unreachable!(),
@@ -3810,6 +4187,7 @@ mod payload_core_tests {
         for (name, optional) in [
             ("frontend.tokenizer", false),
             ("globals/rank-1", false),
+            ("initial-state/rank-1", false),
             ("engram/shared-weights", true),
             ("engram/shared-scales", true),
             ("engram/shard-1-weights", true),
@@ -3842,7 +4220,12 @@ mod payload_core_tests {
         }
 
         let (root, publishers) = engram_core();
-        for name in ["globals/rank-0", "engram/shard-0-weights", "weights/rank-0"] {
+        for name in [
+            "globals/rank-0",
+            "initial-state/rank-0",
+            "engram/shard-0-weights",
+            "weights/rank-0",
+        ] {
             let metadata = payload_reader::Metadata::open(&root).unwrap();
             let location = metadata.locations.locations.iter().find(|location| location.file.contains(name)).unwrap();
             corrupt_payload_companion(&root.join(&location.file));
@@ -3884,6 +4267,7 @@ mod payload_core_tests {
             "{names:?}"
         );
         assert!(names.contains(&"weights/rank-1.safetensors"), "{names:?}");
+        assert!(names.contains(&"initial-state/rank-1.safetensors"), "{names:?}");
         assert!(names.contains(&"globals/rank-1.safetensors"), "{names:?}");
         let ranks = payload.source.authorized.verified().ranks();
         let metadata = crate::core::reader::Metadata::open(&root).unwrap();
@@ -3896,6 +4280,7 @@ mod payload_core_tests {
             assert!(names.contains(&location.file.as_str()), "{names:?}");
         }
         assert!(!names.contains(&"weights/rank-0.safetensors"), "{names:?}");
+        assert!(!names.contains(&"initial-state/rank-0.safetensors"), "{names:?}");
         assert!(!names.contains(&"globals/rank-0.safetensors"), "{names:?}");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4375,5 +4760,900 @@ mod payload_core_tests {
             );
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn authorize_metadata_is_not_loadable() {
+        let (root, publishers) = two_initializer_core();
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        assert!(!authorized.is_loadable());
+        let error = unsafe { super::super::NativeResources::load(authorized, 0) }
+            .err()
+            .expect("metadata-only core must be rejected by NativeResources::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        let error = unsafe {
+            super::super::NativeModel::load(
+                authorized,
+                &[0],
+                &super::super::LoadOptions::default(),
+                &crate::startup::StartupProgress::silent(),
+            )
+        }
+        .err()
+        .expect("metadata-only core must be rejected by NativeModel::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        let AuthorizedKind::Payload(payload) = authorized.kind else {
+            panic!("expected payload backend");
+        };
+        assert!(!payload.is_loadable());
+        let error = unsafe { payload.load(0, 0) }
+            .err()
+            .expect("metadata-only payload core must be rejected by PayloadAuthorizedCore::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn payload_source_release_page_cache_deduplicates_unique_files() {
+        use super::super::payload::Files;
+
+        let (root, publishers) = two_initializer_core();
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified.authorize(&publishers[0].namespace, true).unwrap();
+        assert!(authorized.is_loadable());
+        let AuthorizedKind::Payload(payload) = &authorized.kind else {
+            panic!("expected payload backend");
+        };
+        let unique = payload.source.unique_files();
+        let mut expected = std::collections::BTreeSet::new();
+        expected.insert(Arc::as_ptr(&payload.source.primary) as usize);
+        for file in payload.source.files.values() {
+            expected.insert(Arc::as_ptr(&file.file) as usize);
+        }
+        assert_eq!(unique.len(), expected.len());
+        assert!(
+            unique.len() <= payload.source.files.len() + 1,
+            "deduplicated file count cannot exceed primary + payload entries"
+        );
+        payload.source.release_page_cache();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn external_extents_verification_and_rank_ranges_cover_directory_and_segments() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::{PayloadId, schema::wire as pw};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-ext-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "ext-test".into(),
+            namespace: "ext-test".into(),
+            public_key,
+            development: false,
+        };
+
+        let weights = vec![0x11u8; 32];
+        let weights_id = PayloadId::of(&weights);
+        let mut dir = Vec::with_capacity(48);
+        for seg_idx in 0u32..2 {
+            dir.extend_from_slice(&seg_idx.to_le_bytes());
+            dir.extend_from_slice(&0u32.to_le_bytes());
+            dir.extend_from_slice(&0u64.to_le_bytes());
+            dir.extend_from_slice(&4096u64.to_le_bytes());
+        }
+        let dir_id = PayloadId::of(&dir);
+        let weight_seg = vec![0x22u8; 4096];
+        let weight_seg_id = PayloadId::of(&weight_seg);
+        let state_seg = vec![0x33u8; 4096];
+        let state_seg_id = PayloadId::of(&state_seg);
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let weights_path = write(&stage, "w.bin", &weights);
+        let dir_path = write(&stage, "dir.bin", &dir);
+        let weight_seg_path = write(&stage, "wseg.bin", &weight_seg);
+        let state_seg_path = write(&stage, "sseg.bin", &state_seg);
+        let cubin_path = write(&stage, "k.bin", b"fake cubin");
+        let graph_path = write(&stage, "g.bin", b"fake graph");
+
+        let dir_rel = "deployments/sm120-tp1/rank-0/extents-experts-dir.safetensors";
+        let weight_seg_rel = "weights/extents-experts-seg-0.safetensors";
+        let state_seg_rel = "weights/extents-experts-seg-1.safetensors";
+        let rank = pw::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(crate::runtime_core::wire::Context::default()),
+            allocations: vec![
+                pw::Allocation {
+                    name: "device-0".into(),
+                    nbytes: 32,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: 0,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                pw::Allocation {
+                    name: "dev-pool".into(),
+                    nbytes: 0,
+                    alignment: 4096,
+                    address: Some(0x2000_0000),
+                    memory: 0,
+                    sizing: Some(crate::runtime_core::wire::Sizing {
+                        capacity: crate::runtime_core::wire::Capacity::DevicePool as i32,
+                        unit_bytes: 4096,
+                        minimum: 0,
+                        maximum: 4,
+                    }),
+                    relocations: vec![],
+                },
+                pw::Allocation {
+                    name: "xfer-ctrl".into(),
+                    nbytes: 8192,
+                    alignment: 4096,
+                    address: Some(0x3000_0000),
+                    memory: crate::runtime_core::wire::Memory::MappedHost as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![pw::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                source: Some(pw::PayloadUse {
+                    slice: Some(pw::PayloadSlice {
+                        payload_id: weights_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: weights.len() as u64,
+                    }),
+                    role: pw::PayloadRole::Weights as i32,
+                }),
+            }],
+            modules: vec![pw::Module {
+                name: "kernel".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            functions: vec![pw::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            graphs: vec![pw::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 1,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            execution: Some(crate::runtime_core::wire::Execution {
+                abi_version: 2,
+                max_active: 4,
+                async_transfers: vec![crate::runtime_core::wire::AsyncTransfer {
+                    name: "experts".into(),
+                    device_pool: "dev-pool".into(),
+                    control: Some(crate::runtime_core::wire::Reference {
+                        allocation: "xfer-ctrl".into(),
+                        offset: 0,
+                    }),
+                    control_bytes: 256 + 16 * 64 + 8 * 8,
+                    device_completions: None,
+                    completion_slots: 8,
+                    ring_capacity: 16,
+                    max_host_pool_bytes: 0,
+                    alignment: 4096,
+                    extents: vec![],
+                }],
+                ..Default::default()
+            }),
+            external_extents: vec![pw::ExternalExtentTable {
+                channel: "experts".into(),
+                directory: Some(pw::PayloadUse {
+                    slice: Some(pw::PayloadSlice {
+                        payload_id: dir_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: dir.len() as u64,
+                    }),
+                    role: pw::PayloadRole::Weights as i32,
+                }),
+                segments: vec![
+                    pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: weight_seg_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weight_seg.len() as u64,
+                        }),
+                        role: pw::PayloadRole::Weights as i32,
+                    },
+                    pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: state_seg_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: state_seg.len() as u64,
+                        }),
+                        role: pw::PayloadRole::InitialState as i32,
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                model_identity: "ext-test/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "ext-test".into(),
+                    official_source: "https://huggingface.co/ext-test/model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                payloads: vec![],
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "ext-test/model".into(),
+                        identity: "ext-test".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: rank,
+                    payloads: vec![
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: "weights/layer-0.safetensors".into(),
+                            source: crate::core::export::pin_file(&weights_path, weights.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: weights_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: dir_rel.into(),
+                            source: crate::core::export::pin_file(&dir_path, dir.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: dir_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: weight_seg_rel.into(),
+                            source: crate::core::export::pin_file(
+                                &weight_seg_path,
+                                weight_seg.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: weight_seg_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: pw::PayloadRole::InitialState,
+                            relative: state_seg_rel.into(),
+                            source: crate::core::export::pin_file(
+                                &state_seg_path,
+                                state_seg.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: state_seg_id,
+                            tensor: None,
+                        },
+                    ],
+                    resources: vec![
+                        PublishResource {
+                            kind: pw::ExecutableKind::Cubin,
+                            path: cubin_path,
+                            nbytes: 10,
+                        },
+                        PublishResource {
+                            kind: pw::ExecutableKind::Graph,
+                            path: graph_path,
+                            nbytes: 10,
+                        },
+                    ],
+                }],
+            }],
+            core_id: [42u8; 32],
+            public_key,
+            accepted: "ext-test".into(),
+            no_weights: false,
+        };
+        crate::core::export::publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+        let publishers = vec![publisher];
+
+        // 1. Clean authorization succeeds and `rank_ranges(0)` includes directory and all segments.
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        let authorized = verified.authorize(&publishers[0].namespace, true).unwrap();
+        let AuthorizedKind::Payload(payload) = &authorized.kind else {
+            panic!("expected payload backend");
+        };
+        let ranges: std::collections::BTreeSet<String> = payload
+            .rank_ranges(0)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.filename)
+            .collect();
+        assert!(ranges.contains(dir_rel), "{ranges:?}");
+        assert!(ranges.contains(weight_seg_rel), "{ranges:?}");
+        assert!(ranges.contains(state_seg_rel), "{ranges:?}");
+        drop(authorized);
+
+        let flip_last_byte = |relative: &str| {
+            let path = core_dir.join(relative);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last = bytes.last_mut().unwrap();
+            *last ^= 0xFF;
+            std::fs::write(&path, bytes).unwrap();
+        };
+
+        // 2. Tampering with the extent directory must fail even with `verify_weights = false`.
+        flip_last_byte(dir_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, false).is_err(),
+            "tampered external_extents directory must fail supporting verification"
+        );
+        flip_last_byte(dir_rel);
+
+        // 3. Tampering with an InitialState segment must fail even with `verify_weights = false`.
+        flip_last_byte(state_seg_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, false).is_err(),
+            "tampered InitialState external_extents segment must fail supporting verification"
+        );
+        flip_last_byte(state_seg_rel);
+
+        // 4. Tampering with a Weights segment passes `verify_weights = false` and fails `verify_weights = true`.
+        flip_last_byte(weight_seg_rel);
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(verified.authorize(&publishers[0].namespace, false).is_ok());
+        let verified =
+            VerifiedCore::open_tensor_parallel(&core_dir, &publishers, 1, None).unwrap();
+        assert!(
+            verified.authorize(&publishers[0].namespace, true).is_err(),
+            "tampered external_extents weight segment must fail verify_weights=true"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn payload_inspection_reports_per_rank_rebuild_weights_verified_and_unverified() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "flare-payload-rebuild-weights-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [11u8; 32];
+
+        let weight = vec![0x5Au8; 4096];
+        let cubin = b"fake cubin".to_vec();
+        let graph = b"fake graph".to_vec();
+        let weight_id = PayloadId::of(&weight);
+        let weight_path = write(&root, "w.prepared", &weight);
+        let cubin_path = write(&root, "k.plain", &cubin);
+        let graph_path = write(&root, "g.plain", &graph);
+
+        let make_view = |index: usize, offset: u64| pw::PreparedWeightView {
+            name: format!("model.layers.{index}.attn.proj.repeated_weight_name"),
+            group: "attn.weights.shared_group".into(),
+            dtype: "float32".into(),
+            element_bytes: 4,
+            shape: vec![4],
+            stride: vec![1],
+            layout_type: "torch.Tensor".into(),
+            allocation: 0,
+            offset,
+            nbytes: 16,
+            packing: None,
+            sources: vec![],
+            padding: vec![],
+            statistics_domain: String::new(),
+        };
+        let make_rank_body =
+            |dep: &str, rank: u32, prepared_weights: Option<pw::PreparedWeightCatalog>| {
+                let mut body = rank_body(dep, rank, weight_id.as_bytes(), weight.len() as u64);
+                body.allocations[0].nbytes = weight.len() as u64;
+                body.prepared_weights = prepared_weights;
+                body
+            };
+        let make_payload = |name: &str| PublishPayload {
+            role: pw::PayloadRole::Weights,
+            relative: name.into(),
+            source: crate::core::export::pin_file(&weight_path, weight.len() as u64)
+                .unwrap()
+                .into(),
+            id: weight_id,
+            tensor: None,
+        };
+        let resources = || {
+            vec![
+                PublishResource {
+                    kind: pw::ExecutableKind::Cubin,
+                    path: cubin_path.clone(),
+                    nbytes: cubin.len() as u64,
+                },
+                PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: graph_path.clone(),
+                    nbytes: graph.len() as u64,
+                },
+            ]
+        };
+
+        let tp1_rank0 = make_rank_body("sm120-tp1", 0, None);
+        let tp2_rank0 = make_rank_body(
+            "sm120-tp2",
+            0,
+            Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: vec![make_view(0, 0), make_view(1, 16)],
+                unavailable: vec!["scratch.0".into()],
+            }),
+        );
+        let mut tp2_rank1 = make_rank_body(
+            "sm120-tp2",
+            1,
+            Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: (0..12).map(|i| make_view(i, (i as u64) * 16)).collect(),
+                unavailable: vec!["scratch.1".into(), "scratch.2".into()],
+            }),
+        );
+        crate::core::prepared_weights::compact(&mut tp2_rank1).unwrap();
+        assert!(tp2_rank1.prepared_weights.is_none());
+        assert!(tp2_rank1.compressed_prepared_weights.is_some());
+
+        let deployment = |id: &str, tp: u32, ranks: Vec<PublishRank>| PublishDeployment {
+            body: pw::DeploymentBody {
+                deployment_id: id.into(),
+                architecture: vec![12, 0],
+                tensor_parallel: tp,
+                contract: Some(crate::runtime_core::wire::ServingContract {
+                    model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            ranks,
+        };
+
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                format_version: 1,
+                core_id: core_id.to_vec(),
+                model_identity: "model".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: "Example".into(),
+                    license_link: String::new(),
+                    ranks: 0,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+            },
+            payloads: vec![],
+            deployments: vec![
+                deployment(
+                    "sm120-tp1",
+                    1,
+                    vec![PublishRank {
+                        body: tp1_rank0,
+                        payloads: vec![make_payload("weights/tp1-r0.safetensors")],
+                        resources: resources(),
+                    }],
+                ),
+                deployment(
+                    "sm120-tp2",
+                    2,
+                    vec![
+                        PublishRank {
+                            body: tp2_rank0,
+                            payloads: vec![make_payload("weights/tp2-r0.safetensors")],
+                            resources: resources(),
+                        },
+                        PublishRank {
+                            body: tp2_rank1,
+                            payloads: vec![make_payload("weights/tp2-r1.safetensors")],
+                            resources: resources(),
+                        },
+                    ],
+                ),
+            ],
+            core_id,
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        export::publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+        let packed = root.join("core.safetensors");
+        crate::core::conversion::pack(&core_dir, &packed).unwrap();
+        let publishers = vec![Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        }];
+
+        let summary_opts = crate::runtime_core::InspectionOptions::default();
+        let all_opts = crate::runtime_core::InspectionOptions {
+            all: true,
+            ..Default::default()
+        };
+
+        for path in [&core_dir, &packed] {
+            // TP1: absent catalog -> null in verified and unverified (summary and --all).
+            let tp1 = VerifiedCore::open_tensor_parallel(path, &publishers, 1, None).unwrap();
+            assert!(tp1.describe(summary_opts).unwrap()["ranks"][0]["rebuild_weights"].is_null());
+            assert!(tp1.describe(all_opts).unwrap()["ranks"][0]["rebuild_weights"].is_null());
+            let tp1_unv = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                None,
+                Some(1),
+            )
+            .unwrap();
+            assert!(tp1_unv["ranks"][0]["rebuild_weights"].is_null());
+            let tp1_unv_all =
+                crate::runtime_core::unverified_metadata_selected(path, all_opts, None, Some(1))
+                    .unwrap();
+            assert!(tp1_unv_all["ranks"][0]["rebuild_weights"].is_null());
+
+            // Multi-deployment catalog inspection (no --tensor-parallel) reports every rank.
+            let catalog_unv =
+                crate::runtime_core::unverified_metadata_selected(path, summary_opts, None, None)
+                    .unwrap();
+            assert_eq!(catalog_unv["ranks"].as_array().unwrap().len(), 3);
+            assert!(catalog_unv["ranks"][0]["rebuild_weights"].is_null());
+            assert_eq!(
+                catalog_unv["ranks"][1]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 2, "unavailable": 1})
+            );
+            assert_eq!(
+                catalog_unv["ranks"][2]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+
+            // TP2: rank 0 inline, rank 1 zstd-compressed.
+            let tp2 = VerifiedCore::open_tensor_parallel(path, &publishers, 2, None).unwrap();
+            let v_sum = tp2.describe(summary_opts).unwrap();
+            let u_sum = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                None,
+                Some(2),
+            )
+            .unwrap();
+            for doc in [&v_sum, &u_sum] {
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"],
+                    serde_json::json!({"version": 2, "tensors": 2, "unavailable": 1})
+                );
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"],
+                    serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+                );
+            }
+
+            // --all emits full PreparedWeightCatalog for both inline and compressed ranks.
+            let v_all = tp2.describe(all_opts).unwrap();
+            let u_all =
+                crate::runtime_core::unverified_metadata_selected(path, all_opts, None, Some(2))
+                    .unwrap();
+            for doc in [&v_all, &u_all] {
+                assert_eq!(doc["ranks"][0]["rebuild_weights"]["version"], 2);
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"]["views"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"]["unavailable"],
+                    serde_json::json!(["scratch.0"])
+                );
+                assert_eq!(doc["ranks"][1]["rebuild_weights"]["version"], 2);
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"]["views"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    12
+                );
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"]["unavailable"],
+                    serde_json::json!(["scratch.1", "scratch.2"])
+                );
+            }
+
+            // Rank-selected TP2 rank 1 (compressed catalog only).
+            let tp2_r1 = VerifiedCore::open_tensor_parallel(path, &publishers, 2, Some(1)).unwrap();
+            let r1_sum = tp2_r1.describe(summary_opts).unwrap();
+            assert_eq!(
+                r1_sum["ranks"][0]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+            let r1_unv = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                Some(1),
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(
+                r1_unv["ranks"][0]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_payload_rejects_reconstructed_prepared_weights_over_budget() {
+        use prost::Message;
+
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "flare-unverified-pw-budget-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        // Each rank declares MAX_BODY - 4096 decoded bytes (individually valid under MAX_BODY),
+        // while `over_count` ranks together exceed MAX_SELECTED_RANK_METADATA (1 GiB).
+        let per_rank_decoded = crate::core::schema::MAX_BODY as u64 - 4096;
+        let over_count =
+            (crate::core::schema::MAX_SELECTED_RANK_METADATA / per_rank_decoded) as usize + 1;
+        let valid_rank0 = pw::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp".into(),
+            prepared_weights: Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: vec![pw::PreparedWeightView {
+                    name: "model.embed.weight".into(),
+                    group: "embed".into(),
+                    dtype: "float32".into(),
+                    element_bytes: 4,
+                    shape: vec![4],
+                    stride: vec![1],
+                    layout_type: "torch.Tensor".into(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 16,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        };
+        let mut ranks = Vec::with_capacity(over_count + 1);
+        ranks.push(pw::SignedRank {
+            deployment: 0,
+            rank: 0,
+            body: valid_rank0.encode_to_vec(),
+            external_body: None,
+            signature: vec![],
+        });
+        for i in 1..=over_count {
+            let body = pw::RankBody {
+                rank: i as u32,
+                deployment_id: "sm120-tp".into(),
+                compressed_prepared_weights: Some(pw::CompressedPreparedWeightCatalog {
+                    zstd: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    decoded_nbytes: per_rank_decoded,
+                }),
+                ..Default::default()
+            };
+            ranks.push(pw::SignedRank {
+                deployment: 0,
+                rank: i as u32,
+                body: body.encode_to_vec(),
+                external_body: None,
+                signature: vec![],
+            });
+        }
+        let dep = pw::DeploymentBody {
+            deployment_id: "sm120-tp".into(),
+            tensor_parallel: (over_count + 1) as u32,
+            ..Default::default()
+        };
+        let core = pw::CoreBody {
+            format_version: 1,
+            model_identity: "budget-test".into(),
+            ..Default::default()
+        };
+        let envelope = pw::ProtectedCore {
+            version: 2,
+            core_id: vec![1u8; 32],
+            signer: vec![2u8; 32],
+            core_body: core.encode_to_vec(),
+            core_signature: vec![],
+            deployments: vec![pw::SignedDeployment {
+                index: 0,
+                body: dep.encode_to_vec(),
+                external_body: None,
+                signature: vec![],
+            }],
+            ranks,
+        }
+        .encode_to_vec();
+        let primary = root.join("model.safetensors");
+        let file = std::fs::File::create(&primary).unwrap();
+        let mut writer =
+            crate::core::container::Writer::new(file, crate::core::container::PAYLOAD_FORMAT)
+                .unwrap();
+        let locations = pw::LocationSet {
+            version: crate::core::schema::FORMAT_VERSION,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        writer
+            .add(
+                "flare.manifest",
+                envelope.len() as u64,
+                crate::core::container::Source::Bytes(envelope),
+            )
+            .unwrap();
+        writer
+            .add(
+                "flare.locations",
+                locations.len() as u64,
+                crate::core::container::Source::Bytes(locations),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let error = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unverified reconstructed rank metadata exceeds its limit"),
+            "expected budget rejection before zstd decompression, got: {error}"
+        );
+
+        // Narrowing to rank 0 (which has a valid inline catalog) succeeds even though
+        // ranks 1..=over_count carry invalid zstd and exceed 1 GiB combined, proving
+        // non-selected ranks are neither budgeted nor decompressed.
+        let narrowed = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrowed["ranks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            narrowed["ranks"][0]["rebuild_weights"],
+            serde_json::json!({"version": 2, "tensors": 1, "unavailable": 0})
+        );
+
+        // Selecting one corrupt compressed rank (rank 1) stays within the aggregate
+        // budget and fails loudly at zstd decompression for that rank.
+        let corrupt_selected = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            Some(1),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            corrupt_selected.contains("decode prepared weight catalog"),
+            "expected single corrupt rank selection to fail on invalid zstd, got: {corrupt_selected}"
+        );
     }
 }

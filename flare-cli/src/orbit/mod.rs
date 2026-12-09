@@ -25,6 +25,8 @@ pub mod grant;
 pub mod identity;
 pub mod metrics;
 pub mod plan;
+#[cfg(test)]
+mod repository_tests;
 pub mod session;
 pub mod store;
 
@@ -34,7 +36,7 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// The agent's default port on every host.
 pub const PORT: u16 = 29900;
-/// The agent protocol every node and controller of a orbit must share.
+/// The agent protocol every node and controller of an orbit must share.
 pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Frame tags. A request receives OK with a body or ERROR with a message.

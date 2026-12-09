@@ -22,6 +22,8 @@ pub struct Settings {
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
+    pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
     pub hub: HubOptions,
@@ -73,6 +75,15 @@ mod tests {
     }
 
     #[test]
+    fn mdns_advertisement_follows_the_server_configuration() {
+        for (text, expected) in [("", false), ("[server]\nadvertise=true", true), ("[server]\nadvertise=false", false)] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.advertise, expected);
+        }
+    }
+
+    #[test]
     fn conflicting_alias_defaults_are_rejected() {
         let config = Configuration::parse(
             "[models.first]\nmax_concurrency=2\n[models.second]\nmax_concurrency=3\n",
@@ -81,6 +92,25 @@ mod tests {
         let settings =
             Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
         assert!(settings.load_options(&["first", "second"]).is_err());
+    }
+
+    #[test]
+    fn prefix_cache_compression_parses_and_reaches_load_options() {
+        for (value, expected) in [
+            ("off", flare_helios::offload::KvCompression::Off),
+            ("cpu", flare_helios::offload::KvCompression::Cpu),
+            ("gpu", flare_helios::offload::KvCompression::Gpu),
+        ] {
+            let config =
+                Configuration::parse(&format!("[prefix_cache]\ncompression='{value}'\n")).unwrap();
+            let settings =
+                Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(
+                settings.load_options(&[]).unwrap().prefix_cache.compression,
+                expected
+            );
+        }
+        assert!(Configuration::parse("[prefix_cache]\ncompression='bogus'\n").is_err());
     }
 }
 impl Settings {
@@ -107,6 +137,14 @@ impl Settings {
         };
         let memory_reserve = size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         let prefix_cache = PrefixCacheOffload {
+            compression: nonempty(configuration.prefix_cache.compression.as_deref())
+                .map(|value| {
+                    value
+                        .parse()
+                        .map_err(|error| format!("prefix_cache.compression: {error}"))
+                })
+                .transpose()?
+                .unwrap_or_default(),
             memory_bytes: size(
                 nonempty(configuration.prefix_cache.memory.as_deref()),
                 "prefix_cache.memory",
@@ -173,6 +211,8 @@ impl Settings {
                 port,
             ),
             api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            // Settings has no control for the advertisement, so only the file enables it.
+            advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
             hub,
