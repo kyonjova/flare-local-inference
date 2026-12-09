@@ -441,8 +441,12 @@ pub fn publish(
     key: &ring::signature::Ed25519KeyPair,
     destination: Destination<'_>,
 ) -> Result<Published, crate::Error> {
-    let progress = crate::startup::StartupProgress::stderr_rows();
-    publish_inner(request, key, destination, None, &progress)
+    publish_with(
+        request,
+        key,
+        destination,
+        &crate::startup::StartupProgress::stderr_rows(),
+    )
 }
 
 /// Publish one prepared core in the directory canonical form, reporting phases to `progress`.

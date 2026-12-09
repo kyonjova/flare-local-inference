@@ -776,9 +776,9 @@ impl Verified {
 
 /// How `combine` checks a source deployment's payloads before planning.
 #[derive(Clone, Copy)]
-enum SourceVerification {
-    /// Hash every payload, reporting progress; planning reads these bytes.
-    Hash,
+enum SourceVerification<'a> {
+    /// Hash every payload, reporting progress under `label`; planning reads these bytes.
+    Hash(&'a str),
     /// Open payloads without hashing; publication hashes every byte it installs.
     Defer,
 }
@@ -925,7 +925,12 @@ pub fn prepared_ranks(
     source: &Path,
     authenticated: &protection::VerifiedCore,
 ) -> Result<Vec<PreparedRank>> {
-    combine_prepared_ranks(source, authenticated, SourceVerification::Hash)
+    combine_prepared_ranks(
+        source,
+        authenticated,
+        SourceVerification::Hash("Verify source payloads"),
+        &crate::startup::StartupProgress::silent(),
+    )
 }
 
 /// Reads one combine source deployment, hashing its payloads only when planning
@@ -933,7 +938,8 @@ pub fn prepared_ranks(
 fn combine_prepared_ranks(
     source: &Path,
     authenticated: &protection::VerifiedCore,
-    verification: SourceVerification,
+    verification: SourceVerification<'_>,
+    progress: &crate::startup::StartupProgress,
 ) -> Result<Vec<PreparedRank>> {
     let protection::Selection::Deployment { deployment, rank: None } = authenticated.selection() else {
         return Err(invalid("prepared weight owners require an authenticated complete deployment"));
@@ -943,10 +949,9 @@ fn combine_prepared_ranks(
         return Err(invalid("prepared weight source differs from its authenticated metadata"));
     }
     let files = verified.payload_files()?;
-    if let SourceVerification::Hash = verification {
+    if let SourceVerification::Hash(label) = verification {
         let total: u64 = files.iter().map(|(_, slice)| slice.len()).sum();
-        let progress = crate::startup::StartupProgress::stderr_rows();
-        let phase = progress.phase("Verify source payloads", Some(total));
+        let phase = progress.phase(label, Some(total));
         files.verify_with_progress(&|bytes| phase.advance_bytes(bytes))?;
         phase.finish(format!("{total} source bytes verified"));
     }
@@ -3008,8 +3013,9 @@ pub fn combine_with(
     if request.sources.is_empty() {
         return Err(invalid("combine requires at least one prepared core"));
     }
+    let multi_source = request.sources.len() > 1;
     let verify_phase = progress.phase(
-        if request.sources.len() > 1 {
+        if multi_source {
             "Verify source cores"
         } else {
             "Verify source core"
@@ -3206,30 +3212,29 @@ pub fn combine_with(
             }
             let _ = source_index;
         }
-        verify_phase.finish(if sources.len() > 1 {
-            format!("{} sources, {} deployments", sources.len(), entries.len())
+        let deployment_noun = if entries.len() == 1 {
+            "deployment"
         } else {
-            format!("{} deployments", entries.len())
+            "deployments"
+        };
+        verify_phase.finish(if multi_source {
+            format!("{} sources, {} {deployment_noun}", sources.len(), entries.len())
+        } else {
+            format!("{} {deployment_noun}", entries.len())
         });
         // Derivation planning reads canonical bytes only when another deployment
         // is compared against them. A single deployment's payloads are hashed
         // once, when publication installs them.
-        let canonical_prepared = if entries.len() > 1 {
-            let phase = progress.phase("Verify canonical deployment", None);
-            let prepared = combine_prepared_ranks(
-                &request.sources[canonical_source_index],
-                sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
-                SourceVerification::Hash,
-            )?;
-            phase.finish(format!("{} ranks", prepared.len()));
-            prepared
-        } else {
-            combine_prepared_ranks(
-                &request.sources[canonical_source_index],
-                sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
-                SourceVerification::Defer,
-            )?
-        };
+        let canonical_prepared = combine_prepared_ranks(
+            &request.sources[canonical_source_index],
+            sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
+            if entries.len() > 1 {
+                SourceVerification::Hash("Verify canonical deployment")
+            } else {
+                SourceVerification::Defer
+            },
+            progress,
+        )?;
         let canonical_entry = (canonical_source_index, canonical_deployment_index);
         let mut deployments = Vec::with_capacity(entries.len());
         let mut deployment_positions: BTreeMap<String, usize> = BTreeMap::new();
@@ -3257,21 +3262,24 @@ pub fn combine_with(
             } else {
                 Some(canonical_source)
             };
+            let independent = if canonical_ref.is_none() {
+                None
+            } else {
+                let verify_label =
+                    format!("Verify deployment {} payloads", deployment.body.deployment_id);
+                Some(combine_prepared_ranks(
+                    &request.sources[source_index],
+                    source.authorized[deployment_index].verified(),
+                    SourceVerification::Hash(&verify_label),
+                    progress,
+                )?)
+            };
             let plan_phase = canonical_ref.map(|_| {
                 progress.phase(
                     &format!("Plan deployment {}", deployment.body.deployment_id),
                     None,
                 )
             });
-            let independent = if canonical_ref.is_none() {
-                None
-            } else {
-                Some(combine_prepared_ranks(
-                    &request.sources[source_index],
-                    source.authorized[deployment_index].verified(),
-                    SourceVerification::Hash,
-                )?)
-            };
             let prepared = independent.as_ref().unwrap_or(&canonical_prepared);
             let owner_names: BTreeMap<Vec<u8>, String> = prepared
                 .iter()
@@ -3710,7 +3718,7 @@ pub fn combine_with(
         .map_err(|error| invalid(error.to_string()))
         .and_then(|mut published| {
             let publish_phase = progress.phase(
-                if request.sources.len() > 1 {
+                if multi_source {
                     "Publish combined core"
                 } else {
                     "Publish signed core"
@@ -7301,7 +7309,7 @@ mod tests {
                 "Publish signed core",
             ]
         );
-        assert_eq!(phases[0].detail, "1 deployments");
+        assert_eq!(phases[0].detail, "1 deployment");
         for (rank_index, expected) in expected_exec_bytes.iter().enumerate() {
             let phase = &phases[1 + rank_index];
             assert_eq!(phase.total, Some(*expected));
@@ -7377,7 +7385,34 @@ mod tests {
         assert_eq!(labels[0], "Verify source cores");
         assert_eq!(phases[0].detail, "2 sources, 2 deployments");
         assert_eq!(labels[1], "Verify canonical deployment");
-        assert!(labels.contains(&"Plan deployment sm120-tp2"));
+        let canonical_total = phases[1]
+            .total
+            .expect("canonical verification should report byte total");
+        assert!(canonical_total > 0);
+        assert_eq!(phases[1].completed, canonical_total);
+        assert_eq!(
+            phases[1].detail,
+            format!("{canonical_total} source bytes verified")
+        );
+        let verify_tp2_pos = labels
+            .iter()
+            .position(|label| *label == "Verify deployment sm120-tp2 payloads")
+            .expect("missing byte-counted verification phase for non-canonical deployment");
+        let verify_tp2 = &phases[verify_tp2_pos];
+        let tp2_total = verify_tp2
+            .total
+            .expect("deployment verification should report byte total");
+        assert!(tp2_total > 0);
+        assert_eq!(verify_tp2.completed, tp2_total);
+        assert_eq!(
+            verify_tp2.detail,
+            format!("{tp2_total} source bytes verified")
+        );
+        let plan_tp2_pos = labels
+            .iter()
+            .position(|label| *label == "Plan deployment sm120-tp2")
+            .expect("missing planning phase for non-canonical deployment");
+        assert_eq!(plan_tp2_pos, verify_tp2_pos + 1);
         assert!(labels.contains(&"Decode rank 0 executables"));
         assert!(labels.contains(&"Decode rank 1 executables"));
         assert!(labels.contains(&"Validate core publication"));
