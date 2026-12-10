@@ -18,7 +18,7 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -595,6 +595,28 @@ pub enum OrbitCommand {
         #[arg(value_name = "GROUP")]
         group: Option<String>,
     },
+    /// Put running groups to sleep and release GPU physical memory without terminating processes.
+    Sleep {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Sleep level: 1 backs up weights to host RAM; 2 drops weights and reloads from core files on wake.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+        level: u8,
+        /// Seconds to wait for in-flight requests to drain before aborting sleep.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
+        /// Only the group with this name or identifier.
+        #[arg(value_name = "GROUP")]
+        group: Option<String>,
+    },
+    /// Wake sleeping groups, remapping GPU physical memory and resuming admission.
+    Wake {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Only the group with this name or identifier.
+        #[arg(value_name = "GROUP")]
+        group: Option<String>,
+    },
     /// Remove a stopped group's saved definition and retained run history.
     Rm {
         /// Group name or exact launch identifier; a launch identifier keeps its saved definition.
@@ -1116,6 +1138,11 @@ pub struct ServingOptions {
     )]
     pub kv_cache_limit: KvCacheLimit,
 
+    /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM: off, auto, ram,
+    /// or a target total token capacity (512k, 2M).
+    #[arg(long, value_name = "MODE", help_heading = "Serving options")]
+    pub kv_cache_extend: Option<KvCacheExtend>,
+
     /// Per-GPU serving memory: occupied size (30G), free reserve (-30G), or total fraction (0.8).
     /// Omitted: memory.reserve from configuration, then the core serving reserve.
     #[arg(
@@ -1368,6 +1395,9 @@ impl ServingOptions {
         if self.kv_cache_limit != KvCacheLimit::Memory {
             options.extend(["--kv-cache-limit".into(), self.kv_cache_limit.to_string()]);
         }
+        if let Some(extend) = self.kv_cache_extend {
+            options.extend(["--kv-cache-extend".into(), extend.to_string()]);
+        }
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
@@ -1492,6 +1522,7 @@ impl ServingOptions {
     pub fn load_options(&self, cluster_rank: Option<usize>) -> LoadOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
+            kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
@@ -3278,5 +3309,78 @@ mod cache_cli_tests {
             .is_err(),
             "blank --deployment ID must be rejected on inspect"
         );
+    }
+
+    #[test]
+    fn orbit_sleep_and_wake_parse_defaults_and_validate_ranges() {
+        let sleep_default = Cli::try_parse_from(["flare", "orbit", "sleep"]).unwrap();
+        let Command::Orbit(orbit) = sleep_default.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } = orbit.command
+        else {
+            panic!("expected orbit sleep");
+        };
+        assert_eq!(cluster, None);
+        assert_eq!(level, 1);
+        assert_eq!(timeout, 30);
+        assert_eq!(group, None);
+
+        let sleep_custom = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "sleep",
+            "--cluster",
+            "prod",
+            "--level",
+            "2",
+            "--timeout",
+            "90",
+            "qwen-tp4",
+        ])
+        .unwrap();
+        let Command::Orbit(orbit) = sleep_custom.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } = orbit.command
+        else {
+            panic!("expected orbit sleep");
+        };
+        assert_eq!(cluster.as_deref(), Some("prod"));
+        assert_eq!(level, 2);
+        assert_eq!(timeout, 90);
+        assert_eq!(group.as_deref(), Some("qwen-tp4"));
+
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--level", "0"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--level", "3"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--timeout", "0"]).is_err());
+
+        let wake = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "wake",
+            "--cluster",
+            "prod",
+            "qwen-tp4",
+        ])
+        .unwrap();
+        let Command::Orbit(orbit) = wake.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Wake { cluster, group } = orbit.command else {
+            panic!("expected orbit wake");
+        };
+        assert_eq!(cluster.as_deref(), Some("prod"));
+        assert_eq!(group.as_deref(), Some("qwen-tp4"));
     }
 }

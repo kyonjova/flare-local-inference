@@ -397,8 +397,8 @@ drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
 `MaxQueue = 2`.
 Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
 is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
-(`FailedDrainRetainsResources`), zero in-flight work when stopped
-(`StoppedHasZeroInflight`), bounded total, background, and D2H hardware
+(`FailedDrainRetainsResources`), zero in-flight work when stopped or paused back
+to idle (`StoppedHasZeroInflight`, `IdleHasZeroInflight`), bounded total, background, and D2H hardware
 concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
 slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
 (`BounceSlotConservation`), bounded aggregate background bounce-slot residency
@@ -415,11 +415,11 @@ faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 drives production `TransferScheduler` transitions (`start`, `enqueue`,
 `cancel_epoch`, `dispatch_io`, `mark_io_flushed`, `complete_io`, `dispatch_dma`,
 `complete_dma`, `mark_dma_faulted`, `dispatch_d2h`, `complete_d2h`,
-`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `fail_drain`)
+`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `finish_pause`, `fail_drain`)
 across priority preemption, epoch cancellation, partial and full SQE flushes,
 unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
 D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
-and confirmed vs. failed drain. Its 23-integer projection carries the phase,
+confirmed resumable pause (`DRAINING -> IDLE -> RUNNING`), and confirmed vs. failed drain. Its 23-integer projection carries the phase,
 active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
 DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
 count, unflushed I/O count, hardware-signaled faulted DMA count, queued,
@@ -463,6 +463,19 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
+
+## Two-tier KV page migration
+
+`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`).
+
+| Model operation | Rust implementation |
+|---|---|
+| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `AbortDrained`, `AbortUnconfirmed` | `RequestScheduler::abort_kv_migration(plan, true/false)` |
+| `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
+
+The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
 
 ## Mutation coverage with cargo-mutants
 

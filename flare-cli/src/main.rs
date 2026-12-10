@@ -602,6 +602,15 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Stop { cluster, group } => {
             controller.stop(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } => controller.sleep(cluster.as_deref(), group.as_deref(), level, timeout),
+        cli::OrbitCommand::Wake { cluster, group } => {
+            controller.wake(cluster.as_deref(), group.as_deref())
+        }
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(
@@ -658,17 +667,24 @@ fn serve_peer(
     let mut manifest = owner.manifests()?.remove(0);
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
     let records = joined.records.take();
-    manifest.collectives = Some(cluster::health(&joined.transport));
+    manifest.collectives = Some(cluster::collectives(&joined.transport));
     progress.complete();
     progress.finish_animation();
     eprintln!(
         "Serving rank {} of {} for rank zero at {address}",
         cluster.rank, cluster.world
     );
+    let sleep_controller = owner.sleep_controller();
     // SAFETY: The core owner and the transport stay live until rank zero confirms drain, and
     // are intentionally retained when it does not.
     let shutdown = unsafe {
-        flare_helios::execution::serve_rank(manifest, joined.streams, cluster.rank, cluster.world)
+        flare_helios::execution::serve_rank_with_sleep(
+            manifest,
+            joined.streams,
+            cluster.rank,
+            cluster.world,
+            Some(sleep_controller),
+        )
     };
     if !shutdown.drained {
         std::mem::forget(records);
@@ -723,7 +739,7 @@ fn serve(
     let peers = match cluster {
         Some((_, streams)) => {
             let joined = cluster::rank_zero(&owner, streams, &progress, routing)?;
-            manifest.collectives = Some(cluster::health(&joined.transport));
+            manifest.collectives = Some(cluster::collectives(&joined.transport));
             transport = Some(joined.transport);
             Some(flare_helios::execution::RankPeers::Processes(
                 joined.streams,
@@ -751,6 +767,7 @@ fn serve(
     } {
         Ok(server) => {
             server.attach_async_transfers(owner.async_transfer_handles());
+            server.attach_sleep_controller(owner.sleep_controller());
             server
         }
         Err(error) => {
