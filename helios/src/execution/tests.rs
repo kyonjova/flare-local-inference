@@ -204,6 +204,8 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
+        async_transfer_channels: 0,
+        queued_upload_module: None,
         peer_copy_graphs: vec![],
     }
 }
