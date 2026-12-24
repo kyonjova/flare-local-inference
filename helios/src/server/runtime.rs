@@ -165,7 +165,39 @@ const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
 
-fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
+fn prefix_affecting_core_parameters<'a>(
+    params: &'a std::collections::BTreeMap<String, f32>,
+    contract: &'a crate::model::contract::PreparedContract,
+) -> impl Iterator<Item = (&'a str, u32)> + 'a {
+    params.iter().filter_map(move |(name, value)| {
+        if contract
+            .core_parameter(name)
+            .is_some_and(|spec| spec.cache_invariant)
+        {
+            return None;
+        }
+        let bits = if *value == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            value.to_bits()
+        };
+        Some((name.as_str(), bits))
+    })
+}
+
+fn core_parameters_match_for_prefix(
+    lhs: &std::collections::BTreeMap<String, f32>,
+    rhs: &std::collections::BTreeMap<String, f32>,
+    contract: &crate::model::contract::PreparedContract,
+) -> bool {
+    prefix_affecting_core_parameters(lhs, contract)
+        .eq(prefix_affecting_core_parameters(rhs, contract))
+}
+
+fn fanout_prompt_hash(
+    incoming: &Incoming,
+    contract: &crate::model::contract::PreparedContract,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -175,16 +207,13 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
         event.position.hash(&mut hasher);
         event.identity.hash(&mut hasher);
     }
-    prompt.core_parameters.len().hash(&mut hasher);
-    for (name, value) in &prompt.core_parameters {
+    let mut count = 0usize;
+    for (name, bits) in prefix_affecting_core_parameters(&prompt.core_parameters, contract) {
         name.hash(&mut hasher);
-        let bits = if *value == 0.0 {
-            0.0f32.to_bits()
-        } else {
-            value.to_bits()
-        };
         bits.hash(&mut hasher);
+        count += 1;
     }
+    count.hash(&mut hasher);
     incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
@@ -4709,14 +4738,18 @@ impl<'a> Worker<'a> {
             if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
                 continue;
             }
-            let hash = fanout_prompt_hash(&requests[i]);
+            let hash = fanout_prompt_hash(&requests[i], &self.config.contract);
             let bucket = leaders.entry(hash).or_default();
             if !requests[i].prompt.prompt_logprobs
                 && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
                     let leader = &requests[*leader_idx];
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
-                        && leader.prompt.core_parameters == requests[i].prompt.core_parameters
+                        && core_parameters_match_for_prefix(
+                            &leader.prompt.core_parameters,
+                            &requests[i].prompt.core_parameters,
+                            &self.config.contract,
+                        )
                         && leader.effective_cache_salt() == requests[i].effective_cache_salt()
                         && leader.prompt.data.language_index
                             == requests[i].prompt.data.language_index
@@ -11186,6 +11219,44 @@ mod tests {
         assert_eq!(async_grammar_lane_rows(GraphKind::ScoredPrefill, 64), 1);
         assert_eq!(async_grammar_lane_rows(GraphKind::Decode, 1), 1);
         assert_eq!(async_grammar_lane_rows(GraphKind::Speculative, 6), 6);
+    }
+
+    #[test]
+    fn fanout_prefix_match_ignores_cache_invariant_core_parameters() {
+        use crate::model::contract::{CoreParameter, CoreParameterRange};
+        use std::collections::BTreeMap;
+
+        let mut contract = crate::model::testing::metadata();
+        contract.core_parameters = vec![
+            CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+                cache_invariant: false,
+            },
+            CoreParameter {
+                name: "atlas_stir_scale".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+                cache_invariant: true,
+            },
+        ];
+
+        let base = BTreeMap::from([
+            ("steering_scale".to_string(), 0.0),
+            ("atlas_stir_scale".to_string(), 0.0),
+        ]);
+        let same_prefix = BTreeMap::from([
+            ("steering_scale".to_string(), -0.0),
+            ("atlas_stir_scale".to_string(), 1.5),
+        ]);
+        let diff_prefix = BTreeMap::from([
+            ("steering_scale".to_string(), 0.5),
+            ("atlas_stir_scale".to_string(), 0.0),
+        ]);
+
+        assert!(core_parameters_match_for_prefix(&base, &same_prefix, &contract));
+        assert!(!core_parameters_match_for_prefix(&base, &diff_prefix, &contract));
     }
 }
 
