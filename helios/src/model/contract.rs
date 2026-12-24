@@ -541,6 +541,13 @@ pub struct CoreParameter {
     pub name: String,
     pub default_value: f32,
     pub range: Option<CoreParameterRange>,
+    /// True when varying this parameter does not alter KV prefix-cache identity
+    /// or invalidate continuation prefixes (valid only for strictly post-KV hooks).
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub cache_invariant: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2937,6 +2944,7 @@ mod tests {
                 name: "guidance_scale".into(),
                 default_value: 4.0,
                 range: Some(CoreParameterRange { min: 1.0, max: 12.0 }),
+                cache_invariant: false,
             }],
             iteration_bounds: Some(valid_bounds),
             audio_input: Default::default(),
@@ -3016,6 +3024,7 @@ mod tests {
             name: "unused".into(),
             default_value: 1.0,
             range: None,
+            cache_invariant: false,
         });
         assert!(unbound_param.validate(&manifest).is_err());
 
@@ -3363,11 +3372,13 @@ mod tests {
                 name: "gain".into(),
                 default_value: 1.0,
                 range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+                cache_invariant: false,
             },
             CoreParameter {
                 name: "guidance_scale".into(),
                 default_value: 4.0,
                 range: Some(CoreParameterRange { min: 1.0, max: 15.0 }),
+                cache_invariant: false,
             },
         ];
 
@@ -3631,6 +3642,7 @@ mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 15.0 }),
+            cache_invariant: false,
         }];
 
         for graph in &mut config.contract.graphs {

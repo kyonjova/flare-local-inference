@@ -2629,6 +2629,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 20.0 }),
+            cache_invariant: false,
         }];
         let (addr, serving, runtime, _recorded) = diffusion_http_app(params).await;
 
@@ -2877,6 +2878,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 20.0 }),
+            cache_invariant: false,
         }];
         let (addr, serving, runtime, _) = diffusion_http_app(params).await;
 
@@ -4552,6 +4554,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 15.0 }),
+            cache_invariant: false,
         }];
 
         // Resize vocabulary-dependent text buffers and restore Qwen prefill multimodal inputs.
@@ -5172,6 +5175,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 15.0 }),
+            cache_invariant: false,
         }];
 
         let slots = manifest.request_capacity();
@@ -5900,6 +5904,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 15.0 }),
+            cache_invariant: false,
         }];
         let (manifest, config) =
             test_diffusion_vision_manifest_and_config(1, params, image_pad_id, vocab_size);
@@ -6439,6 +6444,7 @@ pub(crate) mod tests {
                 min: 0.0,
                 max: 20.0,
             }),
+            cache_invariant: false,
         }];
         let (manifest, mut config) = test_diffusion_manifest_and_config(params);
         // Reject character '!' (token id 33 in raw_text_frontend) via FrontendContract::rejected_tokens.
