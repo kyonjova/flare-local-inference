@@ -295,6 +295,9 @@ message CoreParameter {
   string name = 1;
   optional float default_value = 2;
   CoreParameterRange range = 3;
+  // When true, changing this parameter does not alter KV prefix-cache identity
+  // or invalidate continuation prefixes (valid only for strictly post-KV hooks).
+  bool cache_invariant = 4;
 }
 message CoreParameterRange {
   optional float min = 1;

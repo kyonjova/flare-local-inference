@@ -3084,12 +3084,15 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
+        let parameter_values = parameters
+            .iter()
+            .filter(|parameter| !parameter.cache_invariant)
+            .map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
         let mut history =
             PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
         history.append(&spec.prompt, &spec.conditioning)?;

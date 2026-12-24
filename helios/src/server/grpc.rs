@@ -514,6 +514,7 @@ fn build_continuation_prefix_history(
         .contract
         .core_parameters
         .iter()
+        .filter(|parameter| !parameter.cache_invariant)
         .map(|parameter| (parameter.name.as_str(), resolved[parameter.name.as_str()]));
     let effective_salt = runtime::escape_raw_cache_salt(cache_salt);
     let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
@@ -620,6 +621,7 @@ fn required_parent_prefix_len(
 }
 
 fn validate_inherited_header(
+    contract: &crate::model::PreparedContract,
     parent: &super::continuations::ContinuationRecord,
     req_tools: Vec<ToolDefinition>,
     req_core_params: std::collections::HashMap<String, f32>,
@@ -643,13 +645,45 @@ fn validate_inherited_header(
             ));
         }
     }
+    let mut effective_core_params = parent.core_parameters.clone();
     if !req_core_params.is_empty() {
         let converted = convert_core_parameters(req_core_params);
-        if converted != parent.core_parameters {
-            return Err((
-                "failed_precondition",
-                "cannot change core_parameters when continuing from parent continuation".to_owned(),
-            ));
+        let parent_resolved = contract
+            .resolve_core_parameters(&parent.core_parameters)
+            .ok();
+        for (name, value) in &converted {
+            match contract.core_parameter(name) {
+                Some(spec) if spec.cache_invariant => {
+                    effective_core_params.insert(name.clone(), *value);
+                }
+                Some(spec) => {
+                    let parent_val = parent_resolved
+                        .as_ref()
+                        .and_then(|resolved| resolved.get(name))
+                        .copied()
+                        .unwrap_or(spec.default_value);
+                    let lhs = crate::model::contract::canonical_core_parameter(*value);
+                    let rhs = crate::model::contract::canonical_core_parameter(parent_val);
+                    if lhs.to_bits() != rhs.to_bits() {
+                        return Err((
+                            "failed_precondition",
+                            "cannot change core_parameters when continuing from parent continuation"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                None => {
+                    if parent.core_parameters.get(name).map(|v| v.to_bits())
+                        != Some(value.to_bits())
+                    {
+                        return Err((
+                            "failed_precondition",
+                            "cannot change core_parameters when continuing from parent continuation"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
         }
     }
     if !req_cache_salt.is_empty() && Some(req_cache_salt.as_str()) != parent.cache_salt.as_deref() {
@@ -660,7 +694,7 @@ fn validate_inherited_header(
     }
     Ok((
         parent.tools.clone(),
-        parent.core_parameters.clone(),
+        effective_core_params,
         parent.cache_salt.clone(),
     ))
 }
@@ -824,6 +858,7 @@ impl ContinuationService for ContinuationsGrpc {
                 default_value: p.default_value,
                 min_value: p.range.map_or(p.default_value, |r| r.min),
                 max_value: p.range.map_or(p.default_value, |r| r.max),
+                cache_invariant: p.cache_invariant,
             })
             .collect();
         let efforts = self.state.frontend.reasoning_effort_vocabulary();
@@ -1093,6 +1128,7 @@ impl ContinuationService for ContinuationsGrpc {
             .map_or_else(Vec::new, |p| p.messages.clone());
         let (tools, core_parameters, cache_salt) = if let Some(parent_rec) = parent.as_ref() {
             validate_inherited_header(
+                &model.config().contract,
                 parent_rec,
                 header.tools,
                 header.core_parameters,
@@ -1930,6 +1966,7 @@ async fn run_session_turn(
     };
     let (tools, core_parameters, cache_salt) = if let Some(parent_rec) = parent.as_ref() {
         match validate_inherited_header(
+            &model.config().contract,
             parent_rec,
             start.tools,
             start.core_parameters,
@@ -2710,5 +2747,78 @@ mod tests {
             common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens_short, &[img_a]),
             5
         );
+    }
+
+    #[test]
+    fn validate_inherited_header_allows_cache_invariant_core_parameter_overrides() {
+        let mut contract = crate::model::testing::metadata();
+        contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+                cache_invariant: false,
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_tool".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 3.0 }),
+                cache_invariant: true,
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+                cache_invariant: true,
+            },
+        ];
+        let parent = super::super::continuations::ContinuationRecord {
+            continuation_id: "parent-1".into(),
+            parent_continuation_id: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            core_parameters: std::collections::BTreeMap::from([
+                ("steering_scale".into(), 1.0f32),
+                ("atlas_stir_tool".into(), 0.0f32),
+                ("atlas_stir_scale".into(), 0.0f32),
+            ]),
+            cache_salt: None,
+            template_options: serde_json::Map::new(),
+            consumed_tokens: 0,
+            created_unix_ms: 0,
+            model_id: "test/model".into(),
+            prompt_tokens: Arc::new(Vec::new()),
+            generated_tokens: Arc::new(Vec::new()),
+            conditioning: Arc::new(Vec::new()),
+            prefix_boundary_tokens: 0,
+            prefix: None,
+        };
+
+        // 1. Overriding cache_invariant parameters succeeds and preserves parent's steering_scale.
+        let (_, merged, _) = validate_inherited_header(
+            &contract,
+            &parent,
+            Vec::new(),
+            std::collections::HashMap::from([
+                ("atlas_stir_tool".into(), 2.0f32),
+                ("atlas_stir_scale".into(), 1.0f32),
+            ]),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(merged["steering_scale"], 1.0);
+        assert_eq!(merged["atlas_stir_tool"], 2.0);
+        assert_eq!(merged["atlas_stir_scale"], 1.0);
+
+        // 2. Changing a non-cache-invariant parameter is still rejected with failed_precondition.
+        let err = validate_inherited_header(
+            &contract,
+            &parent,
+            Vec::new(),
+            std::collections::HashMap::from([("steering_scale".into(), 0.5f32)]),
+            String::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "failed_precondition");
     }
 }

@@ -3745,6 +3745,7 @@ pub(crate) mod tests {
             name: "guidance_scale".into(),
             default_value: 4.0,
             range: Some(CoreParameterRange { min: 1.0, max: 20.0 }),
+            cache_invariant: false,
         }];
         let (manifest, config) = test_diffusion_manifest_and_config(params);
         let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();

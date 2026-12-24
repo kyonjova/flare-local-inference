@@ -86,11 +86,15 @@ impl ModelCatalog {
                         max: crate::model::contract::canonical_core_parameter(range.max),
                     }
                 });
-                json!({
+                let mut entry = json!({
                     "name": &parameter.name,
                     "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
                     "range": range,
-                })
+                });
+                if parameter.cache_invariant {
+                    entry["cache_invariant"] = json!(true);
+                }
+                entry
             })
             .collect();
         let produces_text = capabilities.produces(Modality::Text);
@@ -614,11 +618,13 @@ mod tests {
                     min: -0.,
                     max: 1.,
                 }),
+                cache_invariant: false,
             },
             crate::model::contract::CoreParameter {
                 name: "residual_gain".into(),
                 default_value: 0.25,
                 range: None,
+                cache_invariant: false,
             },
         ];
         let parameter_card =
@@ -637,6 +643,18 @@ mod tests {
                 .to_bits(),
             0.0f64.to_bits()
         );
+        model.contract.core_parameters.push(crate::model::contract::CoreParameter {
+            name: "atlas_stir_tool".into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 3.0 }),
+            cache_invariant: true,
+        });
+        let inv_card = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        assert_eq!(
+            inv_card["flare"]["core_parameters"][2],
+            json!({"name":"atlas_stir_tool","default":0.,"range":{"min":0.,"max":3.},"cache_invariant":true})
+        );
+        assert!(inv_card["flare"]["core_parameters"][0].get("cache_invariant").is_none());
         assert_eq!(text["flare"]["input_modalities"], json!(["text"]));
         assert_eq!(text["flare"]["output_modalities"], json!(["text"]));
         assert_eq!(

@@ -424,10 +424,18 @@ def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_sta
         required_marker=required_marker)
 
 
-def core_parameter(name, default, *, minimum=None, maximum=None):
-    """Declare one named per-request FP32 core parameter."""
+def core_parameter(name, default, *, minimum=None, maximum=None, cache_invariant=False):
+    """Declare one named per-request FP32 core parameter.
+
+    Set ``cache_invariant=True`` only for parameters consumed strictly after all
+    cached KV/history writes (for example pre-LM-head logit/hidden guardrails),
+    allowing requests and continuations to vary the parameter without invalidating
+    the KV prefix cache.
+    """
     if not isinstance(name, str) or not name:
         raise ValueError("core parameter name must be a nonempty string")
+    if type(cache_invariant) is not bool:
+        raise TypeError("core parameter cache_invariant must be a bool")
     default_value = wire_fp32(default, f"core parameter {name!r} default")
     if (minimum is None) != (maximum is None):
         raise ValueError("core parameter range requires both minimum and maximum")
@@ -439,6 +447,8 @@ def core_parameter(name, default, *, minimum=None, maximum=None):
             raise ValueError(
                 f"core parameter {name!r} range [{min_value}, {max_value}] must contain default {default_value}")
         result["range"] = dict(min=min_value, max=max_value)
+    if cache_invariant:
+        result["cache_invariant"] = True
     return result
 
 
