@@ -1073,6 +1073,7 @@ impl BtwHandle {
             strict_tools_active,
             require_exact_prefix_first_turn,
             supports_continue_final_message: supports_continue,
+            loop_escape_core_parameters: loop_escape_core_parameters(&self.capabilities),
             sampling: None,
             reasoning_effort: self.reasoning_effort.clone(),
             client: self.client.clone(),
@@ -2290,6 +2291,7 @@ impl AgentSession {
         let mut loop_breaks_used: usize = 0;
         let mut loop_break_base_len: Option<usize> = None;
         let mut kept_break_reasoning: Option<String> = None;
+        let mut recovery_core_parameters: BTreeMap<String, f32> = BTreeMap::new();
         let mut last_call_signature: Option<Vec<(String, String)>> = None;
         let mut consecutive_identical_calls: usize = 0;
         let mut rebuilt_after_not_found = false;
@@ -2347,6 +2349,7 @@ impl AgentSession {
                     true,
                     turn_answer_constraint,
                     None,
+                    std::mem::take(&mut recovery_core_parameters),
                     continue_final_message.clone(),
                     require_exact_prefix,
                     SingleTurnOverrides::default(),
@@ -2431,6 +2434,7 @@ impl AgentSession {
                 } => {
                     if loop_breaks_used < MAX_LOOP_BREAKS_PER_TURN {
                         loop_breaks_used += 1;
+                        recovery_core_parameters = loop_escape_core_parameters(&self.capabilities);
                         if let Some(base_len) = loop_break_base_len {
                             delta_messages.truncate(base_len);
                         } else {
@@ -2528,6 +2532,7 @@ impl AgentSession {
                                     false,
                                     answer_format.to_proto(),
                                     None,
+                                    BTreeMap::new(),
                                     String::new(),
                                     false,
                                     SingleTurnOverrides::default(),
@@ -3322,6 +3327,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                     strict_tools_active,
                     require_exact_prefix_first_turn,
                     supports_continue_final_message: supports_continue,
+            loop_escape_core_parameters: loop_escape_core_parameters(&self.capabilities),
                     sampling: None,
                     reasoning_effort: self.config.reasoning_effort.clone(),
                     client: self.client.clone(),
@@ -3547,6 +3553,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     strict_tools_active,
                     require_exact_prefix_first_turn: true,
                     supports_continue_final_message: supports_continue,
+            loop_escape_core_parameters: loop_escape_core_parameters(&self.capabilities),
                     sampling: None,
                     reasoning_effort: self.config.reasoning_effort.clone(),
                     client: self.client.clone(),
@@ -4064,6 +4071,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                         false,
                         constraint,
                         None,
+                        BTreeMap::new(),
                         String::new(),
                         false,
                         SingleTurnOverrides {
@@ -4090,6 +4098,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                         false,
                         constraint,
                         None,
+                        BTreeMap::new(),
                         String::new(),
                         false,
                         SingleTurnOverrides {
@@ -4112,6 +4121,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     false,
                     constraint,
                     None,
+                    BTreeMap::new(),
                     String::new(),
                     false,
                     SingleTurnOverrides {
@@ -4537,6 +4547,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         parallel_tool_calls: bool,
         answer_constraint: Option<AnswerConstraint>,
         sampling: Option<SamplingConfig>,
+        core_parameters: BTreeMap<String, f32>,
         continue_final_message: String,
         require_exact_prefix: bool,
         overrides: SingleTurnOverrides,
@@ -4550,7 +4561,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 parallel_tool_calls,
                 answer_constraint,
                 sampling,
-                core_parameters: BTreeMap::new().into_iter().collect(),
+                core_parameters: core_parameters.into_iter().collect(),
                 cache_salt: overrides.cache_salt,
                 continue_final_message,
                 max_output_tokens: None,
@@ -4571,6 +4582,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         parallel_tool_calls: bool,
         answer_constraint: Option<AnswerConstraint>,
         sampling: Option<SamplingConfig>,
+        core_parameters: BTreeMap<String, f32>,
         continue_final_message: String,
         require_exact_prefix: bool,
         overrides: SingleTurnOverrides,
@@ -4589,6 +4601,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             parallel_tool_calls,
             answer_constraint,
             sampling,
+            core_parameters,
             continue_final_message,
             require_exact_prefix,
             overrides,
@@ -4956,6 +4969,7 @@ struct WorkerExecContext {
     strict_tools_active: bool,
     require_exact_prefix_first_turn: bool,
     supports_continue_final_message: bool,
+    loop_escape_core_parameters: BTreeMap<String, f32>,
     sampling: Option<SamplingConfig>,
     reasoning_effort: Option<String>,
     client: FlareClient,
@@ -5448,6 +5462,7 @@ async fn run_single_worker(
     let mut awaiting_start = true;
     let mut loop_breaks_used: usize = 0;
     let mut loop_break_base_len: Option<usize> = None;
+    let mut recovery_core_parameters: BTreeMap<String, f32> = BTreeMap::new();
     let mut empty_tool_retries: usize = 0;
     let mut premature_finish_retries: usize = 0;
     let mut workspace_tools_executed: usize = 0;
@@ -5524,6 +5539,7 @@ async fn run_single_worker(
             true,
             None,
             ctx.sampling,
+            std::mem::take(&mut recovery_core_parameters),
             continue_final_message.clone(),
             require_exact_prefix,
             ctx.reasoning_effort.clone(),
@@ -5584,6 +5600,7 @@ async fn run_single_worker(
             }) => {
                 if loop_breaks_used < MAX_LOOP_BREAKS_PER_TURN {
                     loop_breaks_used += 1;
+                    recovery_core_parameters = ctx.loop_escape_core_parameters.clone();
                     if let Some(base_len) = loop_break_base_len {
                         delta_messages.truncate(base_len);
                     } else {
@@ -6491,6 +6508,7 @@ async fn stream_worker_turn(
     parallel_tool_calls: bool,
     answer_constraint: Option<AnswerConstraint>,
     sampling: Option<SamplingConfig>,
+    core_parameters: BTreeMap<String, f32>,
     continue_final_message: String,
     require_exact_prefix: bool,
     reasoning_effort: Option<String>,
@@ -6513,7 +6531,7 @@ async fn stream_worker_turn(
         parallel_tool_calls,
         answer_constraint,
         sampling,
-        core_parameters: BTreeMap::new().into_iter().collect(),
+        core_parameters: core_parameters.into_iter().collect(),
         cache_salt: String::new(),
         continue_final_message,
         max_output_tokens: None,
@@ -6846,12 +6864,80 @@ fn stored_to_proto_message(msg: &StoredMessage) -> ConversationMessage {
     }
 }
 
+/// Returns the one-turn `cache_invariant` guardrail parameters (`atlas_stir_tool = 2`,
+/// `atlas_stir_scale = 1.0`) when the connected runtime core advertises Loop Escape
+/// support with `cache_invariant = true` (preserving 100% of the parent continuation's
+/// KV prefix cache across the recovery retry). Returns an empty map otherwise.
+pub(crate) fn loop_escape_core_parameters(
+    capabilities: &CapabilitiesResponse,
+) -> BTreeMap<String, f32> {
+    const LOOP_ESCAPE_TOOL: f32 = 2.0;
+    const LOOP_ESCAPE_SCALE: f32 = 1.0;
+
+    let supports_scale = capabilities.core_parameters.iter().any(|p| {
+        p.name == "atlas_stir_scale"
+            && p.cache_invariant
+            && p.min_value <= LOOP_ESCAPE_SCALE
+            && p.max_value >= LOOP_ESCAPE_SCALE
+    });
+    let supports_tool = capabilities.core_parameters.iter().any(|p| {
+        p.name == "atlas_stir_tool"
+            && p.cache_invariant
+            && p.min_value <= LOOP_ESCAPE_TOOL
+            && p.max_value >= LOOP_ESCAPE_TOOL
+    });
+    let mut out = BTreeMap::new();
+    if supports_scale && supports_tool {
+        out.insert("atlas_stir_scale".to_owned(), LOOP_ESCAPE_SCALE);
+        out.insert("atlas_stir_tool".to_owned(), LOOP_ESCAPE_TOOL);
+    }
+    out
+}
+
 /// Convenience helper for building a protobuf [`ToolCallPart`].
 pub fn make_tool_call_part(id: &str, name: &str, arguments_json: &str) -> ToolCallPart {
     ToolCallPart {
         id: id.to_owned(),
         name: name.to_owned(),
         arguments_json: arguments_json.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod loop_escape_stir_tests {
+    use super::*;
+    use crate::proto::CoreParameterSpec;
+
+    fn param(name: &str, min: f32, max: f32, cache_invariant: bool) -> CoreParameterSpec {
+        CoreParameterSpec {
+            name: name.to_owned(),
+            default_value: 0.0,
+            min_value: min,
+            max_value: max,
+            cache_invariant,
+        }
+    }
+
+    #[test]
+    fn enables_loop_escape_only_when_cache_invariant_guardrails_advertised() {
+        let mut caps = CapabilitiesResponse::default();
+        assert!(loop_escape_core_parameters(&caps).is_empty());
+
+        // Non-cache-invariant guardrails must NOT be injected automatically on continuations.
+        caps.core_parameters = vec![
+            param("atlas_stir_scale", 0.0, 2.0, false),
+            param("atlas_stir_tool", 0.0, 3.0, false),
+        ];
+        assert!(loop_escape_core_parameters(&caps).is_empty());
+
+        // Cache-invariant guardrails with tool >= 2.0 enable one-turn Loop Escape!
+        caps.core_parameters = vec![
+            param("atlas_stir_scale", 0.0, 2.0, true),
+            param("atlas_stir_tool", 0.0, 3.0, true),
+        ];
+        let active = loop_escape_core_parameters(&caps);
+        assert_eq!(active.get("atlas_stir_scale"), Some(&1.0));
+        assert_eq!(active.get("atlas_stir_tool"), Some(&2.0));
     }
 }
 
