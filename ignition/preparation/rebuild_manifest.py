@@ -326,7 +326,7 @@ def declared_views(declaration):
 
     def walk(value, name, owner, group, storage, ancestors):
         if isinstance(value, torch.Tensor):
-            payload_group = group if re.fullmatch(r"layer-[0-9]+", group) else "misc"
+            payload_group = group if (re.fullmatch(r"layer-[0-9]+", group) or group == "sidecars") else "misc"
             yield name, owner, value, payload_group, storage
             return
         if value is None or id(value) in ancestors:
