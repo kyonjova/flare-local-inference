@@ -2401,11 +2401,13 @@ mod tests {
                         name: "gain".into(),
                         default_value: 0.25,
                         range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+                        cache_invariant: false,
                     },
                     CoreParameter {
                         name: "bias".into(),
                         default_value: -1.0,
                         range: None,
+                        cache_invariant: false,
                     },
                 ];
                 for graph in &mut model.contract.graphs {

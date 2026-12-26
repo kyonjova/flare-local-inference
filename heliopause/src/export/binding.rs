@@ -2466,7 +2466,7 @@ mod asset_tests {
             &mut index,
             &base_server(serde_json::json!([
                 {"name": "gain", "default_value": 0.5, "range": {"min": 0.0, "max": 1.0}},
-                {"name": "offset", "default_value": 0.0}
+                {"name": "offset", "default_value": 0.0, "cache_invariant": true}
             ])),
         )
         .unwrap();
@@ -2474,7 +2474,9 @@ mod asset_tests {
         assert_eq!(contract.core_parameters.len(), 2);
         assert_eq!(contract.core_parameters[0].name, "gain");
         assert_eq!(contract.core_parameters[0].default_value, Some(0.5));
+        assert!(!contract.core_parameters[0].cache_invariant);
         assert_eq!(contract.core_parameters[1].range, None);
+        assert!(contract.core_parameters[1].cache_invariant);
         assert_eq!(contract.graphs[0].inputs[0].source, 43);
         assert_eq!(contract.graphs[0].inputs[0].parameter, "gain");
 

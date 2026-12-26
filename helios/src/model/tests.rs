@@ -90,11 +90,13 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
             name: "gain".into(),
             default_value: 0.,
             range: Some(CoreParameterRange { min: 0., max: 1. }),
+            cache_invariant: false,
         },
         CoreParameter {
             name: "offset".into(),
             default_value: 0.25,
             range: None,
+            cache_invariant: false,
         },
     ];
     bind_text_forward_core_parameters(
@@ -418,6 +420,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         name: "gain".into(),
         default_value: 0.25,
         range: None,
+        cache_invariant: false,
     }];
     bind_text_forward_core_parameters(
         &mut config.contract,

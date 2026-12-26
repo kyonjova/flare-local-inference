@@ -3051,11 +3051,13 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
                     name: "gain".into(),
                     default_value: 0.5,
                     range: None,
+                    cache_invariant: false,
                 },
                 crate::model::contract::CoreParameter {
                     name: "gain".into(),
                     default_value: 0.5,
                     range: None,
+                    cache_invariant: false,
                 },
             ],
             ..capabilities
@@ -9151,4 +9153,103 @@ fn host_full_demotion_compaction_guards_and_deferred_alias_recovery() {
         );
         assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
     }
+}
+
+#[test]
+fn cache_invariant_core_parameters_preserve_prefix_cache_while_isolated_parameters_split() {
+    let limits = SchedulerLimits {
+        request_slots: 4,
+        max_active: 4,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 16,
+        snapshots: 4,
+    };
+    let capabilities = SchedulerCapabilities {
+        completion_token_capacity: 16,
+        vocabulary: 248320,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 0,
+            features_per_request: 0,
+            max_images: 0,
+            patches_per_feature: 0,
+            patch_capacities: vec![],
+            patch_features: 0,
+        },
+        draft_pages_per_request: 1,
+        completion_inputs: vec![],
+        async_grammar_graphs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: None,
+        core_parameters: vec![
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+                cache_invariant: false,
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_tool".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 3.0 }),
+                cache_invariant: true,
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+                cache_invariant: true,
+            },
+        ],
+    };
+    let mut s = RequestScheduler::new([42; 32], limits, capabilities).unwrap();
+
+    let base_params = std::collections::BTreeMap::from([
+        ("steering_scale".into(), 1.0f32),
+        ("atlas_stir_tool".into(), 0.0f32),
+        ("atlas_stir_scale".into(), 0.0f32),
+    ]);
+    let guardrail_params = std::collections::BTreeMap::from([
+        ("steering_scale".into(), 1.0f32),
+        ("atlas_stir_tool".into(), 2.0f32),
+        ("atlas_stir_scale".into(), 1.0f32),
+    ]);
+    let unsteered_params = std::collections::BTreeMap::from([
+        ("steering_scale".into(), 0.0f32),
+        ("atlas_stir_tool".into(), 0.0f32),
+        ("atlas_stir_scale".into(), 0.0f32),
+    ]);
+
+    let prompt: Vec<u32> = (10..74).collect();
+    let req_spec = RequestSpec {
+        prompt: prompt.clone(),
+        message_boundaries: Vec::new(),
+        conditioning: Vec::new(),
+        max_new_tokens: 8,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+
+    let plan_base = s
+        .plan_admission_with_core_parameters(&req_spec, &base_params)
+        .unwrap();
+    let plan_guardrail = s
+        .plan_admission_with_core_parameters(&req_spec, &guardrail_params)
+        .unwrap();
+    let plan_unsteered = s
+        .plan_admission_with_core_parameters(&req_spec, &unsteered_params)
+        .unwrap();
+
+    // Toggling cache_invariant parameters produces the exact same prefix key at every boundary,
+    // while retaining the per-request resolved parameter values for graph execution.
+    assert_eq!(plan_base.history().key_at(64), plan_guardrail.history().key_at(64));
+    assert_eq!(plan_guardrail.core_parameters["atlas_stir_tool"], 2.0);
+    assert_eq!(plan_guardrail.core_parameters["atlas_stir_scale"], 1.0);
+    // Changing a non-cache-invariant parameter (steering_scale) still isolates the KV prefix key.
+    assert_ne!(plan_base.history().key_at(64), plan_unsteered.history().key_at(64));
 }
