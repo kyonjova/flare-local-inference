@@ -327,6 +327,16 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     editing.add_argument("--publisher-keys", type=Path, action="append", default=[],
                          help="public publisher profiles authenticating the source; repeatable")
     editing.add_argument("--development-publisher", type=Path, help="source development public profile (default: beside config)")
+
+    patching = command("patch-sidecars", publishing.patch_sidecars, "hot-patch steering/guardrail sidecar tensors in a dev core without recompiling")
+    patching.add_argument("core", type=Path, help="signed payload core file or directory")
+    patching.add_argument("--output", required=True, type=Path, help="destination directory; must not exist")
+    patching.add_argument("--steering-sidecar", type=Path, help="replacement steering sidecar safetensors (must match compiled shape/structure)")
+    patching.add_argument("--guardrail-sidecar", type=Path, help="replacement guardrail sidecar safetensors (must match compiled shape/structure)")
+    patching.add_argument("--served-model-name", help="optional replacement served model alias")
+    patching.add_argument("--publisher-keys", type=Path, action="append", default=[],
+                          help="extra public publisher profile for verifying the source core")
+    patching.add_argument("--development-publisher", type=Path, help="source development public profile (default: beside config)")
     relocating = command(
         "relocate-weights",
         publishing.relocate_weights,

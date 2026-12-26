@@ -201,6 +201,17 @@ def payload_edit(source, destination, *, publisher, profiles, served_model_name=
         served_model_name, chat_template)
 
 
+def payload_patch_views(source, destination, *, views, publisher, profiles, served_model_name=None):
+    """Patch named PreparedWeightCatalog views in a development core without recompiling."""
+    import flare_heliopause
+    if Path(destination).exists():
+        raise FileExistsError(destination)
+    raw_views = {str(k): bytes(v) for k, v in views.items()}
+    flare_heliopause.export_payload_patch_views(
+        str(source), str(destination), json.dumps(publisher.native_request), json.dumps(profiles),
+        raw_views, served_model_name)
+
+
 def payload_form(source):
     """Classify a core as payload packed, payload directory, or legacy."""
     import flare_heliopause

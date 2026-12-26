@@ -30,6 +30,8 @@ use prost::Message;
 mod edit;
 #[cfg(feature = "frontend")]
 pub use edit::{EditRequest, edit};
+mod patch;
+pub use patch::{PatchViewsRequest, patch_views};
 
 use super::{
     PayloadId,
