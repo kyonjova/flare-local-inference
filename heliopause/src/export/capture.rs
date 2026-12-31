@@ -2870,6 +2870,25 @@ pub(super) fn evict_file_range(file: &File, offset: u64, len: u64) -> std::io::R
     Ok(())
 }
 
+/// Write a staged artifact to disk, flush data, and evict its pages from the OS page cache
+/// so multi-hundred-MiB graph and cubin staging writes do not compete with resident unified memory.
+fn write_staged_and_evict(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    evict_file_range(&file, 0, 0)?;
+    Ok(())
+}
+
+/// Return freed glibc heap arenas (such as temporary `libnvJitLink` or graph serialization
+/// allocations) back to the OS on Linux before subsequent export phases allocate buffers.
+fn trim_host_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 /// Buffered file writer that periodically flushes, syncs data, and evicts written
 /// ranges from the OS page cache so multi-GiB export writes do not crowd out
 /// resident unified CPU/GPU memory.
@@ -4640,14 +4659,14 @@ pub(crate) fn capture_rank(
         }
         let file = format!("graph-{index}.bin");
         let path = stage.path.join(&file);
-        let mut writer = BufWriter::new(File::create(&path)?);
+        let mut writer = EvictingWriter::with_capacity(1 << 20, File::create(&path)?);
         for node in &nodes {
             write_record(&mut writer, node)?;
         }
         for edge in &edges {
             write_record(&mut writer, edge)?;
         }
-        writer.flush()?;
+        let _ = writer.finish_and_evict(false)?;
         let functions: BTreeSet<_> = nodes
             .iter()
             .filter_map(|n| match &n.operation {
@@ -4679,6 +4698,7 @@ pub(crate) fn capture_rank(
         "{} graphs, {graph_bytes} bytes",
         request.graphs.len()
     ));
+    trim_host_allocator();
     for line in reach.unresolved_report(&output.index.ranks[0].functions) {
         eprintln!("export: rank {}: {line}", request.rank);
     }
@@ -4722,6 +4742,9 @@ pub(crate) fn capture_rank(
         ),
         None => cubin::ConsolidationStats::default(),
     };
+    let consolidation_note = consolidation_note(linker.as_ref(), &consolidation);
+    drop(linker);
+    trim_host_allocator();
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
@@ -4734,7 +4757,7 @@ pub(crate) fn capture_rank(
             }
             module_bytes += exported.len() as u64;
             module_phase.advance_bytes(exported.len() as u64);
-            fs::write(stage.path.join(&file), exported.as_ref())?;
+            write_staged_and_evict(&stage.path.join(&file), exported.as_ref())?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -4745,7 +4768,7 @@ pub(crate) fn capture_rank(
         };
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), exported.as_ref())?;
+        write_staged_and_evict(&stage.path.join(&file), exported.as_ref())?;
         // A fat cubin's kernels keep `CUfunction` handles from their pre-consolidation modules,
         // so the module lookup is skipped for stateless modules, which have no globals to
         // download.
@@ -4776,7 +4799,7 @@ pub(crate) fn capture_rank(
                 .push((address, size as u64, format!("{name}.{symbol}")));
             let data_file = format!("module-{index}-global-{}.bin", globals.len());
             let path = stage.path.join(&data_file);
-            let mut writer = BufWriter::new(File::create(&path)?);
+            let mut writer = EvictingWriter::with_capacity(256 << 10, File::create(&path)?);
             let global = Allocation {
                 name: format!("module-global:{name}.{symbol}"),
                 address,
@@ -4812,7 +4835,7 @@ pub(crate) fn capture_rank(
                 module_phase.advance_bytes(data.len() as u64);
                 Ok(())
             })?;
-            writer.flush()?;
+            let _ = writer.finish_and_evict(false)?;
             other_resources.push((data_file.clone(), file_source(path)?));
             globals.push(wire::Global {
                 symbol,
@@ -4837,11 +4860,11 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
-    let consolidation_note = consolidation_note(linker.as_ref(), &consolidation);
     module_phase.finish(format!(
         "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",
         downloader.downloaded
     ));
+    trim_host_allocator();
     let storage_phase = progress.phase(
         "Scan and copy reachable storage",
         Some(
@@ -9593,6 +9616,17 @@ extern "C" __global__ void plain_noop(int* out) {
         let finished = writer.finish_and_evict(true)?;
         drop(finished);
         assert_eq!(fs::read(&path)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn write_staged_and_evict_preserves_bytes_and_trim_host_allocator_runs() -> ExportResult<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("module-0.cubin");
+        let payload: Vec<u8> = (0..(12_345usize)).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        write_staged_and_evict(&path, &payload)?;
+        assert_eq!(fs::read(&path)?, payload);
+        trim_host_allocator();
         Ok(())
     }
 }
