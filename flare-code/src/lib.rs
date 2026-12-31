@@ -6865,14 +6865,14 @@ fn stored_to_proto_message(msg: &StoredMessage) -> ConversationMessage {
 }
 
 /// Returns the one-turn `cache_invariant` guardrail parameters (`atlas_stir_tool = 2`,
-/// `atlas_stir_scale = 1.0`) when the connected runtime core advertises Loop Escape
+/// `atlas_stir_scale = 0.5`) when the connected runtime core advertises Loop Escape
 /// support with `cache_invariant = true` (preserving 100% of the parent continuation's
 /// KV prefix cache across the recovery retry). Returns an empty map otherwise.
 pub(crate) fn loop_escape_core_parameters(
     capabilities: &CapabilitiesResponse,
 ) -> BTreeMap<String, f32> {
     const LOOP_ESCAPE_TOOL: f32 = 2.0;
-    const LOOP_ESCAPE_SCALE: f32 = 1.0;
+    const LOOP_ESCAPE_SCALE: f32 = 0.5;
 
     let supports_scale = capabilities.core_parameters.iter().any(|p| {
         p.name == "atlas_stir_scale"
@@ -6936,7 +6936,7 @@ mod loop_escape_stir_tests {
             param("atlas_stir_tool", 0.0, 3.0, true),
         ];
         let active = loop_escape_core_parameters(&caps);
-        assert_eq!(active.get("atlas_stir_scale"), Some(&1.0));
+        assert_eq!(active.get("atlas_stir_scale"), Some(&0.5));
         assert_eq!(active.get("atlas_stir_tool"), Some(&2.0));
     }
 }
