@@ -127,6 +127,12 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
         help="fail unified multi-TP rebuild if any shared or partitioned tensor diverges across deployments",
     )
     subparser.add_argument(
+        "--no-gpu-kv-codec", action="store_true",
+        help="omit embedded GPU KV-cache codec kernels and do not reserve their CUDA Green"
+             " Context SM partition during preparation; rebuilt cores support"
+             " --lossless-kv-compression off and cpu",
+    )
+    subparser.add_argument(
         "--reuse-weights", action="store_true",
         help="reuse the cached default version's weight hashes and layouts without rehashing live weights",
     )

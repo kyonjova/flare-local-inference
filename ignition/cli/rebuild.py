@@ -804,13 +804,15 @@ def rebuild(args) -> int:
             storage = None
             prepared = None
             succeeded = False
+            embed_gpu_kv_codec = not bool(getattr(args, "no_gpu_kv_codec", False))
             try:
                 with export_options(
                     export_cache,
                     no_weights=reuse_weights is not None,
                     reuse_weights=reuse_weights,
                     kernel_cache=configuration.directory("kernel_cache"),
-                    reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0,
+                    reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0 and embed_gpu_kv_codec,
+                    embed_gpu_kv_codec=embed_gpu_kv_codec,
                     lcm_atom_dir=lcm_atom_dir,
                     lcm_shards=lcm_shards,
                 ):
