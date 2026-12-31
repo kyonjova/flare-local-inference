@@ -1210,7 +1210,7 @@ impl RequestScheduler {
             &self.free_snapshots,
             keep_pages,
             rows,
-            self.writable_page_limit(),
+            self.writable_page_id_end(),
         )
         .is_some()
     }
