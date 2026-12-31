@@ -803,8 +803,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `[a-zA-Z0-9_-]+`, distinct across calls/choices/requests/restarts/hosts).
   General tool arguments cap at `8 MiB`. DeepSeek DSML (`deepseek-recipe` state
   machine) streams function arguments once the name completes, buffers custom
-  calls until complete, buffers `string="false"` privately and falls back to
-  JSON string on parse failure or >126-level nesting, discards parameter tags
+  calls until complete, and buffers `string="false"` privately. For a top-level
+  parameter declared directly as `type: array` or `type: object`, either DSML
+  string flag must carry a single JSON container of that type. The decoder
+  buffers the value until validated and reports a decoding error on failure
+  instead of returning a string. Other literals fall back to a JSON string on
+  parse failure or >126-level nesting. When rendering history, the DeepSeek
+  frontend decodes stringified containers matching the declaration. For arrays
+  ending in an object it also accepts a missing final `}` before `]` or a
+  missing `}]` after `}` if the result parses. This recovery applies only to
+  history, never to generated calls. Other malformed history remains unchanged.
+  DSML discards parameter tags
   closing before `string`, caps UTF-8 name+arguments at `1 MiB` (enforced on
   the crossing append without retracting streamed fragments), discards text
   after the closing calls block, and switches to verbatim structured answers
@@ -873,18 +882,18 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   Qwen/ChatML, GLM, `XML_FUNCTION_ELEMENTS`, TMLv0, ATEM, and
   `DELIMITED_ARGS_JSON` constrain required
   and named calls during generation even for non-strict tools. Non-strict
-  arguments still stream without schema validation (ATEM enforces closed
-  `<atem:parameter>` tags while leaving parameter values unconstrained). With
-  DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
-  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
-  introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
-  Lark-constrained prose may also precede a call (as well as tool-only and
-  answer-only turns), while JSON answers (`json_object` or `json_schema`)
-  remain terminal. A forced choice alone does not add a grammar for assistant
-  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
-  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
-  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, GLM, and
-  `XML_FUNCTION_ELEMENTS`,
+  arguments still stream without full schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained; the DSML
+  container checks above still apply). With DSML and `DELIMITED_ARGS_JSON`,
+  optional reasoning and whitespace may precede a forced call, but prose and EOS
+  cannot. In `"auto"` mode, prose may introduce a call without an answer
+  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
+  precede a call (as well as tool-only and answer-only turns), while JSON
+  answers (`json_object` or `json_schema`) remain terminal. A forced choice
+  alone does not add a grammar for assistant continuations, custom token stops,
+  `ignore_eos`, non-frame TMLv0 or ATEM starts (`OutputStart::Content` or
+  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
+  Lark answers on DSML, Qwen/ChatML, GLM, and `XML_FUNCTION_ELEMENTS`,
   or DSML selected tool names outside the wire identifier set (quotes, angle
   brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
   which fall back to unconstrained generation with post-completion validation.
