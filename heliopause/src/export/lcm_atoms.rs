@@ -42,7 +42,9 @@ use ring::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ExportResult as Result, invalid,
+    ExportResult as Result,
+    capture::{EvictingWriter, evict_file_range},
+    invalid,
     weight_payload::{self, PartitionSpec, WeightAllocationInput, WeightViewInput},
 };
 
@@ -377,14 +379,14 @@ pub(crate) fn store_slice_as_atom_blob(
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        let mut buffered = BufWriter::with_capacity(4 << 20, file);
+        let mut buffered = EvictingWriter::with_capacity(4 << 20, file);
         {
             let mut writer = Writer::new(&mut buffered, PAYLOAD_FORMAT)?;
             writer.add(COMPANION_TENSOR, nbytes, Source::Slice(slice.clone()))?;
             writer.finish()?;
         }
-        let file = buffered.into_inner().map_err(|err| err.into_error())?;
-        file.sync_all()?;
+        let file = buffered.finish_and_evict(true)?;
+        drop(file);
         Ok(())
     })();
     if let Err(err) = write_result {
@@ -438,7 +440,7 @@ pub(crate) fn store_pieces_as_atom_blob(
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        let mut buffered = BufWriter::with_capacity(4 << 20, file);
+        let mut buffered = EvictingWriter::with_capacity(4 << 20, file);
         let mut hasher = Sha256Context::new(&SHA256);
         let mut piece_idx = 0usize;
         let mut current_file: Option<File> = None;
@@ -451,7 +453,9 @@ pub(crate) fn store_pieces_as_atom_blob(
                     let mut filled = 0usize;
                     while filled < target.len() {
                         if piece_rem == 0 {
-                            current_file = None;
+                            if let Some(prev) = current_file.take() {
+                                let _ = evict_file_range(&prev, 0, 0);
+                            }
                             if piece_idx >= pieces.len() {
                                 return Err(invalid("payload pieces ended before declared length"));
                             }
@@ -486,12 +490,15 @@ pub(crate) fn store_pieces_as_atom_blob(
             writer.add(COMPANION_TENSOR, nbytes, Source::Reader(Box::new(reader_fn)))?;
             writer.finish()
         };
+        if let Some(prev) = current_file.take() {
+            let _ = evict_file_range(&prev, 0, 0);
+        }
         if let Some(err) = stream_error {
             return Err(err);
         }
         finish?;
-        let file = buffered.into_inner().map_err(|err| err.into_error())?;
-        file.sync_all()?;
+        let file = buffered.finish_and_evict(true)?;
+        drop(file);
         Ok(PayloadId::from_digest(hasher.finish()))
     })();
 
@@ -740,7 +747,7 @@ where
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        let mut buffered = BufWriter::with_capacity(4 << 20, file);
+        let mut buffered = EvictingWriter::with_capacity(4 << 20, file);
         let mut stream = StridedAtomStream::new(
             allocation,
             base_offset,
@@ -771,8 +778,7 @@ where
             return Err(err);
         }
         finish?;
-        let file = buffered.into_inner().map_err(|err| err.into_error())?;
-        file.sync_all()?;
+        let file = buffered.finish_and_evict(true)?;
         drop(file);
         Ok(PayloadId::from_digest(hasher.finish()))
     })();
@@ -1404,7 +1410,7 @@ fn write_packed_group(
         .write(true)
         .create_new(true)
         .open(&path)?;
-    let mut buffered = BufWriter::with_capacity(4 << 20, file);
+    let mut buffered = EvictingWriter::with_capacity(4 << 20, file);
 
     let mut placements = Vec::with_capacity(atoms.len());
     let mut cursor = 0u64;
@@ -1481,8 +1487,7 @@ fn write_packed_group(
     if atom_idx != atoms.len() || atom_offset != 0 {
         return Err(invalid("packed LCM group did not consume all planned atoms"));
     }
-    let file = buffered.into_inner().map_err(|err| err.into_error())?;
-    file.sync_all()?;
+    let file = buffered.finish_and_evict(true)?;
     drop(file);
 
     let group_id = PayloadId::from_digest(group_hasher.finish());
