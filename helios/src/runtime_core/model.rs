@@ -31,6 +31,7 @@ pub struct NativeModel {
     gpu_codecs: crate::offload::GpuCodecSleepHandle,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    stream_priority: crate::cuda::StreamPriority,
     #[cfg(feature = "server")]
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
@@ -1581,6 +1582,7 @@ impl NativeModel {
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             cluster: cluster.clone(),
             roce: roce.clone(),
+            stream_priority: options.stream_priority,
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
@@ -3626,6 +3628,7 @@ impl NativeModel {
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
+                manifest.stream_priority = self.stream_priority;
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);
@@ -4420,6 +4423,7 @@ mod tests {
             copy_gate: None,
             cluster: None,
             roce: Vec::new(),
+            stream_priority: Default::default(),
             gpu_codec_cubins: Vec::new(),
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             #[cfg(feature = "server")]
