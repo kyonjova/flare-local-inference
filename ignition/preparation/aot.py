@@ -94,6 +94,32 @@ def _b12x_forward_env():
     ))
 
 
+def _evict_written_page_cache(path_or_fd):
+    """Sync and drop a newly written compiled-artifact file from the Linux page cache.
+
+    On unified-memory hosts where the rank-0 CompilePool coordinator writes dozens of
+    multi-megabyte forward archives while ~96 GiB of model weights stay resident, leaving
+    dirty/clean artifact pages in ZONE_NORMAL fragments 2 MiB (order-9) blocks needed by
+    subsequent CUDA VMM remaps.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if os.name == "nt" or fadvise is None or dontneed is None:
+        return
+    try:
+        if isinstance(path_or_fd, int):
+            os.fdatasync(path_or_fd)
+            fadvise(path_or_fd, 0, 0, dontneed)
+        else:
+            with open(path_or_fd, "rb") as fd_file:
+                fd = fd_file.fileno()
+                os.fdatasync(fd)
+                fadvise(fd, 0, 0, dontneed)
+    except OSError:
+        # Best-effort hint: some virtual filesystems reject fdatasync or posix_fadvise.
+        pass
+
+
 def _atomic_write_file(path, writer):
     """Write a binary file via a sibling temporary file, closing it before rename or cleanup."""
     path = Path(path)
@@ -103,6 +129,8 @@ def _atomic_write_file(path, writer):
     try:
         with file:
             writer(file)
+            file.flush()
+            _evict_written_page_cache(file.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -116,6 +144,7 @@ def _save_compiled_function(artifact, path):
         temporary = Path(file.name)
     try:
         artifact.save_compiled_function(str(temporary))
+        _evict_written_page_cache(temporary)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
