@@ -6356,6 +6356,7 @@ mod tests {
             name: "steering_scale".into(),
             default_value: 0.25,
             range: None,
+            cache_invariant: false,
         }];
 
         let frontend = test_audio_frontend()
@@ -7091,6 +7092,7 @@ mod tests {
                 name: "speed".into(),
                 default_value: 1.0,
                 range: Some(CoreParameterRange { min: 0.5, max: 2.0 }),
+                cache_invariant: false,
             }],
         );
         // Restrict input_vocabulary (`~` == 126 is OOV) and add rejected token (`!` == 33),

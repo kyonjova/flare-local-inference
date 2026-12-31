@@ -68,6 +68,7 @@ pub(super) fn parse_core_parameter_declarations(
             name: parameter.name.clone(),
             default_value,
             range,
+            cache_invariant: parameter.cache_invariant,
         });
     }
     crate::model::contract::validate_core_parameter_declarations(&parsed)
@@ -1520,11 +1521,13 @@ mod tests {
                         min: Some(0.),
                         max: Some(1.),
                     }),
+                    cache_invariant: false,
                 },
                 wire::CoreParameter {
                     name: "residual_gain".into(),
                     default_value: Some(0.25),
                     range: None,
+                    cache_invariant: true,
                 },
             ],
             graphs: vec![wire::GraphContract {
@@ -1541,6 +1544,9 @@ mod tests {
         };
         let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
         assert_eq!(restored, contract);
+        let parsed = parse_core_parameter_declarations(&restored).unwrap();
+        assert!(!parsed[0].cache_invariant);
+        assert!(parsed[1].cache_invariant);
         validate_core_parameter_declarations(&restored).unwrap();
         let binding: crate::model::contract::ValueBinding = serde_json::from_value(
             serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
@@ -1564,6 +1570,7 @@ mod tests {
                     name: "gain".into(),
                     default_value: None,
                     range: None,
+                    cache_invariant: false,
                 }],
                 ..Default::default()
             },
@@ -1576,6 +1583,7 @@ mod tests {
                         min: Some(0.0),
                         max: None,
                     }),
+                    cache_invariant: false,
                 }],
                 ..Default::default()
             },
@@ -1588,6 +1596,7 @@ mod tests {
                         min: Some(0.0),
                         max: Some(1.0),
                     }),
+                    cache_invariant: false,
                 }],
                 ..Default::default()
             },
@@ -1597,6 +1606,7 @@ mod tests {
                     name: "gain".into(),
                     default_value: Some(f32::NAN),
                     range: None,
+                    cache_invariant: false,
                 }],
                 ..Default::default()
             },

@@ -35,6 +35,7 @@ message CoreParameterSpec {
   float default_value = 2;
   float min_value = 3;
   float max_value = 4;
+  bool cache_invariant = 5;
 }
 
 message CapabilitiesResponse {

@@ -10093,6 +10093,7 @@ fn enable_core_parameter(config: &mut ModelConfig) {
             min: 0.,
             max: 1.,
         }),
+        cache_invariant: false,
     }];
     for graph in &mut config.contract.graphs {
         if !matches!(
