@@ -499,6 +499,37 @@ fn export_payload_relocate(
 }
 
 #[pyfunction]
+fn export_payload_patch_views(
+    py: Python<'_>,
+    source: String,
+    destination: String,
+    publisher: String,
+    profiles: String,
+    views: std::collections::BTreeMap<String, Vec<u8>>,
+    served_model_name: Option<String>,
+) -> PyResult<()> {
+    let request: PublisherRequest = serde_json::from_str(&publisher)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let publishers = payload_publishers(&profiles)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    py.detach(|| -> Result<()> {
+        let publisher = request.publisher()?;
+        helios_core::core::conversion::patch_views(
+            &helios_core::core::conversion::PatchViewsRequest {
+                source: Path::new(&source),
+                output: Path::new(&destination),
+                publishers: &publishers,
+                key: publisher.signing_key(),
+                views: &views,
+                served_model_name: served_model_name.as_deref(),
+            },
+        )?;
+        Ok(())
+    })
+    .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
 fn export_payload_edit(
     py: Python<'_>,
     source: String,
@@ -742,6 +773,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(export_payload_relocate, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_promote, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_edit, module)?)?;
+    module.add_function(wrap_pyfunction!(export_payload_patch_views, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_convert_cache, module)?)?;
     Ok(())
 }
