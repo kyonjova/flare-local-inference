@@ -364,6 +364,7 @@ def test_create_roce_runtime_closed_ring_rsag_preconditions_and_dispatch(monkeyp
     fake_heliopause = SimpleNamespace(
         roce_devices=lambda devices=None: [("roce0", 3), ("roce1", 3)],
         roce_abi_version=flare_heliopause.roce_abi_version,
+        roce_supported_abi_versions=flare_heliopause.roce_supported_abi_versions,
         roce_blob_bytes=flare_heliopause.roce_blob_bytes,
         roce_layout=flare_heliopause.roce_layout,
     )
