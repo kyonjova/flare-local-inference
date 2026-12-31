@@ -2842,24 +2842,115 @@ fn write_allocation(
     Ok((Some(source), stored))
 }
 
-fn flush_payload(output: &mut BufWriter<File>) -> ExportResult<()> {
-    output.flush()?;
-    output.get_ref().sync_data()?;
+/// Maximum dirty/clean page-cache window retained while streaming staged weight
+/// payloads or content-addressed LCM atoms to disk during capture.
+pub(super) const WEIGHT_EVICT_WINDOW_BYTES: u64 = 64 << 20;
+
+/// Advise the Linux kernel to drop cached pages for `[offset, offset + len)` of
+/// `file` (`len == 0` drops the entire file).
+pub(super) fn evict_file_range(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        let Ok(off) = libc::off_t::try_from(offset) else {
+            return Ok(());
+        };
+        let Ok(length) = libc::off_t::try_from(len) else {
+            return Ok(());
+        };
         let status = unsafe {
-            libc::posix_fadvise(
-                output.get_ref().as_raw_fd(),
-                0,
-                0,
-                libc::POSIX_FADV_DONTNEED,
-            )
+            libc::posix_fadvise(file.as_raw_fd(), off, length, libc::POSIX_FADV_DONTNEED)
         };
         if status != 0 {
-            return Err(std::io::Error::from_raw_os_error(status).into());
+            return Err(std::io::Error::from_raw_os_error(status));
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+    Ok(())
+}
+
+/// Buffered file writer that periodically flushes, syncs data, and evicts written
+/// ranges from the OS page cache so multi-GiB export writes do not crowd out
+/// resident unified CPU/GPU memory.
+pub(super) struct EvictingWriter {
+    inner: BufWriter<File>,
+    evict_threshold: u64,
+    written: u64,
+    evicted: u64,
+    #[cfg(test)]
+    periodic_evictions: usize,
+}
+
+impl EvictingWriter {
+    pub(super) fn with_capacity(capacity: usize, file: File) -> Self {
+        Self::with_capacity_and_threshold(capacity, file, WEIGHT_EVICT_WINDOW_BYTES)
+    }
+
+    pub(super) fn with_capacity_and_threshold(
+        capacity: usize,
+        file: File,
+        evict_threshold: u64,
+    ) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(capacity, file),
+            evict_threshold: evict_threshold.max(1),
+            written: 0,
+            evicted: 0,
+            #[cfg(test)]
+            periodic_evictions: 0,
+        }
+    }
+
+    fn evict_pending(&mut self) -> std::io::Result<()> {
+        let pending = self.written.saturating_sub(self.evicted);
+        if pending == 0 {
+            return Ok(());
+        }
+        self.inner.flush()?;
+        self.inner.get_ref().sync_data()?;
+        evict_file_range(self.inner.get_ref(), self.evicted, pending)?;
+        self.evicted = self.written;
+        #[cfg(test)]
+        {
+            self.periodic_evictions += 1;
+        }
+        Ok(())
+    }
+
+    /// Flush buffered bytes, sync to disk (`sync_all` when `durable` is true,
+    /// `sync_data` otherwise), and evict the entire file from the OS page cache.
+    pub(super) fn finish_and_evict(self, durable: bool) -> std::io::Result<File> {
+        let file = self.inner.into_inner().map_err(|err| err.into_error())?;
+        if durable {
+            file.sync_all()?;
+        } else {
+            file.sync_data()?;
+        }
+        evict_file_range(&file, 0, 0)?;
+        Ok(file)
+    }
+}
+
+impl Write for EvictingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(count as u64);
+        if self.written.saturating_sub(self.evicted) >= self.evict_threshold {
+            self.evict_pending()?;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn flush_payload(output: &mut BufWriter<File>) -> ExportResult<()> {
+    output.flush()?;
+    output.get_ref().sync_data()?;
+    evict_file_range(output.get_ref(), 0, 0)?;
     Ok(())
 }
 
@@ -3125,7 +3216,7 @@ fn resolve_weight_payload(
             .transpose()?;
         let file = format!("weight-{}.bin", resolved.len());
         let path = stage.join(&file);
-        let mut writer = BufWriter::new(File::create(&path)?);
+        let mut writer = EvictingWriter::with_capacity(4 << 20, File::create(&path)?);
         let mut written = 0u64;
         let mut mapped = Vec::new();
         weight_payload::for_each_owner_block(
@@ -3152,8 +3243,8 @@ fn resolve_weight_payload(
                 Ok(())
             },
         )?;
-        writer.flush()?;
-        drop(writer);
+        let staged_file = writer.finish_and_evict(false)?;
+        drop(staged_file);
         if written == 0 {
             let _ = fs::remove_file(&path);
             resolved.push((is_weight, name, storage, Vec::new(), Vec::new(), 0));
@@ -9483,6 +9574,25 @@ extern "C" __global__ void plain_noop(int* out) {
             !plain_message.contains("snapshot_spans"),
             "unexpected snapshot_spans in plain message: {plain_message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn evicting_writer_preserves_bytes_and_triggers_periodic_evictions() -> ExportResult<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("staged-weight.bin");
+        let file = File::create(&path)?;
+        let mut writer = EvictingWriter::with_capacity_and_threshold(4096, file, 8192);
+        let payload: Vec<u8> = (0..(25_000usize)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        for chunk in payload.chunks(3000) {
+            writer.write_all(chunk)?;
+        }
+        // Chunks hit >= 8192 at 9,000 and 18,000 bytes; remaining 7,000-byte tail evicts at finish.
+        assert_eq!(writer.periodic_evictions, 2);
+        assert_eq!(writer.evicted, 18_000);
+        let finished = writer.finish_and_evict(true)?;
+        drop(finished);
+        assert_eq!(fs::read(&path)?, payload);
         Ok(())
     }
 }
