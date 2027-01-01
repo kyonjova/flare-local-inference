@@ -2846,6 +2846,18 @@ fn write_allocation(
 /// payloads or content-addressed LCM atoms to disk during capture.
 pub(super) const WEIGHT_EVICT_WINDOW_BYTES: u64 = 64 << 20;
 
+/// OS page size used to keep periodic `POSIX_FADV_DONTNEED` windows page-aligned.
+fn host_page_size() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 {
+            return size as u64;
+        }
+    }
+    4096
+}
+
 /// Advise the Linux kernel to drop cached pages for `[offset, offset + len)` of
 /// `file` (`len == 0` drops the entire file).
 pub(super) fn evict_file_range(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
@@ -2861,7 +2873,12 @@ pub(super) fn evict_file_range(file: &File, offset: u64, len: u64) -> std::io::R
         let status = unsafe {
             libc::posix_fadvise(file.as_raw_fd(), off, length, libc::POSIX_FADV_DONTNEED)
         };
-        if status != 0 {
+        if status != 0
+            && !matches!(
+                status,
+                libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::ESPIPE
+            )
+        {
             return Err(std::io::Error::from_raw_os_error(status));
         }
     }
@@ -2922,14 +2939,16 @@ impl EvictingWriter {
     }
 
     fn evict_pending(&mut self) -> std::io::Result<()> {
-        let pending = self.written.saturating_sub(self.evicted);
+        let align = host_page_size().min(self.evict_threshold).max(1);
+        let aligned_end = (self.written / align) * align;
+        let pending = aligned_end.saturating_sub(self.evicted);
         if pending == 0 {
             return Ok(());
         }
         self.inner.flush()?;
         self.inner.get_ref().sync_data()?;
         evict_file_range(self.inner.get_ref(), self.evicted, pending)?;
-        self.evicted = self.written;
+        self.evicted = aligned_end;
         #[cfg(test)]
         {
             self.periodic_evictions += 1;
@@ -9605,14 +9624,17 @@ extern "C" __global__ void plain_noop(int* out) {
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().join("staged-weight.bin");
         let file = File::create(&path)?;
-        let mut writer = EvictingWriter::with_capacity_and_threshold(4096, file, 8192);
-        let payload: Vec<u8> = (0..(25_000usize)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-        for chunk in payload.chunks(3000) {
+        let page = host_page_size() as usize;
+        let threshold = (page * 2) as u64;
+        let mut writer = EvictingWriter::with_capacity_and_threshold(page, file, threshold);
+        let chunk_len = page + 123;
+        let payload: Vec<u8> = (0..(page * 5 + 777)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        for chunk in payload.chunks(chunk_len) {
             writer.write_all(chunk)?;
         }
-        // Chunks hit >= 8192 at 9,000 and 18,000 bytes; remaining 7,000-byte tail evicts at finish.
-        assert_eq!(writer.periodic_evictions, 2);
-        assert_eq!(writer.evicted, 18_000);
+        assert!(writer.periodic_evictions >= 2);
+        assert_eq!(writer.evicted % (page as u64), 0);
+        assert!(writer.evicted >= threshold);
         let finished = writer.finish_and_evict(true)?;
         drop(finished);
         assert_eq!(fs::read(&path)?, payload);

@@ -3270,7 +3270,7 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
                 }
             };
             let mut fat_name = format!("fat-cubin-sm{sm_arch}-{fat_counter}");
-            while modules.contains_key(&fat_name) {
+            while modules.contains_key(&fat_name) || remap.contains_key(&fat_name) {
                 fat_counter += 1;
                 fat_name = format!("fat-cubin-sm{sm_arch}-{fat_counter}");
             }
