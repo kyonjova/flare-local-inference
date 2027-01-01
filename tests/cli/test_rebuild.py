@@ -770,3 +770,169 @@ def test_rebuild_allows_non_repo_local_model_identity_when_repo_id_omitted(tmp_p
     )
     with pytest.raises(RuntimeError, match="reached GPU selection"):
         run_rebuild(args)
+
+
+def test_rebuild_no_gpu_kv_codec_cli_manifest_and_export_options(tmp_path, monkeypatch, capsys):
+    from contextlib import contextmanager
+
+    from ignition.cli import rebuild as rebuild_mod
+    from ignition.preparation import core_snapshot
+
+    recipe = _fixture_recipe()
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["rebuild", "--help"], recipes=(recipe,))
+    assert exc.value.code == 0
+    assert "--no-gpu-kv-codec" in capsys.readouterr().out
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+
+    recorded_manifests: list[dict] = []
+
+    class _NoCodecImporter(_StubImporter):
+        def __init__(self):
+            super().__init__(
+                preparation={
+                    "version": 1,
+                    "recipe": "fixture_rebuild",
+                    "checkpoint_repository": "example/Fixture-Rebuild",
+                    "checkpoint_revision": "0123456789abcdef0123456789abcdef01234567",
+                    "parameters": [{"key": "max_concurrency", "scope": "deployment", "value": 4}],
+                }
+            )
+            self.architecture = (12, 1)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def validate_preparation_compatibility(self, manifest, *_a, **_k):
+            recorded_manifests.append(manifest)
+            return None
+
+    fake_gpu = planning.Gpu(0, "NVIDIA GB10", "GPU-0", 120 * GIB, 110 * GIB, (12, 1), integrated=True)
+    fake_host = Host(gpus=(fake_gpu,), restriction=None)
+    fake_plan = planning.plan(
+        recipe,
+        recipe.checkpoints[0],
+        (fake_gpu,),
+        selected=(0,),
+        parameters=recipe.parameters,
+        reserve_bytes=4 * GIB,
+    )
+
+    recorded: list[tuple[bool, bool]] = []
+    sentinel = RuntimeError("stop inside export_options")
+
+    @contextmanager
+    def _spy_export_options(*_a, reserve_kv_codec_sms=False, embed_gpu_kv_codec=True, **_k):
+        recorded.append((bool(reserve_kv_codec_sms), bool(embed_gpu_kv_codec)))
+        raise sentinel
+        yield  # pragma: no cover
+
+    class _DummySignals:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(rebuild_mod.PreparedWeightImporter, "open", classmethod(lambda cls, *a, **k: _NoCodecImporter()))
+    monkeypatch.setattr(rebuild_mod, "_rebuild_publisher", lambda *_a, **_k: SimpleNamespace(development=False))
+    monkeypatch.setattr(rebuild_mod, "resolve_rebuild_model", lambda imp, **_k: resolve_rebuild_model(imp, recipes=(recipe,)))
+    monkeypatch.setattr(rebuild_mod.Host, "discover", classmethod(lambda cls: fake_host))
+    monkeypatch.setattr(rebuild_mod, "select_rebuild_gpus", lambda *_a, **_k: "0")
+    monkeypatch.setattr(rebuild_mod, "derive", lambda *_a, **_k: fake_plan)
+    monkeypatch.setattr(rebuild_mod.environment, "apply", lambda *_a, **_k: None)
+    monkeypatch.setattr(core_snapshot, "export_options", _spy_export_options)
+    import flare_heliopause
+
+    monkeypatch.setattr(flare_heliopause, "CliSignals", _DummySignals)
+
+    for no_codec in (False, True):
+        args = SimpleNamespace(
+            core="dummy",
+            config=cfg_path,
+            output=tmp_path / f"out-{no_codec}",
+            form="directory",
+            deployment=None,
+            tensor_parallel=None,
+            publisher_keys=[],
+            development_publisher=None,
+            repo_id=None,
+            official_source=None,
+            gpus="0",
+            tuning_gpus=None,
+            verbose=False,
+            no_gpu_kv_codec=no_codec,
+            _explicit_flags={},
+        )
+        with pytest.raises(RuntimeError, match="stop inside export_options"):
+            run_rebuild(args)
+
+    assert recorded == [(True, True), (False, False)]
+    assert len(recorded_manifests) == 2
+    assert "--no-gpu-kv-codec" not in recorded_manifests[0]["reproduction_args"]
+    assert "--no-gpu-kv-codec" in recorded_manifests[1]["reproduction_args"]
+
+
+def test_rebuild_unified_forwards_no_gpu_kv_codec_to_children(tmp_path, monkeypatch):
+    from ignition.cli import rebuild as rebuild_mod
+
+    recipe = _fixture_recipe()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+
+    class _UnifiedImporter(_StubImporter):
+        def __init__(self, tp: int):
+            super().__init__(
+                preparation={
+                    "version": 1,
+                    "recipe": "fixture_rebuild",
+                    "checkpoint_repository": "example/Fixture-Rebuild",
+                    "checkpoint_revision": "0123456789abcdef0123456789abcdef01234567",
+                    "parameters": [{"key": "max_concurrency", "scope": "deployment", "value": 4}],
+                }
+            )
+            self.tensor_parallel = tp
+            self.architecture = (12, 1)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+    gpus = tuple(
+        planning.Gpu(idx, "NVIDIA GB10", f"GPU-{idx}", 120 * GIB, 110 * GIB, (12, 1), integrated=True)
+        for idx in range(4)
+    )
+    fake_host = Host(gpus=gpus, restriction=None)
+    launched_cmds: list[list[str]] = []
+
+    def _fake_runner(cmd, **_k):
+        launched_cmds.append(list(cmd))
+
+    monkeypatch.setattr(
+        rebuild_mod.PreparedWeightImporter,
+        "open",
+        classmethod(lambda cls, *a, tensor_parallel=1, **k: _UnifiedImporter(tensor_parallel)),
+    )
+    monkeypatch.setattr(rebuild_mod, "_rebuild_publisher", lambda *_a, **_k: SimpleNamespace(development=False))
+    monkeypatch.setattr(rebuild_mod, "resolve_rebuild_model", lambda imp, **_k: resolve_rebuild_model(imp, recipes=(recipe,)))
+    monkeypatch.setattr(rebuild_mod.Host, "discover", classmethod(lambda cls: fake_host))
+    monkeypatch.setattr(
+        rebuild_mod,
+        "_assemble_and_install_unified",
+        lambda *_a, **_k: (None, SimpleNamespace(entry_path=tmp_path / "installed")),
+    )
+
+    argv = ["rebuild", "dummy", "--config", str(cfg_path), "--tp", "3,4", "--no-gpu-kv-codec"]
+    parsed = parse_args(argv, recipes=(recipe,))
+    assert parsed.no_gpu_kv_codec is True
+    assert rebuild_mod._rebuild_unified(parsed, (3, 4), runner=_fake_runner) == 0
+    assert len(launched_cmds) == 2
+    for cmd in launched_cmds:
+        assert "--no-gpu-kv-codec" in cmd

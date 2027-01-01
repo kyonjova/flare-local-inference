@@ -773,7 +773,8 @@ def rebuild(args) -> int:
                     stage.update(" · ".join(parts))
                 local_gpus = plan.gpus
 
-            manifest = from_plan(model, plan)
+            embed_gpu_kv_codec = not bool(getattr(args, "no_gpu_kv_codec", False))
+            manifest = from_plan(model, plan, embed_gpu_kv_codec=embed_gpu_kv_codec)
             try:
                 importer.validate_preparation_compatibility(
                     manifest,
@@ -810,7 +811,8 @@ def rebuild(args) -> int:
                     no_weights=reuse_weights is not None,
                     reuse_weights=reuse_weights,
                     kernel_cache=configuration.directory("kernel_cache"),
-                    reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0,
+                    reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0 and embed_gpu_kv_codec,
+                    embed_gpu_kv_codec=embed_gpu_kv_codec,
                     lcm_atom_dir=lcm_atom_dir,
                     lcm_shards=lcm_shards,
                 ):
