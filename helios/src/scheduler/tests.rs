@@ -10437,4 +10437,21 @@ fn cache_invariant_core_parameters_preserve_prefix_cache_while_isolated_paramete
     assert_eq!(plan_guardrail.core_parameters["atlas_stir_scale"], 1.0);
     // Changing a non-cache-invariant parameter (steering_scale) still isolates the KV prefix key.
     assert_ne!(plan_base.history().key_at(64), plan_unsteered.history().key_at(64));
+
+    // Once the prefix is ready in cache, has_ready_full_prefix must match for both base
+    // and non-zero cache_invariant overrides, while rejecting a different steering_scale.
+    let key = plan_base.history().key_at(64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&req_spec, &plan_base, Some(&inbound)));
+    let _admitted = s.admit_planned(req_spec, plan_base, Some(inbound)).unwrap();
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+    assert!(s.has_ready_full_prefix(&prompt, &[], &base_params, None));
+    assert!(s.has_ready_full_prefix(&prompt, &[], &guardrail_params, None));
+    assert!(!s.has_ready_full_prefix(&prompt, &[], &unsteered_params, None));
 }

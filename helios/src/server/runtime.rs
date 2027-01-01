@@ -3158,12 +3158,15 @@ impl ModelRuntime {
             return false;
         }
         let cache_salt = prompt.effective_cache_salt();
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                prompt.core_parameters[parameter.name.as_str()],
-            )
-        });
+        let parameter_values = parameters
+            .iter()
+            .filter(|parameter| !parameter.cache_invariant)
+            .map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    prompt.core_parameters[parameter.name.as_str()],
+                )
+            });
         let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
             self.config.identity,
             parameter_values,
