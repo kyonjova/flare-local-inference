@@ -628,6 +628,17 @@ fn required_parent_prefix_len(
     parent.prefix_boundary_tokens
 }
 
+fn strip_cache_invariant_core_parameters(
+    contract: &crate::model::PreparedContract,
+    params: &crate::model::CoreParameters,
+) -> crate::model::CoreParameters {
+    params
+        .iter()
+        .filter(|(name, _)| !contract.core_parameter(name).is_some_and(|spec| spec.cache_invariant))
+        .map(|(name, value)| (name.clone(), *value))
+        .collect()
+}
+
 fn validate_inherited_header(
     contract: &crate::model::PreparedContract,
     parent: &super::continuations::ContinuationRecord,
@@ -654,6 +665,10 @@ fn validate_inherited_header(
         }
     }
     let mut effective_core_params = parent.core_parameters.clone();
+    // Cache-invariant overrides are per-turn post-KV controls and must never
+    // latch across child continuations when omitted on subsequent turns.
+    effective_core_params
+        .retain(|name, _| !contract.core_parameter(name).is_some_and(|spec| spec.cache_invariant));
     if !req_core_params.is_empty() {
         let converted = convert_core_parameters(req_core_params);
         let parent_resolved = contract
@@ -1041,6 +1056,8 @@ impl ContinuationService for ContinuationsGrpc {
             };
 
         let continuation_id = next_continuation_id(&self.state);
+        let stored_core_parameters =
+            strip_cache_invariant_core_parameters(&model.config().contract, &core_parameters);
         let saved = self
             .state
             .continuations
@@ -1049,7 +1066,7 @@ impl ContinuationService for ContinuationsGrpc {
                 parent_continuation_id: None,
                 messages,
                 tools,
-                core_parameters,
+                core_parameters: stored_core_parameters,
                 cache_salt,
                 template_options,
                 consumed_tokens,
@@ -1388,6 +1405,8 @@ impl ContinuationService for ContinuationsGrpc {
         let parent_id = (!header.parent_continuation_id.is_empty())
             .then_some(header.parent_continuation_id);
         let consumed_tokens = last_prompt_tokens.len() as u64;
+        let stored_core_parameters =
+            strip_cache_invariant_core_parameters(&model.config().contract, &core_parameters);
         let saved = self
             .state
             .continuations
@@ -1396,7 +1415,7 @@ impl ContinuationService for ContinuationsGrpc {
                 parent_continuation_id: parent_id,
                 messages: final_messages,
                 tools,
-                core_parameters,
+                core_parameters: stored_core_parameters,
                 cache_salt,
                 template_options,
                 consumed_tokens,
@@ -2656,12 +2675,16 @@ async fn run_session_turn(
                 let continuation_id = next_continuation_id(&state);
                 let parent_id = (!start.parent_continuation_id.is_empty())
                     .then_some(start.parent_continuation_id);
+                let stored_core_parameters = strip_cache_invariant_core_parameters(
+                    &model.config().contract,
+                    &core_parameters,
+                );
                 let saved = match state.continuations.put(NewContinuation {
                     continuation_id,
                     parent_continuation_id: parent_id,
                     messages,
                     tools: stored_tools,
-                    core_parameters,
+                    core_parameters: stored_core_parameters,
                     cache_salt,
                     template_options: effort_template,
                     consumed_tokens: final_prompt_tokens as u64 + u64::from(generated_tokens),
@@ -3333,5 +3356,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unk_err.0, "invalid_argument");
+
+        // 5. Cache-invariant overrides are per-turn and must NOT latch onto subsequent turns
+        //    even if a parent continuation record held non-zero cache_invariant values.
+        let stored = strip_cache_invariant_core_parameters(&contract, &merged);
+        assert_eq!(stored.get("steering_scale"), Some(&1.0));
+        assert!(!stored.contains_key("atlas_stir_tool"));
+        assert!(!stored.contains_key("atlas_stir_scale"));
+
+        let mut sticky_parent = parent.clone();
+        sticky_parent.core_parameters = merged;
+        let (_, next_turn, _) = validate_inherited_header(
+            &contract,
+            &sticky_parent,
+            Vec::new(),
+            std::collections::HashMap::new(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(next_turn.get("steering_scale"), Some(&1.0));
+        assert!(!next_turn.contains_key("atlas_stir_tool"));
+        assert!(!next_turn.contains_key("atlas_stir_scale"));
     }
 }
