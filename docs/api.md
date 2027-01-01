@@ -1272,9 +1272,9 @@ supported.
   permitting reasoning and tool calls (conversational JSON forwards
   `json_schema`, an OpenAI `response_format` JSON-schema mapping for object
   schemas, or `response_format = "json_object"` natively when a Jinja template
-  renders it—or `response_format = "json_object"` on native DeepSeek
-  encoders—and otherwise injects schema + JSON-only instruction into the system
-  prompt). Schema nodes may be booleans or objects whose keys belong to the
+  renders it—or `json_schema` / `response_format = "json_object"` on native
+  DeepSeek encoders—and otherwise injects schema + JSON-only instruction into
+  the system prompt). Schema nodes may be booleans or objects whose keys belong to the
   closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
   same-document `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, and
   `<= 8,192` nodes (HTTP 400 on violation). Accepted object keywords are:
@@ -1325,9 +1325,10 @@ supported.
   Named levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) map
   per encoder: Qwen `low/medium/xhigh`, GLM/Kimi `low/high/max` (Kimi K3 ignores
   thinking-off, default `max`), TMLv0 `medium=0.7` on Chat vs `high=0.9` on
-  Responses `medium`, DeepSeek V4/V4.1 `low/high/xhigh/max` (default thinking
-  on, high; V4.1 also accepts integer `1..100` via `reasoning_effort` or
-  `chat_template_kwargs` with `low=50`, `high/xhigh=75`, `max=100`; both reject
+  Responses `medium`, DeepSeek V4 `low/high/xhigh/max`, DeepSeek V4.1
+  `low/high/max` (default thinking on, high; protocol advisory `xhigh` resolves
+  to `max` = `100`; V4.1 also accepts integer `1..100` via `reasoning_effort` or
+  `chat_template_kwargs` with `low=50`, `high=75`, `max=100`; both reject
   `drop_thinking`, continuation, `add_generation_prompt=false`). Chat assistant
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level

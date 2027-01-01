@@ -215,7 +215,6 @@ fn numeric_aliases_preserve_complete_named_prompts_and_tokens() {
         for (name, score, effort) in [
             ("low", 50, ReasoningEffort::Low),
             ("high", 75, ReasoningEffort::High),
-            ("xhigh", 75, ReasoningEffort::Xhigh),
             ("max", 100, ReasoningEffort::Max),
         ] {
             let named = frontend.render_chat(&messages,
@@ -230,6 +229,8 @@ fn numeric_aliases_preserve_complete_named_prompts_and_tokens() {
                 assert!(numeric.text.ends_with("</think>"));
             }
         }
+        assert!(frontend.render_chat(&messages,
+            json!({"enable_thinking":thinking,"reasoning_effort":"xhigh"}).as_object().unwrap()).is_err());
     }
 }
 

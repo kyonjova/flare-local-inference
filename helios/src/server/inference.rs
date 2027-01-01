@@ -147,6 +147,7 @@ pub enum Effort {
     /// Between low and high. Prompt formats without a distinct medium level render high effort.
     Medium,
     High,
+    Xhigh,
     Max,
 }
 
@@ -182,6 +183,7 @@ pub struct Options {
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,
+    pub explicit_text_format: bool,
     pub ignore_eos: bool,
     /// True on Responses `compaction_trigger` passes: preserves request controls
     /// during prompt rendering and validation while generating an unconstrained summary.
