@@ -1893,6 +1893,7 @@ mod tests {
             let mut parser = OutputPipeline::new(OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: crate::output::tagged::OutputStart::Reasoning,

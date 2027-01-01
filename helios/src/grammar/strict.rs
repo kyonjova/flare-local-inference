@@ -5208,6 +5208,7 @@ mod tests {
             let mut out_cfg = OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -5331,6 +5332,7 @@ mod tests {
         let mut glm_cfg = OutputConfig {
             syntax: glm_syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -5478,6 +5480,7 @@ mod tests {
         let out_cfg = OutputConfig {
             syntax,
             control_tokens: controls.clone(),
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::RecipientHeader,
@@ -6423,6 +6426,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -6551,6 +6555,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -6626,6 +6631,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -6687,6 +6693,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -6761,6 +6768,7 @@ mod tests {
         OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: if reasoning {
@@ -7003,6 +7011,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -7153,6 +7162,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -7322,6 +7332,7 @@ mod tests {
             let mut cfg = OutputConfig {
                 syntax: syn,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -7415,6 +7426,7 @@ mod tests {
         let mut cfg = OutputConfig {
             syntax: syn,
             control_tokens: controls.clone(),
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::RecipientHeader,
@@ -7501,6 +7513,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -7665,6 +7678,7 @@ mod tests {
         let mut out_cfg = OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -7906,6 +7920,7 @@ mod tests {
             let config = OutputConfig {
                 syntax,
                 control_tokens: controls.clone(),
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: case.start,
@@ -8006,6 +8021,7 @@ mod tests {
         let config = OutputConfig {
             syntax,
             control_tokens: controls,
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -8413,6 +8429,7 @@ eof_line: \"*** End of File\" LF
             let mut out_cfg = OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -8566,6 +8583,7 @@ eof_line: \"*** End of File\" LF
             let mut out_cfg = OutputConfig {
                 syntax,
                 control_tokens: vec![(dsml_id, "｜DSML｜".into())],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -8701,6 +8719,7 @@ eof_line: \"*** End of File\" LF
             let mut out_cfg = OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -8813,6 +8832,7 @@ eof_line: \"*** End of File\" LF
             let out_cfg = OutputConfig {
                 syntax,
                 control_tokens: controls,
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::RecipientHeader,
@@ -8886,6 +8906,7 @@ eof_line: \"*** End of File\" LF
             let out_cfg = OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: TaggedConfig {
                     structured: false,
                     start: OutputStart::Content,
@@ -8988,6 +9009,7 @@ eof_line: \"*** End of File\" LF
         let qwen_cfg = OutputConfig {
             syntax: qwen_syntax,
             control_tokens: vec![(think_close, "</think>".into())],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Reasoning,
@@ -9072,6 +9094,7 @@ eof_line: \"*** End of File\" LF
         let glm_cfg = OutputConfig {
             syntax: glm_syntax,
             control_tokens: vec![(think_close, "</think>".into())],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Reasoning,
@@ -9800,6 +9823,7 @@ SOURCE: /[\s\S]+/
         let out_cfg = OutputConfig {
             syntax: syntax_cfg,
             control_tokens: vec![(dsml_id, "｜DSML｜".into())],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -9846,6 +9870,7 @@ SOURCE: /[\s\S]+/
         let out_cfg = OutputConfig {
             syntax: syntax_cfg,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -9891,6 +9916,7 @@ SOURCE: /[\s\S]+/
         let out_cfg = OutputConfig {
             syntax: syntax_cfg,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start: OutputStart::Content,
@@ -11389,6 +11415,7 @@ SOURCE: /[\s\S]+/
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
             control_tokens: controls.to_vec(),
+            allow_undeclared_tools: false,
             content: TaggedConfig {
                 structured: false,
                 start,
@@ -12089,6 +12116,7 @@ SOURCE: /[\s\S]+/
                     ],
                 },
                 structured_allows_tools: false,
+                allow_undeclared_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let auto_plan = ToolGrammarPlan {
