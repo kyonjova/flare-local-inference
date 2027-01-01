@@ -1467,7 +1467,11 @@ def _compile_forward(
         torch.set_grad_enabled(previous_grad_enabled)
         torch.set_num_threads(previous_num_threads)
         _evict_inductor_caches(cache_snapshot)
-        host_memory.release_unused(generation=0)
+        # An in-process TorchInductor compile promotes temporary FX/SymPy cycles through
+        # automatic young collections into generation 2; reclaim generation 2 + glibc arenas
+        # after each forward unless the swap-thrash guard is active, in which case stay on
+        # generation 1 so cold swapped heap is not faulted back into RAM.
+        host_memory.release_unused(generation=1 if host_memory._swap_thrash_guarded() else 2)
         if compile_failed:
             try:
                 torch.cuda.empty_cache()

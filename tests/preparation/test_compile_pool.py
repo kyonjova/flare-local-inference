@@ -2920,7 +2920,9 @@ def test_compile_forward_in_process_cleanup_and_subprocess_isolation(monkeypatch
             sys.modules.pop(sub_mod.__name__, None)
 
         # 2. In-process success path: restores state, drops refs, evicts new Inductor/Triton entries
-        #    while preserving pre-existing ones, calls release_unused(generation=0) and empty_cache().
+        #    while preserving pre-existing ones, calls release_unused(generation=2) when unguarded
+        #    (and generation=1 under the swap-thrash guard), and calls empty_cache().
+        monkeypatch.setattr(host_memory, "_swap_thrash_guarded", lambda: False)
         holder = {}
         inside_state = []
         added_mod = types.ModuleType("_flare_test_inproc_inductor_mod")
@@ -2956,7 +2958,7 @@ def test_compile_forward_in_process_cleanup_and_subprocess_isolation(monkeypatch
         assert torch.is_grad_enabled() is initial_grad
         assert holder["loaded"]() is None
         assert holder["artifact"]() is None
-        assert release_calls == [0]
+        assert release_calls == [2]
         assert len(empty_cache_calls) == 1
         assert added_triton_key not in CompiledTritonKernels._cache
         assert added_mod not in PyCodeCache.modules
@@ -2968,6 +2970,19 @@ def test_compile_forward_in_process_cleanup_and_subprocess_isolation(monkeypatch
         assert PyCodeCache.modules_no_attr.get(pre_path) is pre_mod
         assert pre_path in PyCodeCache.linemaps
         assert sys.modules.get(pre_mod.__name__) is pre_mod
+
+        # 2b. Under the swap-thrash guard, in-process retirement drops to generation 1 so
+        #     cold swapped generation-2 heap is not faulted back into RAM.
+        release_calls.clear()
+        empty_cache_calls.clear()
+        monkeypatch.setattr(host_memory, "_swap_thrash_guarded", lambda: True)
+        compile_pool._compile_forward(
+            b"payload", "cuda:0", {"compile_threads": 1}, str(tmp_path / "guarded.bin"),
+            target_threads, target_grad, in_process=True,
+        )
+        assert release_calls == [1]
+        assert len(empty_cache_calls) == 1
+        monkeypatch.setattr(host_memory, "_swap_thrash_guarded", lambda: False)
 
         # 3. In-process exception path: restores state, drops refs, evicts added caches, and a
         #    sticky CUDA error inside empty_cache() must not mask the original compilation error.
@@ -3000,7 +3015,7 @@ def test_compile_forward_in_process_cleanup_and_subprocess_isolation(monkeypatch
         assert torch.get_num_threads() == initial_threads
         assert torch.is_grad_enabled() is initial_grad
         assert holder["loaded"]() is None
-        assert release_calls == [0]
+        assert release_calls == [2]
         assert len(empty_cache_calls) == 1
         assert err_triton_key not in CompiledTritonKernels._cache
         assert err_mod not in PyCodeCache.modules
