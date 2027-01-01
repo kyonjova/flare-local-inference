@@ -17,6 +17,7 @@ use std::{
     io::{BufReader, BufWriter, Write},
     path::Path,
     path::PathBuf,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -891,6 +892,7 @@ fn publish_payload_with_fd_limits(
             helios_core::core::PayloadId,
             payload_export::PayloadSource,
         > = BTreeMap::new();
+        let cubin_linker = super::cubin::NvJitLinkBackend::load();
         let mut rank_plans = Vec::with_capacity(ranks.len());
         for (position, rank) in ranks.iter().enumerate() {
             assembly.detail(format!("rank {position}"));
@@ -904,9 +906,12 @@ fn publish_payload_with_fd_limits(
                 cache_root.as_ref(),
                 &mut leases,
                 &mut atom_sources,
+                cubin_linker.as_ref(),
             )?);
             assembly.advance(1);
         }
+        drop(cubin_linker);
+        super::capture::trim_host_allocator();
         // When multiple ranks reference the same PayloadId under the same shared
         // relative path, keep the canonical path on the first occurrence and give
         // later occurrences unique placeholders so preflight passes while
@@ -2248,11 +2253,12 @@ fn rank_plan(
         cache,
         leases,
         &mut atom_sources,
+        None::<&super::cubin::NvJitLinkBackend>,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rank_plan_with_atoms(
+fn rank_plan_with_atoms<L: super::cubin::CubinLinker>(
     rank: &RankOutput,
     rank_index: u32,
     tensor_parallel: u32,
@@ -2265,6 +2271,7 @@ fn rank_plan_with_atoms(
         helios_core::core::PayloadId,
         helios_core::core::export::PayloadSource,
     >,
+    cubin_linker: Option<&L>,
 ) -> Result<helios_core::core::export::PublishRank> {
     use helios_core::core::{export as payload_export, schema::wire as pwire};
     let bundle = &rank.index.ranks[0];
@@ -2556,57 +2563,15 @@ fn rank_plan_with_atoms(
         }
     }
 
-    let mut resources = Vec::new();
-    let mut modules = Vec::new();
-    for (index, module) in bundle.modules.iter().enumerate() {
-        let span = bundle
-            .resources
-            .get(&module.file)
-            .ok_or_else(|| invalid("module names an absent resource"))?;
-        let path = materialize_span(
+    let (mut resources, mut modules, functions, _consolidation) =
+        assemble_rank_modules_with_linker(
+            bundle,
             &rank.payload,
-            span,
+            rank_index,
             staging,
-            &format!("rank{rank_index}-cubin-{index}.plain"),
+            &mut state,
+            cubin_linker,
         )?;
-        resources.push(payload_export::PublishResource {
-            kind: pwire::ExecutableKind::Cubin,
-            path,
-            nbytes: span.nbytes,
-        });
-        let mut globals = Vec::new();
-        for (global_index, global) in module.globals.iter().enumerate() {
-            let span = bundle
-                .resources
-                .get(&global.file)
-                .ok_or_else(|| invalid("module global names an absent resource"))?;
-            let (offset, nbytes) = state.append(&rank.payload, span)?;
-            if nbytes != global.nbytes {
-                return Err(invalid(
-                    "module global length differs from its stored bytes",
-                ));
-            }
-            let _ = global_index;
-            globals.push(pwire::ModuleGlobal {
-                symbol: global.symbol.clone(),
-                nbytes: global.nbytes,
-                contents: Some(pwire::PayloadUse {
-                    slice: Some(pwire::PayloadSlice {
-                        payload_id: Vec::new(),
-                        offset,
-                        nbytes,
-                    }),
-                    role: pwire::PayloadRole::InitialState as i32,
-                }),
-                relocations: global.relocations.clone(),
-            });
-        }
-        modules.push(pwire::Module {
-            name: module.name.clone(),
-            cubin: index as u32,
-            globals,
-        });
-    }
     let mut graphs = Vec::new();
     let cubin_count = resources.len() as u32;
     for (index, graph) in bundle.graphs.iter().enumerate() {
@@ -2693,16 +2658,6 @@ fn rank_plan_with_atoms(
         )?),
         None => None,
     };
-    let functions = bundle
-        .functions
-        .iter()
-        .map(|function| pwire::Function {
-            module: function.module.clone(),
-            symbol: function.symbol.clone(),
-            parameter_sizes: function.parameter_sizes.clone(),
-            attributes: function.attributes.clone(),
-        })
-        .collect();
     let extent_atom_dir = rank
         .weight_payload
         .as_ref()
@@ -2935,6 +2890,221 @@ fn materialize_payload_spans(
         }
     }
     materialize_pieces(&pieces, total, staging, name)
+}
+
+fn read_span_bytes(payload: &[FilePart], span: &wire::Span) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+
+    let pieces = locate(payload, span)?;
+    let capacity = usize::try_from(span.nbytes)
+        .map_err(|_| invalid("span length exceeds addressable memory"))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    for piece in &pieces {
+        let mut source = File::open(&piece.path)?;
+        source.seek(std::io::SeekFrom::Start(piece.offset))?;
+        let chunk = usize::try_from(piece.nbytes)
+            .map_err(|_| invalid("piece length exceeds addressable memory"))?;
+        let start = bytes.len();
+        bytes.resize(start + chunk, 0);
+        source.read_exact(&mut bytes[start..])?;
+    }
+    Ok(bytes)
+}
+
+fn append_module_globals(
+    module: &wire::Module,
+    bundle: &wire::BundleIndex,
+    payload: &[FilePart],
+    state: &mut StateFile,
+) -> Result<Vec<helios_core::core::schema::wire::ModuleGlobal>> {
+    use helios_core::core::schema::wire as pwire;
+
+    let mut globals = Vec::with_capacity(module.globals.len());
+    for global in &module.globals {
+        let span = bundle
+            .resources
+            .get(&global.file)
+            .ok_or_else(|| invalid("module global names an absent resource"))?;
+        let (offset, nbytes) = state.append(payload, span)?;
+        if nbytes != global.nbytes {
+            return Err(invalid(
+                "module global length differs from its stored bytes",
+            ));
+        }
+        globals.push(pwire::ModuleGlobal {
+            symbol: global.symbol.clone(),
+            nbytes: global.nbytes,
+            contents: Some(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: Vec::new(),
+                    offset,
+                    nbytes,
+                }),
+                role: pwire::PayloadRole::InitialState as i32,
+            }),
+            relocations: global.relocations.clone(),
+        });
+    }
+    Ok(globals)
+}
+
+fn assemble_rank_modules_with_linker<L: super::cubin::CubinLinker>(
+    bundle: &wire::BundleIndex,
+    payload: &[FilePart],
+    rank_index: u32,
+    staging: &Path,
+    state: &mut StateFile,
+    cubin_linker: Option<&L>,
+) -> Result<(
+    Vec<helios_core::core::export::PublishResource>,
+    Vec<helios_core::core::schema::wire::Module>,
+    Vec<helios_core::core::schema::wire::Function>,
+    super::cubin::ConsolidationStats,
+)> {
+    use helios_core::core::{export as payload_export, schema::wire as pwire};
+
+    let discovered_stateless: Vec<String> = bundle
+        .modules
+        .iter()
+        .filter(|module| module.globals.is_empty())
+        .map(|module| module.name.clone())
+        .collect();
+
+    if let Some(linker) = cubin_linker
+        && discovered_stateless.len() >= 2
+    {
+        let mut stateless_images: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for module in &bundle.modules {
+            if !module.globals.is_empty() {
+                continue;
+            }
+            let span = bundle
+                .resources
+                .get(&module.file)
+                .ok_or_else(|| invalid("module names an absent resource"))?;
+            let bytes = read_span_bytes(payload, span)?;
+            stateless_images.insert(module.name.clone(), Arc::from(bytes));
+        }
+        let mut wire_functions = bundle.functions.clone();
+        let stats = super::cubin::consolidate_stateless_modules(
+            &discovered_stateless,
+            &mut stateless_images,
+            &mut [],
+            &bundle.graphs,
+            &mut wire_functions,
+            linker,
+        );
+        let mut resources = Vec::new();
+        let mut modules = Vec::new();
+        for module in &bundle.modules {
+            if !module.globals.is_empty() {
+                let cubin_index = resources.len();
+                let span = bundle
+                    .resources
+                    .get(&module.file)
+                    .ok_or_else(|| invalid("module names an absent resource"))?;
+                let path = materialize_span(
+                    payload,
+                    span,
+                    staging,
+                    &format!("rank{rank_index}-cubin-{cubin_index}.plain"),
+                )?;
+                resources.push(payload_export::PublishResource {
+                    kind: pwire::ExecutableKind::Cubin,
+                    path,
+                    nbytes: span.nbytes,
+                });
+                let globals = append_module_globals(module, bundle, payload, state)?;
+                modules.push(pwire::Module {
+                    name: module.name.clone(),
+                    cubin: cubin_index as u32,
+                    globals,
+                });
+            } else if let Some(image) = stateless_images.remove(&module.name) {
+                let cubin_index = resources.len();
+                let path = staging.join(format!("rank{rank_index}-cubin-{cubin_index}.plain"));
+                super::capture::write_staged_and_evict(&path, image.as_ref())?;
+                resources.push(payload_export::PublishResource {
+                    kind: pwire::ExecutableKind::Cubin,
+                    path,
+                    nbytes: image.len() as u64,
+                });
+                modules.push(pwire::Module {
+                    name: module.name.clone(),
+                    cubin: cubin_index as u32,
+                    globals: Vec::new(),
+                });
+            }
+        }
+        for (name, image) in stateless_images {
+            let cubin_index = resources.len();
+            let path = staging.join(format!("rank{rank_index}-cubin-{cubin_index}.plain"));
+            super::capture::write_staged_and_evict(&path, image.as_ref())?;
+            resources.push(payload_export::PublishResource {
+                kind: pwire::ExecutableKind::Cubin,
+                path,
+                nbytes: image.len() as u64,
+            });
+            modules.push(pwire::Module {
+                name,
+                cubin: cubin_index as u32,
+                globals: Vec::new(),
+            });
+        }
+        super::capture::trim_host_allocator();
+        let functions = wire_functions
+            .into_iter()
+            .map(|function| pwire::Function {
+                module: function.module,
+                symbol: function.symbol,
+                parameter_sizes: function.parameter_sizes,
+                attributes: function.attributes,
+            })
+            .collect();
+        return Ok((resources, modules, functions, stats));
+    }
+
+    let mut resources = Vec::with_capacity(bundle.modules.len());
+    let mut modules = Vec::with_capacity(bundle.modules.len());
+    for (index, module) in bundle.modules.iter().enumerate() {
+        let span = bundle
+            .resources
+            .get(&module.file)
+            .ok_or_else(|| invalid("module names an absent resource"))?;
+        let path = materialize_span(
+            payload,
+            span,
+            staging,
+            &format!("rank{rank_index}-cubin-{index}.plain"),
+        )?;
+        resources.push(payload_export::PublishResource {
+            kind: pwire::ExecutableKind::Cubin,
+            path,
+            nbytes: span.nbytes,
+        });
+        let globals = append_module_globals(module, bundle, payload, state)?;
+        modules.push(pwire::Module {
+            name: module.name.clone(),
+            cubin: index as u32,
+            globals,
+        });
+    }
+    let functions = bundle
+        .functions
+        .iter()
+        .map(|function| pwire::Function {
+            module: function.module.clone(),
+            symbol: function.symbol.clone(),
+            parameter_sizes: function.parameter_sizes.clone(),
+            attributes: function.attributes.clone(),
+        })
+        .collect();
+    Ok((
+        resources,
+        modules,
+        functions,
+        super::cubin::ConsolidationStats::default(),
+    ))
 }
 
 fn materialize_span(
@@ -9235,6 +9405,149 @@ mod lcm_pipeline_tests {
         let mut read_back = Vec::new();
         inst2[0].source.copy_to(&mut read_back)?;
         assert_eq!(read_back, combined);
+        Ok(())
+    }
+
+    #[test]
+    fn assemble_rank_modules_consolidates_stateless_and_preserves_stateful_globals() -> Result<()> {
+        struct FixedLinker(Vec<u8>);
+        impl super::super::cubin::CubinLinker for FixedLinker {
+            fn link_cubins(&self, _arch: &str, _inputs: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn label(&self) -> String {
+                "fixed-test-linker".to_owned()
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging)?;
+
+        let cubin_a = super::super::cubin::tests::executable(&["ka"]);
+        let cubin_b = super::super::cubin::tests::executable(&["kb"]);
+        let cubin_stateful = super::super::cubin::tests::executable(&["kstate"]);
+        let global_bytes = b"stateful-global-payload".to_vec();
+
+        let path_a = dir.path().join("m0.cubin");
+        let path_b = dir.path().join("m1.cubin");
+        let path_stateful = dir.path().join("ms.cubin");
+        let path_global = dir.path().join("ms-global.bin");
+        fs::write(&path_a, &cubin_a)?;
+        fs::write(&path_b, &cubin_b)?;
+        fs::write(&path_stateful, &cubin_stateful)?;
+        fs::write(&path_global, &global_bytes)?;
+
+        let mut parts = Vec::new();
+        let mut offset = 0u64;
+        let mut push_part = |path: PathBuf, len: usize| -> wire::Span {
+            let nbytes = len as u64;
+            let span = wire::Span {
+                offset,
+                nbytes,
+                filename: String::new(),
+            };
+            parts.push(FilePart {
+                offset,
+                source: FileSource {
+                    path,
+                    offset: 0,
+                    nbytes,
+                },
+            });
+            offset += nbytes;
+            span
+        };
+        let mut bundle_resources = HashMap::new();
+        bundle_resources.insert("m0.cubin".into(), push_part(path_a, cubin_a.len()));
+        bundle_resources.insert("m1.cubin".into(), push_part(path_b, cubin_b.len()));
+        bundle_resources.insert(
+            "ms.cubin".into(),
+            push_part(path_stateful, cubin_stateful.len()),
+        );
+        bundle_resources.insert(
+            "ms-global.bin".into(),
+            push_part(path_global, global_bytes.len()),
+        );
+
+        let bundle = wire::BundleIndex {
+            modules: vec![
+                wire::Module {
+                    name: "m0".into(),
+                    file: "m0.cubin".into(),
+                    globals: vec![],
+                },
+                wire::Module {
+                    name: "m1".into(),
+                    file: "m1.cubin".into(),
+                    globals: vec![],
+                },
+                wire::Module {
+                    name: "ms".into(),
+                    file: "ms.cubin".into(),
+                    globals: vec![wire::Global {
+                        symbol: "g_state".into(),
+                        file: "ms-global.bin".into(),
+                        nbytes: global_bytes.len() as u64,
+                        relocations: vec![],
+                    }],
+                },
+            ],
+            functions: vec![
+                wire::Function {
+                    module: "m0".into(),
+                    symbol: "ka".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                wire::Function {
+                    module: "m1".into(),
+                    symbol: "kb".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                wire::Function {
+                    module: "ms".into(),
+                    symbol: "kstate".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+            ],
+            graphs: vec![wire::GraphIndex {
+                name: "decode-1".into(),
+                functions: vec![0, 1, 2],
+                ..Default::default()
+            }],
+            resources: bundle_resources,
+            ..Default::default()
+        };
+
+        let mut state = StateFile::new(staging.join("rank-0-state.payload"))?;
+        let linker = FixedLinker(super::super::cubin::tests::executable(&["ka", "kb"]));
+        let (resources, modules, functions, stats) = assemble_rank_modules_with_linker(
+            &bundle,
+            &parts,
+            0,
+            &staging,
+            &mut state,
+            Some(&linker),
+        )?;
+
+        assert_eq!(stats.consolidated_modules, 2);
+        assert_eq!(stats.fat_cubins, 1);
+        assert_eq!(resources.len(), 2);
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].name, "ms");
+        assert_eq!(modules[0].globals.len(), 1);
+        assert_eq!(modules[0].globals[0].symbol, "g_state");
+        assert!(modules[1].name.starts_with("fat-cubin-"));
+        assert!(modules[1].globals.is_empty());
+        assert_eq!(functions[0].module, modules[1].name);
+        assert_eq!(functions[1].module, modules[1].name);
+        assert_eq!(functions[2].module, "ms");
+        let (_, state_nbytes, state_path) = state.finish()?;
+        assert_eq!(state_nbytes, global_bytes.len() as u64);
+        assert_eq!(fs::read(state_path)?, global_bytes);
         Ok(())
     }
 }

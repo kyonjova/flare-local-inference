@@ -2896,7 +2896,7 @@ pub(super) fn evict_file_range(file: &File, offset: u64, len: u64) -> std::io::R
 
 /// Write a staged artifact to disk, flush data, and evict its pages from the OS page cache
 /// so multi-hundred-MiB graph and cubin staging writes do not compete with resident unified memory.
-fn write_staged_and_evict(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_staged_and_evict(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_data()?;
@@ -2906,7 +2906,7 @@ fn write_staged_and_evict(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Return freed glibc heap arenas (such as temporary `libnvJitLink` or graph serialization
 /// allocations) back to the OS on Linux before subsequent export phases allocate buffers.
-fn trim_host_allocator() {
+pub(super) fn trim_host_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         let _ = libc::malloc_trim(0);
@@ -4238,7 +4238,7 @@ fn deduplicate_discovered_modules(
     Ok((deduped_modules, deduped_bytes))
 }
 
-fn consolidation_note(
+pub(super) fn consolidation_note(
     linker: Option<&impl CubinLinker>,
     stats: &cubin::ConsolidationStats,
 ) -> String {
@@ -4755,22 +4755,9 @@ pub(crate) fn capture_rank(
         &mut kernels,
         &mut output.index.ranks[0].functions,
     )?;
-    let linker = cubin::NvJitLinkBackend::load();
-    let rank = &mut output.index.ranks[0];
-    let consolidation = match &linker {
-        Some(linker) => cubin::consolidate_stateless_modules(
-            &discovered_modules,
-            &mut stripped_modules,
-            &mut kernels,
-            &rank.graphs,
-            &mut rank.functions,
-            linker,
-        ),
-        None => cubin::ConsolidationStats::default(),
-    };
-    let consolidation_note = consolidation_note(linker.as_ref(), &consolidation);
-    drop(linker);
-    trim_host_allocator();
+    // Stateless fat-cubin linking via `libnvJitLink` runs in `core::combine` after rank
+    // preparation resources are released, avoiding a peak C++ linker heap spike while
+    // resident model weights remain pinned in unified memory.
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
@@ -4887,7 +4874,7 @@ pub(crate) fn capture_rank(
         String::new()
     };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
         downloader.downloaded
     ));
     trim_host_allocator();
