@@ -12,7 +12,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import DetectedDevice, DeviceIdentity, Knob, MemoryRequirements, Plan, TuningContract
 
-from ignition.preparation.tuning import RecordedPreparationSession, _local_tuning_catalog
+from ignition.preparation.tuning import (
+    RecordedPreparationSession,
+    _TuningHardwareKey,
+    _local_tuning_catalog,
+)
 from ignition.preparation.tuning_replicas import (
     ReplicaPreparation,
     TuningComplete,
@@ -1540,7 +1544,13 @@ def test_recorded_session_tune_replica_hardware_key_tracks_sm_cap_smem_and_rejec
     with limit_active_sm_count(40, device=0):
         session.tune()
 
-    assert gathered_payloads == [((gb10_48.identity, 40, 232448, 232448), catalog)]
+    assert gathered_payloads == [(
+        _TuningHardwareKey(
+            silicon=("nvidia", (12, 1), 48, 48, 232448, 232448, None, False, 40),
+            power=("product", "nvidia gb10"),
+        ),
+        catalog,
+    )]
     assert holder[0].share_across_ranks is True
 
     # Missing device.identity fails closed even when every corresponding replica reports None.
@@ -1557,7 +1567,7 @@ def test_recorded_session_tune_replica_hardware_key_tracks_sm_cap_smem_and_rejec
         replica_holder=holder2,
     )
     missing_session.device = DetectedDevice(0, None)
-    with pytest.raises(ValueError, match="identical hardware geometry"):
+    with pytest.raises(ValueError, match="detected GPU hardware geometry"):
         missing_session.tune()
 
     # Every TP rank validates all TP slots symmetrically so rank 1 also raises when slot 0 is None.
@@ -1579,7 +1589,7 @@ def test_recorded_session_tune_replica_hardware_key_tracks_sm_cap_smem_and_rejec
         replica_holder=holder3,
     )
     peer_missing_session.device = DEVICE_A
-    with pytest.raises(ValueError, match="identical hardware geometry"):
+    with pytest.raises(ValueError, match="detected GPU hardware geometry"):
         peer_missing_session.tune()
 
 
@@ -1932,8 +1942,9 @@ def _gloo_replica_split_jobs_alignment_worker(replica, rank, tp_store_path, repl
     def run_case(case_id, reqs):
         coordinator = CollectivePreparation(dist.group.WORLD)
         role = TuningReplica(f"{replica_store_path}_{case_id}", replica, replicas=2, tensor_parallel=2)
-        # Mixed integrated + discrete replica group forces split_jobs=True across all 4 processes.
-        is_integrated = (replica == 0 and rank == 0)
+        # Mixed integrated (TP slot 0) + discrete (TP slot 1) replica group matches
+        # corresponding GPUs across replicas while forcing split_jobs=True on all 4 processes.
+        is_integrated = (rank == 0)
         device = DetectedDevice(
             rank,
             DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),

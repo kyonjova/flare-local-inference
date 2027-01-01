@@ -943,6 +943,7 @@ mod tests {
             "--api-key-file",
             "--video-dir",
             "--audio-voices-dir",
+            "--adapter-dir",
             "--no-advertise",
             "--bypass-performance-check",
             "--no-scheduler-cost-cache",

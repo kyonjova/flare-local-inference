@@ -1798,6 +1798,7 @@ pub fn assemble_deployments_with(
             || source.core.sampling_defaults != canonical_source.core.sampling_defaults
             || source.core.publisher != canonical_source.core.publisher
             || source.core.assets != canonical_source.core.assets
+            || source.core.adapter != canonical_source.core.adapter
         {
             return Err(invalid(
                 "source cores do not describe the same prepared model",
@@ -2884,6 +2885,7 @@ mod tests {
                 deployment_id: "sm120-tp1".into(),
                 body_digest: protect::sha256(&deployment_bytes).to_vec(),
             }],
+            adapter: None,
         };
         let mut builder =
             protect::EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id).unwrap();
@@ -4261,6 +4263,7 @@ mod tests {
                 },
             ],
             deployments: vec![],
+            adapter: None,
         };
         let core_id = [tp as u8; 32];
         let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();

@@ -6274,8 +6274,7 @@ impl<'a> Worker<'a> {
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
                         if !incoming.is_cancelled() {
-                            incoming.fail(err.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            incoming.fail(self.metrics, err.clone());
                         }
                     }
                 }
@@ -6372,8 +6371,7 @@ impl<'a> Worker<'a> {
                     );
                     for item in batch {
                         if !item.is_cancelled() {
-                            item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.fail(self.metrics, error.clone());
                         }
                     }
                 }
@@ -6804,8 +6802,7 @@ impl<'a> Worker<'a> {
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
                         removed
                             .incoming
-                            .fail(classify_image_preparation_error(error));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            .fail(self.metrics, classify_image_preparation_error(error));
                     }
                 }
             } else {
@@ -11315,8 +11312,7 @@ impl<'a> Worker<'a> {
                 WorkerMessage::Diffusion(batch) => {
                     for item in batch {
                         if !item.is_cancelled() {
-                            item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.fail(self.metrics, error.clone());
                         }
                     }
                 }

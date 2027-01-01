@@ -4087,21 +4087,41 @@ mod wfet_wait {
         v[(v.len() - 1) / 2]
     }
 
-    /// Median length in counter ticks of `n` parks with a deadline `slice` ticks away.
-    fn median_park(reference: bool, slice: u64, n: usize) -> u64 {
+    /// Median length in counter ticks of `n` 32-bit `WFET` parks with a deadline `slice` ticks
+    /// away.
+    fn median_park(slice: u64, n: usize) -> u64 {
         median(
             (0..n)
                 .map(|_| {
                     let start = ticks();
-                    if reference {
-                        reference_wait(start + slice);
-                    } else {
-                        unsafe { wait_change_wfet(PARK_WORD.0.as_ptr(), 5, start + slice) };
-                    }
+                    unsafe { wait_change_wfet(PARK_WORD.0.as_ptr(), 5, start + slice) };
                     ticks() - start
                 })
                 .collect(),
         )
+    }
+
+    /// Measure `pairs` interleaved two-park samples of `park` and `reference_wait` with deadline
+    /// `slice` ticks per park, returning the per-park median in counter ticks for each arm.
+    ///
+    /// Pairing two consecutive parks per sample sums both halves of a dual physical+virtual
+    /// generic-timer event stream on virtualized Linux guests, preventing single-park alternation
+    /// from phase-locking onto unequal inter-edge gaps and keeping medians off a bimodal jump.
+    fn median_paired_parks(slice: u64, pairs: usize, mut park: impl FnMut(u64)) -> (u64, u64) {
+        let (mut target, mut reference) = (Vec::with_capacity(pairs), Vec::with_capacity(pairs));
+        for i in 0..2 * pairs {
+            let start = ticks();
+            if i % 2 == 0 {
+                park(start + slice);
+                park(ticks() + slice);
+                target.push(ticks() - start);
+            } else {
+                reference_wait(start + slice);
+                reference_wait(ticks() + slice);
+                reference.push(ticks() - start);
+            }
+        }
+        (median(target) / 2, median(reference) / 2)
     }
 
     /// Restrict the calling thread to `cpus`; false if the kernel refuses.
@@ -4178,10 +4198,11 @@ mod wfet_wait {
             us(best)
         );
 
-        let wake = median_park(true, f / 1000, 100);
-        let park = median_park(false, f / 1000, 100);
+        let (park, wake) = median_paired_parks(f / 1000, 100, |dl| unsafe {
+            wait_change_wfet(PARK_WORD.0.as_ptr(), 5, dl);
+        });
         let short = wake / 8;
-        let short_park = median_park(false, short, 400);
+        let short_park = median_park(short, 400);
         eprintln!(
             "park, 1 ms deadline: median {:.1} us, reference {:.1} us; {:.1} us deadline: {:.1} us",
             us(park),
@@ -4332,20 +4353,11 @@ mod wfet_wait {
                 us(best)
             );
         }
-        // An unchanged word parks: interleaved with the reference, so that both see the same
-        // background wakes, the median of 200 parks with a 1 ms deadline is as long.
-        let (mut wide, mut reference) = (Vec::new(), Vec::new());
-        for i in 0..400 {
-            let start = ticks();
-            if i % 2 == 0 {
-                unsafe { wait_change_wfet_u64(word, held, start + f / 1000) };
-                wide.push(ticks() - start);
-            } else {
-                reference_wait(start + f / 1000);
-                reference.push(ticks() - start);
-            }
-        }
-        let (wide, reference) = (median(wide), median(reference));
+        // An unchanged word parks: interleaved two-park samples against the bare WFET reference
+        // sum both halves of a dual physical+virtual event stream on virtualized guests.
+        let (wide, reference) = median_paired_parks(f / 1000, 100, |dl| unsafe {
+            wait_change_wfet_u64(word, held, dl);
+        });
         eprintln!(
             "unchanged u64 word, 1 ms deadline: median {:.1} us, reference {:.1} us",
             us(wide),

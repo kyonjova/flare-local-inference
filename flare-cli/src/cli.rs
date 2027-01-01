@@ -1532,6 +1532,16 @@ pub struct Run {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub audio_voices_dir: Option<PathBuf>,
 
+    /// Additional directory of prepared adapter cores scanned alongside <core_cache>/adapters
+    /// (also configurable via paths.adapter_dirs). Repeat to include multiple directories.
+    #[arg(
+        long = "adapter-dir",
+        value_name = "PATH",
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub adapter_dirs: Vec<PathBuf>,
+
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
     pub bypass_performance_check: bool,
@@ -2015,6 +2025,7 @@ impl Run {
             allow_origin: Vec::new(),
             video_dir: None,
             audio_voices_dir: None,
+            adapter_dirs: Vec::new(),
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
             serving: ServingOptions::default(),

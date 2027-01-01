@@ -1144,7 +1144,8 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
     from contextlib import nullcontext
     from datetime import timedelta
     import torch.distributed as dist
-    from ignition.preparation import tuning as tuning_mod
+    from b12x.preparation.types import CollectiveRequirement
+    from ignition.preparation import host_memory, tuning as tuning_mod
     from ignition.preparation.tuning import RecordedPreparationSession
 
     dist.init_process_group(
@@ -1155,6 +1156,8 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
         timeout=timedelta(seconds=30),
     )
     orig_props = torch.cuda.get_device_properties
+    orig_dev_mem = host_memory.device_memory_info
+    orig_os_name = host_memory.os.name
     orig_dev = torch.cuda.device
     orig_empty = torch.cuda.empty_cache
     orig_host_empty = torch.accelerator.memory.empty_host_cache
@@ -1162,10 +1165,14 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
     orig_limits = tuning_mod.tuning_limits
     orig_power = tuning_mod._nvml_enforced_power_limit_mw
     try:
+        split_rank0 = mode == "unsharded_asymmetric_jobs"
         props_by_rank = {
-            0: SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition", is_integrated=False, major=12, minor=0),
+            0: SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition", is_integrated=split_rank0, major=12, minor=0),
             1: SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", is_integrated=False, major=12, minor=0),
         }
+        if split_rank0:
+            host_memory.os.name = "posix"
+            host_memory.device_memory_info = lambda _dev: (8 << 30, 16 << 30)
         torch.cuda.get_device_properties = lambda ordinal: props_by_rank[rank]
         torch.cuda.device = lambda ordinal: nullcontext()
         torch.cuda.empty_cache = lambda: None
@@ -1220,13 +1227,16 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
             reqs.append(extra)
         if mode == "unsharded_subgroup" and rank == 0:
             from dataclasses import replace as dc_replace
-            sub = dc_replace(request("subgroup_ar", 16), collective=SimpleNamespace(ranks=(0,)))
+            sub = dc_replace(request("subgroup_ar", 16), collective=CollectiveRequirement("subgroup_ar", (0,)))
             reqs.append(sub)
         if mode == "unsharded_asymmetric_jobs" and rank == 0:
             from dataclasses import replace as dc_replace
             for idx in range(97):
                 reqs.append(
-                    dc_replace(request(f"sub_coll_{idx}", 16), collective=SimpleNamespace(ranks=(0,)))
+                    dc_replace(
+                        request(f"sub_coll_{idx}", 16),
+                        collective=CollectiveRequirement(f"sub_coll_{idx}", (0,)),
+                    )
                 )
 
         session = object.__new__(RecordedPreparationSession)
@@ -1271,9 +1281,6 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
             )
 
         session._prepare_job = fake_local_prepare
-        if mode == "unsharded_asymmetric_jobs":
-            orig_jobs = session._jobs
-            session._jobs = lambda items, *, split=False: orig_jobs(items, split=True)
 
         session.tune()
         queue.put((rank, ("ok", session._sharded, shard_calls, modes_seen)))
@@ -1282,6 +1289,8 @@ def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
         raise
     finally:
         torch.cuda.get_device_properties = orig_props
+        host_memory.device_memory_info = orig_dev_mem
+        host_memory.os.name = orig_os_name
         torch.cuda.device = orig_dev
         torch.cuda.empty_cache = orig_empty
         torch.accelerator.memory.empty_host_cache = orig_host_empty
@@ -1321,12 +1330,13 @@ def test_mixed_branding_same_silicon_sharding_over_gloo(tmp_path, mode):
             assert ("coordinator.prepare", ("shared_proj",)) in modes_seen
         elif mode in ("unsharded_subgroup", "unsharded_asymmetric_jobs"):
             # Rank 1 lacks the subgroup collective(s) (and has fewer split jobs)
-            # yet still enters coordinator.prepare for every job (both main pass
-            # and changed=True reconcile pass) to relay peers without deadlocking.
+            # yet still enters coordinator.prepare for every main-pass job to
+            # relay peers without deadlocking; heterogeneous SMs skip selection
+            # reconciliation.
             assert sharded is False
             assert shard_calls == []
             coord_calls = [names for tag, names in modes_seen if tag == "coordinator.prepare"]
-            assert len(coord_calls) == (4 if mode == "unsharded_asymmetric_jobs" else 1)
+            assert len(coord_calls) == (2 if mode == "unsharded_asymmetric_jobs" else 1)
         else:
             assert sharded is False
             assert shard_calls == []

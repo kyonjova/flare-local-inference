@@ -229,6 +229,30 @@ mod wfe_wait {
         }
     }
 
+    /// Measure `pairs` interleaved two-park samples of `park` and `reference_wfe`, returning the
+    /// per-park median in counter ticks for each arm.
+    ///
+    /// Pairing two consecutive parks per sample sums both halves of a dual physical+virtual
+    /// generic-timer event stream on virtualized Linux guests (where `CNTHCTL_EL2` and
+    /// `CNTKCTL_EL1` fire at the same period with a constant `CNTVOFF_EL2` phase offset), so
+    /// alternating arms cannot phase-lock onto unequal inter-edge gaps.
+    fn median_paired_wfe_parks(mut park: impl FnMut(), pairs: usize) -> (u64, u64) {
+        let (mut target, mut reference) = (Vec::with_capacity(pairs), Vec::with_capacity(pairs));
+        for i in 0..2 * pairs {
+            let start = ticks();
+            if i % 2 == 0 {
+                park();
+                park();
+                target.push(ticks() - start);
+            } else {
+                reference_wfe();
+                reference_wfe();
+                reference.push(ticks() - start);
+            }
+        }
+        (median(target).unwrap() / 2, median(reference).unwrap() / 2)
+    }
+
     #[test]
     fn wait_change_wfe_returns_parks_and_wakes_on_store() {
         let _guard = PINNED_WAIT_TEST_LOCK
@@ -269,20 +293,15 @@ mod wfe_wait {
             us(best)
         );
 
-        // Interleaved with bare WFE reference so both see the same EVTSTRM phase.
-        let (mut parked, mut reference) = (Vec::new(), Vec::new());
-        for i in 0..200 {
-            let start = ticks();
-            if i % 2 == 0 {
+        // Interleaved two-park samples against bare WFE reference so both arms see the same
+        // combined event-stream period.
+        let (parked, reference) = median_paired_wfe_parks(
+            || {
                 // SAFETY: PARK_WORD_32 is live, 4-byte aligned, and EVTSTRM is available.
                 unsafe { wait_change_wfe(PARK_WORD_32.0.as_ptr(), 5) };
-                parked.push(ticks() - start);
-            } else {
-                reference_wfe();
-                reference.push(ticks() - start);
-            }
-        }
-        let (parked, reference) = (median(parked).unwrap(), median(reference).unwrap());
+            },
+            100,
+        );
         eprintln!(
             "u32 WFE park: median {:.1} us, reference {:.1} us",
             us(parked),
@@ -430,19 +449,13 @@ mod wfe_wait {
         }
 
         // Unchanged 64-bit word parks as long as the bare WFE reference.
-        let (mut wide, mut reference) = (Vec::new(), Vec::new());
-        for i in 0..200 {
-            let start = ticks();
-            if i % 2 == 0 {
+        let (wide, reference) = median_paired_wfe_parks(
+            || {
                 // SAFETY: word is live, 8-byte aligned, and EVTSTRM is available.
                 unsafe { wait_change_wfe_u64(word, held) };
-                wide.push(ticks() - start);
-            } else {
-                reference_wfe();
-                reference.push(ticks() - start);
-            }
-        }
-        let (wide, reference) = (median(wide).unwrap(), median(reference).unwrap());
+            },
+            100,
+        );
         eprintln!(
             "u64 WFE park: median {:.1} us, reference {:.1} us",
             us(wide),

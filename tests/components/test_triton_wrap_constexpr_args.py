@@ -46,6 +46,21 @@ from ignition.preparation import triton as triton_prep
 from ignition.preparation.compilation import _mutated_tensors
 
 
+@pytest.fixture(autouse=True)
+def _isolate_kernel_side_table():
+    names = ("id_to_kernel", "kernel_to_id", "constant_args")
+    with kernel_side_table.lock:
+        saved = {name: getattr(kernel_side_table, name).copy() for name in names}
+        for name in names:
+            setattr(kernel_side_table, name, {})
+    try:
+        yield
+    finally:
+        with kernel_side_table.lock:
+            for name, table in saved.items():
+                setattr(kernel_side_table, name, table)
+
+
 class _OfflineCudaDriver:
     def get_current_target(self):
         return GPUTarget("cuda", 120, 32)

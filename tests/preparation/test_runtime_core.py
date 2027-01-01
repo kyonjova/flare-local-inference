@@ -300,14 +300,19 @@ def test_payload_forms_preserve_signatures_and_replay(tmp_path, fixture, binary,
             assert left.keys() == right.keys() == ["flare.payload"]
             assert left.get_tensor("flare.payload").tobytes() == right.get_tensor("flare.payload").tobytes()
 
+    from ignition.preparation.module_images import cupti_library
+
     for directory in (original, packed, restored):
         if directory != original:
             for fixture_file in original.iterdir():
                 if fixture_file.is_file():
                     shutil.copyfile(fixture_file, directory / fixture_file.name)
-        result = subprocess.run([
-            str(root / "helios/target/debug" / binary), str(directory),
-        ], cwd=root, text=True, capture_output=True, timeout=60)
+        command = [str(root / "helios/target/debug" / binary), str(directory)]
+        if binary == "test_runtime_core":
+            command += ["--cupti", str(cupti_library())]
+        result = subprocess.run(
+            command,
+            cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert expected in result.stdout
 
@@ -349,8 +354,11 @@ def test_captured_weight_payloads_survive_relocation_and_capacity_changes(tmp_pa
         assert set(groups) == {"layer-000", "layer-001"}
         payloads.append(groups)
         addresses.append(json.loads((directory / "expected.json").read_text())["addresses"])
+        from ignition.preparation.module_images import cupti_library
+
         result = subprocess.run([
             str(root / "helios/target/debug/test_runtime_core"), str(directory),
+            "--cupti", str(cupti_library()),
         ], cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "192 graph launches" in result.stdout
@@ -435,7 +443,12 @@ def test_core_replays_without_python(tmp_path, fixture, binary, expected, exec_h
             assert name in document.SerializeToString()
             assert any(name + b"\0" in contents(module.file) for module in document.modules)
     if not exec_handover:
-        result = subprocess.run([executable, str(tmp_path)],
+        from ignition.preparation.module_images import cupti_library
+
+        command = [executable, str(tmp_path)]
+        if binary == "test_runtime_core":
+            command += ["--cupti", str(cupti_library())]
+        result = subprocess.run(command,
                                 cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
     assert expected in result.stdout
