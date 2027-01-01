@@ -773,7 +773,8 @@ def rebuild(args) -> int:
                     stage.update(" · ".join(parts))
                 local_gpus = plan.gpus
 
-            manifest = from_plan(model, plan)
+            embed_gpu_kv_codec = not bool(getattr(args, "no_gpu_kv_codec", False))
+            manifest = from_plan(model, plan, embed_gpu_kv_codec=embed_gpu_kv_codec)
             try:
                 importer.validate_preparation_compatibility(
                     manifest,
@@ -804,7 +805,6 @@ def rebuild(args) -> int:
             storage = None
             prepared = None
             succeeded = False
-            embed_gpu_kv_codec = not bool(getattr(args, "no_gpu_kv_codec", False))
             try:
                 with export_options(
                     export_cache,

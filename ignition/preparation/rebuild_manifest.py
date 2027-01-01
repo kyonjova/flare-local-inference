@@ -495,7 +495,15 @@ def _preparation_value(value):
     raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
 
 
-def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+def from_plan(
+    model,
+    plan,
+    *,
+    compiled_forwards=None,
+    multi_host=None,
+    prog=None,
+    embed_gpu_kv_codec=None,
+):
     """Build a `PreparationManifest` exclusively from `plan.parameters` and checkpoint provenance."""
     from dataclasses import replace
     from ignition.parameters import ParameterContext, ParameterScope
@@ -542,7 +550,7 @@ def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None
         'local_checkpoint': model.directory is not None,
         'reproduction_args': reproduction_arguments(
             model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host,
-            prog=prog,
+            prog=prog, embed_gpu_kv_codec=embed_gpu_kv_codec,
         ),
         'parameters': parameters,
     }

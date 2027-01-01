@@ -130,7 +130,8 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
         "--no-gpu-kv-codec", action="store_true",
         help="omit embedded GPU KV-cache codec kernels and do not reserve their CUDA Green"
              " Context SM partition during preparation; rebuilt cores support"
-             " --lossless-kv-compression off and cpu",
+             " --lossless-kv-compression off and cpu (explicit per-rebuild opt-out;"
+             " not auto-inherited from the source core)",
     )
     subparser.add_argument(
         "--reuse-weights", action="store_true",
