@@ -479,3 +479,57 @@ def test_deferred_composite_missing_template_key_and_rank_variant_collision(tmp_
             before_run=None,
             stream=True,
         )
+
+
+def test_atomic_write_and_save_compiled_function_evict_page_cache(tmp_path, monkeypatch):
+    import os
+
+    evicted_calls: list[tuple[int, int, int]] = []
+    synced_fds: list[int] = []
+
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        real_fadvise = os.posix_fadvise
+        real_fdatasync = os.fdatasync
+
+        def spy_fdatasync(fd):
+            synced_fds.append(fd)
+            return real_fdatasync(fd)
+
+        def spy_fadvise(fd, offset, length, advice):
+            evicted_calls.append((offset, length, advice))
+            return real_fadvise(fd, offset, length, advice)
+
+        monkeypatch.setattr(os, "fdatasync", spy_fdatasync)
+        monkeypatch.setattr(os, "posix_fadvise", spy_fadvise)
+
+    # Small metadata files below evict_min_bytes skip fdatasync and posix_fadvise.
+    small = tmp_path / "guard-small.bin"
+    aot._atomic_write_file(small, lambda f: f.write(b"tiny-guard"), evict_min_bytes=1024)
+    assert small.read_bytes() == b"tiny-guard"
+
+    # Large compiled-artifact broadcasts at/above evict_min_bytes sync and evict.
+    large = tmp_path / "stage-a.bin"
+    payload = b"x" * 2048
+    aot._atomic_write_file(large, lambda f: f.write(payload), evict_min_bytes=1024)
+    assert large.read_bytes() == payload
+
+    class FakeArtifact:
+        def save_compiled_function(self, path_str):
+            Path(path_str).write_bytes(b"compiled-archive-bytes")
+
+    out2 = tmp_path / "stage-b.bin"
+    aot._save_compiled_function(FakeArtifact(), out2)
+    assert out2.read_bytes() == b"compiled-archive-bytes"
+
+    # Read-side helper evicts only large files and never calls fdatasync.
+    assert aot._read_bytes_and_evict(small, min_bytes=1024) == b"tiny-guard"
+    assert aot._read_bytes_and_evict(large, min_bytes=1024) == payload
+
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        assert len(synced_fds) == 2
+        assert evicted_calls == [
+            (0, 0, os.POSIX_FADV_DONTNEED),
+            (0, 0, os.POSIX_FADV_DONTNEED),
+            (0, 0, os.POSIX_FADV_DONTNEED),
+        ]
+

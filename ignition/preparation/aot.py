@@ -94,7 +94,60 @@ def _b12x_forward_env():
     ))
 
 
-def _atomic_write_file(path, writer):
+_PAGE_CACHE_EVICT_MIN_BYTES = 1 << 20
+
+
+def _evict_written_page_cache(path_or_fd, *, min_bytes=0):
+    """Sync and drop a newly written compiled-artifact file from the Linux page cache.
+
+    On unified-memory hosts where the rank-0 CompilePool coordinator writes dozens of
+    multi-megabyte forward archives while ~96 GiB of model weights stay resident, leaving
+    dirty/clean artifact pages in ZONE_NORMAL fragments 2 MiB (order-9) blocks needed by
+    subsequent CUDA VMM remaps. Skipping files below ``min_bytes`` avoids forcing
+    metadata sync barriers on tiny guard or job pickles.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if os.name == "nt" or fadvise is None or dontneed is None:
+        return
+    try:
+        if isinstance(path_or_fd, int):
+            if min_bytes > 0 and os.fstat(path_or_fd).st_size < min_bytes:
+                return
+            os.fdatasync(path_or_fd)
+            fadvise(path_or_fd, 0, 0, dontneed)
+        else:
+            with open(path_or_fd, "rb") as fd_file:
+                fd = fd_file.fileno()
+                if min_bytes > 0 and os.fstat(fd).st_size < min_bytes:
+                    return
+                os.fdatasync(fd)
+                fadvise(fd, 0, 0, dontneed)
+    except OSError:
+        # Best-effort hint: some virtual filesystems reject fdatasync or posix_fadvise.
+        pass
+
+
+def _read_bytes_and_evict(path, *, min_bytes=_PAGE_CACHE_EVICT_MIN_BYTES):
+    """Read a file's bytes and drop large compiled archives from Linux page cache afterward."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    with open(path, "rb") as fd_file:
+        data = fd_file.read()
+        if (
+            os.name != "nt"
+            and fadvise is not None
+            and dontneed is not None
+            and len(data) >= min_bytes
+        ):
+            try:
+                fadvise(fd_file.fileno(), 0, 0, dontneed)
+            except OSError:
+                pass
+    return data
+
+
+def _atomic_write_file(path, writer, *, evict_min_bytes=_PAGE_CACHE_EVICT_MIN_BYTES):
     """Write a binary file via a sibling temporary file, closing it before rename or cleanup."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,6 +156,8 @@ def _atomic_write_file(path, writer):
     try:
         with file:
             writer(file)
+            file.flush()
+            _evict_written_page_cache(file.fileno(), min_bytes=evict_min_bytes)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -116,6 +171,7 @@ def _save_compiled_function(artifact, path):
         temporary = Path(file.name)
     try:
         artifact.save_compiled_function(str(temporary))
+        _evict_written_page_cache(temporary)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -2071,12 +2127,12 @@ def _share_artifacts(owned, group, ranks, root=None):
 
     me = ranks.index(dist.get_rank())
     digests = [None] * len(ranks)
-    dist.all_gather_object(digests, {path: hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest()
+    dist.all_gather_object(digests, {path: hashlib.sha256(_read_bytes_and_evict(_resolve_shared_path(root, path))).hexdigest()
                                      for path in owned[me]}, group=group)
 
     def current(path, digest):
         try:
-            return hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest() == digest
+            return hashlib.sha256(_read_bytes_and_evict(_resolve_shared_path(root, path))).hexdigest() == digest
         except OSError:
             return False
 
@@ -2087,7 +2143,7 @@ def _share_artifacts(owned, group, ranks, root=None):
     wanted = set().union(*wanted)
     for index, compiled in enumerate(digests):
         for path in sorted(wanted.intersection(compiled)):
-            payload = [_resolve_shared_path(root, path).read_bytes() if index == me else None]
+            payload = [_read_bytes_and_evict(_resolve_shared_path(root, path)) if index == me else None]
             dist.broadcast_object_list(payload, src=ranks[index], group=group)
             if path in missing:
                 target = _resolve_shared_path(root, path)
