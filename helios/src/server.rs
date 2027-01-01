@@ -1509,7 +1509,7 @@ impl Server {
                     });
                     tokio::select! {
                         result=&mut serving=>{runtime_model.request_stop();return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));},
-                        _=shutdown_rx=>{}
+                        _=shutdown_rx=>{runtime_model.request_stop();}
                     }
                     shutdown_state.frontend_slots.close();
                     shutdown_state.ingress_slots.close();
@@ -1726,6 +1726,10 @@ impl Server {
             self.runtime.cancel_cache_resize();
             self.state.signal_shutdown();
         }
+        // Signal runtime stop before joining `flare-http` so in-flight
+        // `spawn_blocking` admin calls (for example `/sleep` or `/wake_up`)
+        // abort promptly rather than stalling Tokio's `Runtime::drop`.
+        self.runtime.request_stop();
         if let Some(stop) = control.stop.take() {
             let _ = stop.send(());
         }

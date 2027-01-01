@@ -28951,3 +28951,62 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+#[test]
+fn server_close_signals_runtime_stop_before_joining_http_thread() {
+    use super::super::{HttpControl, Server};
+    use std::time::{Duration, Instant};
+
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let runtime_stop = Arc::clone(&state.runtime.as_text().unwrap().stop);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let blocking_started = Arc::new(std::sync::Barrier::new(2));
+    let bs = Arc::clone(&blocking_started);
+    let rs = Arc::clone(&runtime_stop);
+
+    let http_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                bs.wait();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !rs.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let _ = stop_rx.await;
+        });
+        Ok(())
+    });
+
+    blocking_started.wait();
+    let server = Server {
+        address: "127.0.0.1:0".parse().unwrap(),
+        runtime: state.runtime.clone(),
+        control: Mutex::new(HttpControl {
+            stop: Some(stop_tx),
+            thread: Some(http_thread),
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    let started = Instant::now();
+    let _ = server.close();
+    assert!(
+        runtime_stop.load(Ordering::Acquire),
+        "Server::close() did not set runtime.stop"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "Server::close() stalled {:?} waiting on HTTP blocking task without setting runtime.stop",
+        started.elapsed()
+    );
+}
