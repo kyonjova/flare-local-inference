@@ -37,6 +37,22 @@ fn remap_payload_use(use_: &mut Option<wire::PayloadUse>, remap: &BTreeMap<Vec<u
     }
 }
 
+/// Reject partially overlapping patch ranges targeting the same payload.
+fn validate_non_overlapping_patches(patches: &[(u64, &[u8])]) -> Result<()> {
+    let mut prev_end: u64 = 0;
+    for &(off, bytes) in patches {
+        if off < prev_end {
+            return Err(invalid(format!(
+                "overlapping patch range at payload offset {off} (previous patch ended at {prev_end})"
+            )));
+        }
+        prev_end = off
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("patch range end overflow"))?;
+    }
+    Ok(())
+}
+
 /// Overlay any patches intersecting `[chunk_off .. chunk_off + buf.len()]` into `buf`.
 fn apply_chunk_patches(chunk_off: u64, buf: &mut [u8], patches: &[(u64, &[u8])]) {
     let chunk_end = chunk_off + buf.len() as u64;
@@ -210,6 +226,11 @@ pub fn patch_views(request: &PatchViewsRequest<'_>) -> Result<()> {
         return Err(invalid(format!(
             "requested views not found in prepared weight catalog: {missing:?}"
         )));
+    }
+
+    for spans in payload_patches.values() {
+        let ordered: Vec<(u64, &[u8])> = spans.iter().map(|(&off, &bytes)| (off, bytes)).collect();
+        validate_non_overlapping_patches(&ordered)?;
     }
 
     // Group patched payload_ids by companion file so each modified file is written once.
@@ -475,4 +496,33 @@ pub fn patch_views(request: &PatchViewsRequest<'_>) -> Result<()> {
     crate::core::cache::rename_noreplace(&staging, request.output)
         .map_err(|e| invalid(format!("publish patched core: {e}")))?;
     sync_parent(request.output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_chunk_patches_overlays_across_chunk_boundaries() {
+        let p0 = [10u8, 11, 12, 13];
+        let p1 = [20u8, 21];
+        let patches: Vec<(u64, &[u8])> = vec![(2, &p0), (7, &p1)];
+        validate_non_overlapping_patches(&patches).unwrap();
+
+        let mut c0 = [0u8; 4];
+        apply_chunk_patches(0, &mut c0, &patches);
+        assert_eq!(c0, [0, 0, 10, 11]);
+
+        let mut c1 = [0u8; 5];
+        apply_chunk_patches(4, &mut c1, &patches);
+        assert_eq!(c1, [12, 13, 0, 20, 21]);
+    }
+
+    #[test]
+    fn validate_non_overlapping_patches_rejects_partial_overlap() {
+        let p0 = [1u8; 8];
+        let p1 = [2u8; 4];
+        assert!(validate_non_overlapping_patches(&[(0, &p0), (8, &p1)]).is_ok());
+        assert!(validate_non_overlapping_patches(&[(0, &p0), (4, &p1)]).is_err());
+    }
 }
