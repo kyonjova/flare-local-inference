@@ -89,12 +89,137 @@ def edit(args):
     print(f'Development publisher: {development.profile(configuration, publisher)}')
 
 
+def _tensor_bytes(t) -> bytes:
+    import torch
+
+    return t.detach().to(device='cpu').contiguous().view(torch.uint8).numpy().tobytes()
+
+
+def _infer_sidecar_geometry(catalog_views) -> tuple[int, int]:
+    """Infer `(hidden_size, layer_count)` from any steering/guardrail views in a core catalog."""
+    hidden_size = None
+    max_layer = -1
+    for name, v in catalog_views.items():
+        if name.startswith('weights.steering.layers['):
+            idx_s = name.split('[', 1)[1].split(']', 1)[0]
+            max_layer = max(max_layer, int(idx_s))
+            if name.endswith(('.basis', '.vector', '.direction')):
+                hidden_size = int(v.shape[-1])
+        elif name == 'weights.guardrails.directions':
+            hidden_size = int(v.shape[-1])
+        elif name.startswith('weights.layers['):
+            idx_s = name.split('[', 1)[1].split(']', 1)[0]
+            if idx_s.isdigit():
+                max_layer = max(max_layer, int(idx_s))
+    if hidden_size is None:
+        raise ValueError('source core catalog contains neither weights.steering.* nor weights.guardrails.* views')
+    return hidden_size, max(max_layer + 1, 1)
+
+
+def _extract_steering_views(steering_path, catalog_views, *, hidden_size: int, layer_count: int) -> dict[str, bytes]:
+    """Load replacement steering sidecar using the schema matching `catalog_views`."""
+    import importlib
+    import torch
+
+    existing_steering = {k for k in catalog_views if k.startswith('weights.steering.')}
+    if not existing_steering:
+        raise ValueError('source core catalog contains no weights.steering.* views to patch')
+
+    uses_dual_branch = any(
+        '.attention.' in k or '.shared.' in k or k.endswith('.alpha_tensor')
+        for k in existing_steering
+    )
+    if uses_dual_branch:
+        loader_mod = importlib.import_module('hyperflare_recipes.recipes.deepseek41.steering')
+        sc = loader_mod.SteeringSidecar.load(
+            steering_path,
+            torch.device('cpu'),
+            hidden_size=hidden_size,
+            layer_count=layer_count,
+        )
+    else:
+        loader_mod = importlib.import_module('hyperflare_recipes.components.steering')
+        sc = loader_mod.SteeringSidecarV2.load(
+            steering_path,
+            torch.device('cpu'),
+            hidden_size=hidden_size,
+            layer_count=layer_count,
+        )
+
+    views: dict[str, bytes] = {}
+    for layer_idx, entry in sc.layers.items():
+        prefix = f'weights.steering.layers[{layer_idx}]'
+        if hasattr(entry, 'attention'):
+            for bname in ('attention', 'shared'):
+                br = getattr(entry, bname)
+                if br is None:
+                    continue
+                for field in (
+                    'basis', 'strength', 'read_basis', 'attention_gain_delta',
+                    'gate_dir', 'gate_params', 'gate_tau', 'gate_temp',
+                ):
+                    val = getattr(br, field, None)
+                    if isinstance(val, torch.Tensor):
+                        views[f'{prefix}.{bname}.{field}'] = _tensor_bytes(val)
+        elif hasattr(entry, 'alpha_tensor'):
+            for field in ('alpha_tensor', 'direction', 'attention_gain_delta'):
+                val = getattr(entry, field, None)
+                if isinstance(val, torch.Tensor):
+                    views[f'{prefix}.{field}'] = _tensor_bytes(val)
+        else:
+            for field in (
+                'basis', 'strength', 'read_basis', 'attention_gain_delta',
+                'gate_dir', 'gate_params', 'gate_tau', 'gate_temp', 'vector',
+            ):
+                val = getattr(entry, field, None)
+                if isinstance(val, torch.Tensor):
+                    views[f'{prefix}.{field}'] = _tensor_bytes(val)
+
+    unpatched = sorted(existing_steering - set(views))
+    if unpatched:
+        raise ValueError(
+            'replacement steering sidecar leaves existing compiled core views unpatched '
+            f'(e.g. removed layers or zeroed mlp_strength/optional tensors): {unpatched}'
+        )
+    extra = sorted(set(views) - existing_steering)
+    if extra:
+        raise ValueError(f'replacement steering sidecar adds views absent from compiled core: {extra}')
+    return views
+
+
+def _extract_guardrail_views(guardrail_path, catalog_views, *, hidden_size: int) -> dict[str, bytes]:
+    """Load replacement guardrail sidecar and verify full catalog view coverage."""
+    from hyperflare_recipes.components.guardrails import GuardrailSidecar
+    import torch
+
+    existing_guardrails = {k for k in catalog_views if k.startswith('weights.guardrails.')}
+    if not existing_guardrails:
+        raise ValueError('source core catalog contains no weights.guardrails.* views to patch')
+
+    gc = GuardrailSidecar.load(guardrail_path, torch.device('cpu'), hidden_size=hidden_size)
+    views: dict[str, bytes] = {}
+    for field in ('directions', 'alphas', 'suppress_dirs', 'suppress_alphas', 'gate_dirs', 'gate_taus'):
+        val = getattr(gc, field, None)
+        if isinstance(val, torch.Tensor):
+            views[f'weights.guardrails.{field}'] = _tensor_bytes(val)
+
+    unpatched = sorted(existing_guardrails - set(views))
+    if unpatched:
+        raise ValueError(
+            'replacement guardrail sidecar leaves existing compiled core views unpatched '
+            f'(missing optional suppress/gate tensors?): {unpatched}'
+        )
+    extra = sorted(set(views) - existing_guardrails)
+    if extra:
+        raise ValueError(f'replacement guardrail sidecar adds views absent from compiled core: {extra}')
+    return views
+
+
 def patch_sidecars(args):
     from ignition.cli.config import Configuration
     from ignition import development
     from ignition.preparation.core_snapshot import payload_form, payload_patch_views
     from ignition.preparation.prepared_weights import PreparedWeightImporter
-    import torch
 
     configuration = Configuration.load(args.config)
     try:
@@ -104,71 +229,36 @@ def patch_sidecars(args):
             raise FileExistsError(args.output)
         if payload_form(args.core) == 'legacy':
             raise ValueError('patch-sidecars supports payload-format cores only')
-        profiles = _public_profiles(args, configuration)
         publisher = development.publisher(configuration)
         development.profile(configuration, publisher)
         profiles = _public_profiles(args, configuration)
 
-        def _tensor_bytes(t: torch.Tensor) -> bytes:
-            return t.detach().to(device='cpu').contiguous().view(torch.uint8).numpy().tobytes()
-
-        # Infer hidden_size / layer_count directly from the target core's catalog
         with PreparedWeightImporter.open(
             args.core, profiles=profiles, cache=configuration.directory('core_cache'),
             verify_payloads=False, load_payloads=False,
         ) as imp:
             cat0 = imp._catalogs[min(imp._catalogs)]
-            hidden_size = None
-            max_layer = -1
-            for name, v in cat0.views.items():
-                if name.startswith('weights.steering.layers[') and name.endswith('.basis'):
-                    hidden_size = int(v.shape[-1])
-                    idx_s = name.split('[', 1)[1].split(']', 1)[0]
-                    max_layer = max(max_layer, int(idx_s))
-                elif name == 'weights.guardrails.directions':
-                    hidden_size = int(v.shape[-1])
-            if hidden_size is None:
-                raise ValueError('source core catalog contains neither weights.steering.* nor weights.guardrails.* views')
-            layer_count = max(max_layer + 1, 40)
+            catalog_views = dict(cat0.views)
 
+        hidden_size, layer_count = _infer_sidecar_geometry(catalog_views)
         views: dict[str, bytes] = {}
         if args.steering_sidecar is not None:
-            from hyperflare_recipes.recipes.deepseek41.steering import SteeringSidecar
-
-            sc = SteeringSidecar.load(
-                args.steering_sidecar, torch.device('cpu'),
-                hidden_size=hidden_size, layer_count=layer_count,
+            views.update(
+                _extract_steering_views(
+                    args.steering_sidecar,
+                    catalog_views,
+                    hidden_size=hidden_size,
+                    layer_count=layer_count,
+                )
             )
-            for layer_idx, entry in sc.layers.items():
-                prefix = f'weights.steering.layers[{layer_idx}]'
-                if hasattr(entry, 'attention'):
-                    for bname in ('attention', 'shared'):
-                        br = getattr(entry, bname)
-                        if br is None:
-                            continue
-                        for field in (
-                            'basis', 'strength', 'read_basis', 'attention_gain_delta',
-                            'gate_dir', 'gate_params', 'gate_tau', 'gate_temp',
-                        ):
-                            val = getattr(br, field, None)
-                            if isinstance(val, torch.Tensor):
-                                views[f'{prefix}.{bname}.{field}'] = _tensor_bytes(val)
-                else:
-                    for field in ('vector', 'strength'):
-                        val = getattr(entry, field, None)
-                        if isinstance(val, torch.Tensor):
-                            views[f'{prefix}.{field}'] = _tensor_bytes(val)
-
         if args.guardrail_sidecar is not None:
-            from hyperflare_recipes.components.guardrails import GuardrailSidecar
-
-            gc = GuardrailSidecar.load(
-                args.guardrail_sidecar, torch.device('cpu'), hidden_size=hidden_size,
+            views.update(
+                _extract_guardrail_views(
+                    args.guardrail_sidecar,
+                    catalog_views,
+                    hidden_size=hidden_size,
+                )
             )
-            for field in ('directions', 'alphas', 'suppress_dirs', 'suppress_alphas', 'gate_dirs', 'gate_taus'):
-                val = getattr(gc, field, None)
-                if isinstance(val, torch.Tensor):
-                    views[f'weights.guardrails.{field}'] = _tensor_bytes(val)
 
         payload_patch_views(
             args.core, args.output, views=views, publisher=publisher, profiles=profiles,
