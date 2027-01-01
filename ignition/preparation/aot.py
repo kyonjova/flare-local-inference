@@ -2149,6 +2149,7 @@ def _share_artifacts(owned, group, ranks, root=None):
                 target = _resolve_shared_path(root, path)
                 _atomic_write_file(target, lambda file: file.write(payload[0]))
                 missing.discard(path)
+            payload[0] = None
 
 
 class ForwardCache:
@@ -3328,6 +3329,7 @@ class ForwardCache:
         paths = all_paths
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
         if coordinator.spans_hosts and all_hardware_match:
+            release_unused()
             _share_artifacts([sorted(owned) for owned in owned_by_rank],
                              group, ranks, root=share_root)
         error, sizes = None, None
