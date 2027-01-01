@@ -187,6 +187,9 @@ impl fmt::Display for Plan {
                 prefix.drain_on_shutdown,
                 prefix.max_age
             )?;
+            if let Some(input_bytes) = prefix.input_memory_bytes {
+                write!(f, " · input RAM {}", format_bytes(input_bytes))?;
+            }
             if prefix.pool_only_capture_buffer {
                 write!(f, " · private pool capture buffer")?;
             }

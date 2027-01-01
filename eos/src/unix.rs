@@ -1564,26 +1564,55 @@ pub fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
     cpus
 }
 
+/// Decode every CPU ID present in a Linux affinity word slice (host-endian `usize` words,
+/// matching the kernel `unsigned long[]` cpumask ABI on both little- and big-endian targets).
+#[cfg(target_os = "linux")]
+fn decode_cpu_mask_words(mask: &[usize]) -> Vec<usize> {
+    let bits_per_word = usize::BITS as usize;
+    let mut cpus = Vec::new();
+    for (word_idx, &word) in mask.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            cpus.push(word_idx * bits_per_word + bit);
+            bits &= bits - 1;
+        }
+    }
+    cpus
+}
+
 /// Process-initial allowed CPU list from `sched_getaffinity`, captured before
 /// any thread narrows its affinity via [`prefer_high_capacity_cpus`], so
-/// `taskset`/cgroup CPU sets (including sparse masks or offlined lower CPUs)
-/// are preserved and [`unpin_current_thread`] always restores the full initial
-/// mask rather than a narrowed high-capacity subset.
+/// `taskset`/cgroup CPU sets (including sparse masks, offlined lower CPUs, or
+/// kernels with `nr_cpu_ids > 1024`) are preserved and [`unpin_current_thread`]
+/// always restores the full initial mask rather than a narrowed subset.
 #[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> &'static [usize] {
     static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
     ALLOWED.get_or_init(|| {
         let mut cpus = Vec::new();
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-                cpus = decode_cpu_set(&set);
+        let word_bytes = std::mem::size_of::<usize>();
+        let mut size =
+            std::mem::size_of::<libc::cpu_set_t>().max(128).div_ceil(word_bytes) * word_bytes;
+        const MAX_MASK_BYTES: usize = 65536; // up to 524,288 CPUs
+        while size <= MAX_MASK_BYTES {
+            let mut buf = vec![0usize; size / word_bytes];
+            let rc = unsafe {
+                libc::sched_getaffinity(0, size, buf.as_mut_ptr() as *mut libc::cpu_set_t)
+            };
+            if rc == 0 {
+                cpus = decode_cpu_mask_words(&buf);
+                break;
             }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                size *= 2;
+                continue;
+            }
+            break;
         }
         if cpus.is_empty() {
-            let max_cpus =
-                (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
-            cpus.extend(0..online_cpus().min(max_cpus));
+            cpus.extend(0..online_cpus());
         }
         cpus
     })
@@ -1717,19 +1746,22 @@ pub fn prefer_high_capacity_cpus() {
 
 #[cfg(target_os = "linux")]
 fn set_thread_affinity(cpus: &[usize], context: &str) {
-    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let mut count = 0usize;
-    for &cpu in cpus {
-        if cpu < max_cpus {
-            unsafe { libc::CPU_SET(cpu, &mut set) };
-            count += 1;
-        }
-    }
-    if count == 0 {
+    let Some(&max_cpu) = cpus.iter().max() else {
         return;
+    };
+    let bits_per_word = usize::BITS as usize;
+    let word_bytes = std::mem::size_of::<usize>();
+    let min_words = (max_cpu / bits_per_word) + 1;
+    let min_default_words = std::mem::size_of::<libc::cpu_set_t>().div_ceil(word_bytes);
+    let words = min_words.max(min_default_words);
+    let mut buf = vec![0usize; words];
+    for &cpu in cpus {
+        buf[cpu / bits_per_word] |= 1usize << (cpu % bits_per_word);
     }
-    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
+    if unsafe {
+        libc::sched_setaffinity(0, words * word_bytes, buf.as_ptr() as *const libc::cpu_set_t)
+    } != 0
+    {
         eprintln!(
             "warning: sched_setaffinity({context}) failed: {}",
             std::io::Error::last_os_error()
