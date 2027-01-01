@@ -106,14 +106,170 @@ impl Drop for LoaderPermit<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PhysicalCoreKey {
+    /// Canonical sorted sibling CPU list from `topology/core_cpus_list` (or `thread_siblings_list`),
+    /// immune to multi-die `core_id` collisions and `-1` `physical_package_id` on VMs/ARM64.
+    SiblingMin(usize),
+    /// Fallback `(package, die, cluster, core)` using signed `i32` IDs.
+    TopologyIds(i32, i32, i32, i32),
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cpu_list_min(text: &str) -> Option<usize> {
+    text.trim()
+        .split(',')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.split('-').next()?.trim().parse::<usize>().ok())
+        .min()
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_i32(path: &str) -> Option<i32> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<i32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn physical_core_key_from_sysfs(cpu: usize) -> Option<PhysicalCoreKey> {
+    let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+    for file in ["core_cpus_list", "thread_siblings_list"] {
+        if let Ok(text) = std::fs::read_to_string(format!("{base}/{file}"))
+            && let Some(min_cpu) = parse_cpu_list_min(&text)
+        {
+            return Some(PhysicalCoreKey::SiblingMin(min_cpu));
+        }
+    }
+    let core = read_sysfs_i32(&format!("{base}/core_id"))?;
+    let pkg = read_sysfs_i32(&format!("{base}/physical_package_id")).unwrap_or(-1);
+    let die = read_sysfs_i32(&format!("{base}/die_id")).unwrap_or(0);
+    let cluster = read_sysfs_i32(&format!("{base}/cluster_id")).unwrap_or(0);
+    Some(PhysicalCoreKey::TopologyIds(pkg, die, cluster, core))
+}
+
+/// Count unique physical CPU cores across `cpus`, skipping offline CPUs whose
+/// sysfs topology files are unavailable rather than aborting the entire count.
+#[cfg(target_os = "linux")]
+fn count_physical_cores_with(
+    cpus: &[usize],
+    mut key_fn: impl FnMut(usize) -> Option<PhysicalCoreKey>,
+) -> Option<usize> {
+    let mut cores = std::collections::BTreeSet::new();
+    for &cpu in cpus {
+        if let Some(key) = key_fn(cpu) {
+            cores.insert(key);
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+/// Parse a Linux cgroup v2 `cpu.max` line (`"<quota> <period>"` or `"max <period>"`)
+/// into a positive whole-CPU quota cap (ceiling, matching `std::thread::available_parallelism`).
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v2_cpu_max(text: &str) -> Option<usize> {
+    let mut parts = text.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota: u64 = quota_str.parse().ok()?;
+    let period: u64 = parts.next()?.parse().ok()?;
+    if period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period).max(1) as usize)
+}
+
+/// Parse Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` into a positive CPU quota cap.
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v1_quota(quota_text: &str, period_text: &str) -> Option<usize> {
+    let quota: i64 = quota_text.trim().parse().ok()?;
+    let period: i64 = period_text.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    Some((quota as u64).div_ceil(period as u64).max(1) as usize)
+}
+
+/// Read the active cgroup CPU quota (if any) without consulting calling-thread
+/// affinity, so pinning a caller thread cannot poison process-global gather sizing.
+#[cfg(target_os = "linux")]
+fn cgroup_cpu_quota_limit() -> Option<usize> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut best: Option<usize> = None;
+    let mut record = |limit: usize| {
+        best = Some(best.map_or(limit, |prev| prev.min(limit)));
+    };
+    for line in cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (_id, controllers, rel) = (parts.next()?, parts.next()?, parts.next()?);
+        let rel = rel.trim_start_matches('/');
+        if controllers.is_empty() {
+            // cgroup v2 unified hierarchy: walk from leaf to root to capture ancestor limits.
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+            if !rel.is_empty() {
+                dir.push(rel);
+            }
+            loop {
+                if let Ok(text) = std::fs::read_to_string(dir.join("cpu.max"))
+                    && let Some(limit) = parse_cgroup_v2_cpu_max(&text)
+                {
+                    record(limit);
+                }
+                if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+                    break;
+                }
+            }
+        } else if controllers.split(',').any(|c| c == "cpu") {
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup/cpu");
+            if !rel.is_empty() {
+                dir.push(rel);
+            }
+            if let (Ok(q), Ok(p)) = (
+                std::fs::read_to_string(dir.join("cpu.cfs_quota_us")),
+                std::fs::read_to_string(dir.join("cpu.cfs_period_us")),
+            ) && let Some(limit) = parse_cgroup_v1_quota(&q, &p)
+            {
+                record(limit);
+            }
+        }
+    }
+    best
+}
+
+/// Count unique physical CPU cores visible in the process-initial allowed CPU set
+/// (`crate::os::allowed_cpus()`), immune to single-thread `pin_current_thread()` calls,
+/// multi-die `core_id` reuse, negative `physical_package_id`, offline CPUs, and
+/// `nr_cpu_ids > 1024`.
+///
+/// Cold-DRAM Engram gathers are memory-latency and L1D/L2 fill-buffer bound: running
+/// two gather threads on SMT siblings of the same physical core splits L1D MABs and
+/// increases barrier synchronization cost, whereas capping gather workers to one per
+/// physical core lets the SMT siblings serve Tokio, CUDA driver, Selene, and image
+/// decoding threads concurrently without contention.
+#[cfg(target_os = "linux")]
+fn physical_cores_in_affinity() -> Option<usize> {
+    count_physical_cores_with(crate::os::allowed_cpus(), physical_core_key_from_sysfs)
+}
+
 /// Default cap on CPU threads one RAM-resident gather fans out across.
 pub fn default_gather_threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
-        std::thread::available_parallelism()
+        #[cfg(target_os = "linux")]
+        let target = {
+            let allowed = crate::os::allowed_cpus();
+            let logical = allowed.len().max(1);
+            let phys = physical_cores_in_affinity()
+                .map(|p| p.min(logical))
+                .unwrap_or(logical);
+            cgroup_cpu_quota_limit().map_or(phys, |quota| phys.min(quota))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let target = std::thread::available_parallelism()
             .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, MAX_GATHER_THREADS)
+            .unwrap_or(1);
+        target.clamp(1, MAX_GATHER_THREADS)
     })
 }
 
@@ -2156,10 +2312,7 @@ fn gather_thread_count(work_items: usize) -> usize {
     if work_items < PARALLEL_GATHER_MIN_ROWS {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, MAX_GATHER_THREADS)
+    default_gather_threads()
         .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
 }
 
@@ -7180,5 +7333,52 @@ mod tests {
 
         // 4. Live sealed read-only mapping population succeeds end-to-end.
         unsafe { populate_resident_range(addr, len) }.unwrap();
+    }
+
+    #[test]
+    fn default_gather_threads_caps_to_physical_cores_within_affinity() {
+        let threads = default_gather_threads();
+        assert!(threads >= 1);
+        assert!(threads <= MAX_GATHER_THREADS);
+        #[cfg(target_os = "linux")]
+        {
+            let allowed = crate::os::allowed_cpus();
+            let phys = physical_cores_in_affinity()
+                .map(|p| p.min(allowed.len().max(1)))
+                .unwrap_or_else(|| allowed.len().max(1));
+            let expected = cgroup_cpu_quota_limit()
+                .map_or(phys, |q| phys.min(q))
+                .clamp(1, MAX_GATHER_THREADS);
+            assert_eq!(threads, expected);
+            assert!(gather_thread_count(PARALLEL_GATHER_MIN_ROWS * 64) <= threads);
+
+            // Multi-die duplicate core_id & negative package_id & offline CPU skipping:
+            assert_eq!(parse_cpu_list_min("0,16"), Some(0));
+            assert_eq!(parse_cpu_list_min("8-9,24-25"), Some(8));
+            assert_eq!(
+                count_physical_cores_with(&[0, 16, 1, 17, 99], |cpu| match cpu {
+                    0 | 16 => Some(PhysicalCoreKey::SiblingMin(0)),
+                    1 | 17 => Some(PhysicalCoreKey::SiblingMin(1)),
+                    _ => None, // offline CPU skipped instead of aborting
+                }),
+                Some(2)
+            );
+            assert_eq!(
+                count_physical_cores_with(&[0, 1, 2, 3], |cpu| Some(PhysicalCoreKey::TopologyIds(
+                    -1,
+                    (cpu / 2) as i32,
+                    0,
+                    (cpu % 2) as i32
+                ))),
+                Some(4)
+            );
+
+            // cgroup v2 & v1 quota parsers:
+            assert_eq!(parse_cgroup_v2_cpu_max("max 100000"), None);
+            assert_eq!(parse_cgroup_v2_cpu_max("200000 100000"), Some(2));
+            assert_eq!(parse_cgroup_v2_cpu_max("150000 100000"), Some(2));
+            assert_eq!(parse_cgroup_v1_quota("-1", "100000"), None);
+            assert_eq!(parse_cgroup_v1_quota("300000", "100000"), Some(3));
+        }
     }
 }
