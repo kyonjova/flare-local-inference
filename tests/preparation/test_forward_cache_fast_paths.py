@@ -502,9 +502,16 @@ def test_atomic_write_and_save_compiled_function_evict_page_cache(tmp_path, monk
         monkeypatch.setattr(os, "fdatasync", spy_fdatasync)
         monkeypatch.setattr(os, "posix_fadvise", spy_fadvise)
 
-    out1 = tmp_path / "stage-a.bin"
-    aot._atomic_write_file(out1, lambda f: f.write(b"compiled-stage-bytes"))
-    assert out1.read_bytes() == b"compiled-stage-bytes"
+    # Small metadata files below evict_min_bytes skip fdatasync and posix_fadvise.
+    small = tmp_path / "guard-small.bin"
+    aot._atomic_write_file(small, lambda f: f.write(b"tiny-guard"), evict_min_bytes=1024)
+    assert small.read_bytes() == b"tiny-guard"
+
+    # Large compiled-artifact broadcasts at/above evict_min_bytes sync and evict.
+    large = tmp_path / "stage-a.bin"
+    payload = b"x" * 2048
+    aot._atomic_write_file(large, lambda f: f.write(payload), evict_min_bytes=1024)
+    assert large.read_bytes() == payload
 
     class FakeArtifact:
         def save_compiled_function(self, path_str):
@@ -514,9 +521,14 @@ def test_atomic_write_and_save_compiled_function_evict_page_cache(tmp_path, monk
     aot._save_compiled_function(FakeArtifact(), out2)
     assert out2.read_bytes() == b"compiled-archive-bytes"
 
+    # Read-side helper evicts only large files and never calls fdatasync.
+    assert aot._read_bytes_and_evict(small, min_bytes=1024) == b"tiny-guard"
+    assert aot._read_bytes_and_evict(large, min_bytes=1024) == payload
+
     if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
         assert len(synced_fds) == 2
         assert evicted_calls == [
+            (0, 0, os.POSIX_FADV_DONTNEED),
             (0, 0, os.POSIX_FADV_DONTNEED),
             (0, 0, os.POSIX_FADV_DONTNEED),
         ]
