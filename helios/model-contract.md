@@ -527,8 +527,10 @@ thinking rather than naming the option.
 
 A core that declares no vocabulary takes the levels its frontend implements, and
 `GetCapabilities` derives the same list from that frontend rather than reading a
-declaration. DeepSeek encoders accept `low`, `high`, `xhigh`, `max` (V4.1 also
-accepts the integer form no string list covers), TMLv0 accepts the levels in
+declaration. DeepSeek V4 accepts `low`, `high`, `xhigh`, `max`; DeepSeek V4.1
+advertises `low`, `high`, `max` (plus integer scores `1..=100`, while protocol
+advisory `xhigh` resolves to `max` and legacy cores declaring `xhigh` remain
+loadable), TMLv0 accepts the levels in
 `src/frontend/tml.rs`, and a raw-text core accepts none. A Jinja core is probed
 by rendering its prepared template with `enable_thinking: true` and each of
 `low`, `medium`, `high`, `xhigh`, `max`, and once more with

@@ -1291,7 +1291,13 @@ impl Frontend {
         };
         let unsupported = match self.prompt_encoder {
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => declared.values.iter().find(
-                |value| value.as_str() != "none" && !deepseek::effort_levels().contains(&value.as_str()),
+                |value| {
+                    value.as_str() != "none"
+                        && !deepseek::supports_declared_effort_level(
+                            self.prompt_encoder,
+                            value.as_str(),
+                        )
+                },
             ),
             PromptEncoder::TmlV0 => declared
                 .values
@@ -1342,7 +1348,7 @@ impl Frontend {
             },
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
                 crate::model::contract::EnumValues {
-                    values: deepseek::effort_levels()
+                    values: deepseek::effort_levels(self.prompt_encoder)
                         .iter()
                         .copied()
                         .map(str::to_owned)
@@ -1388,7 +1394,7 @@ impl Frontend {
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => candidates
                 .iter()
                 .copied()
-                .find(|level| deepseek::effort_levels().contains(level))
+                .find(|level| deepseek::effort_levels(self.prompt_encoder).contains(level))
                 .ok_or_else(|| deepseek::invalid("unsupported reasoning effort")),
             PromptEncoder::RawText => Err(Error::admission(
                 crate::AdmissionError::Feature,
@@ -1519,14 +1525,26 @@ impl Frontend {
     }
 
     fn json_template_support(&self) -> JsonTemplateSupport {
-        if self.prompt_encoder != PromptEncoder::Jinja {
-            return JsonTemplateSupport {
-                json_schema: false,
-                json_object: false,
-                response_format_json_schema: false,
-                json_schema_alters_suffix: false,
-                response_format_alters_suffix: false,
-            };
+        match self.prompt_encoder {
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
+                return JsonTemplateSupport {
+                    json_schema: true,
+                    json_object: true,
+                    response_format_json_schema: false,
+                    json_schema_alters_suffix: false,
+                    response_format_alters_suffix: false,
+                };
+            }
+            PromptEncoder::Jinja => {}
+            PromptEncoder::TmlV0 | PromptEncoder::RawText => {
+                return JsonTemplateSupport {
+                    json_schema: false,
+                    json_object: false,
+                    response_format_json_schema: false,
+                    json_schema_alters_suffix: false,
+                    response_format_alters_suffix: false,
+                };
+            }
         }
         *self.json_template_support.get_or_init(|| {
             fn probe_bracketed<const N: usize>(
@@ -1693,7 +1711,7 @@ impl Frontend {
         })
     }
 
-    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    /// Whether the prompt encoder natively renders a `json_schema` option.
     pub fn renders_json_schema(&self) -> bool {
         self.json_template_support().json_schema
     }
@@ -1703,7 +1721,7 @@ impl Frontend {
         self.json_template_support().response_format_json_schema
     }
 
-    /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
+    /// Whether the prompt encoder natively reacts to `response_format = "json_object"`.
     pub fn renders_json_object_format(&self) -> bool {
         self.json_template_support().json_object
     }
@@ -3960,7 +3978,7 @@ mod tests {
         }
     }
 
-    fn role_frontend(guard: &str) -> Frontend {
+    pub(super) fn role_frontend(guard: &str) -> Frontend {
         template_frontend(format!(
             "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
         ))
@@ -4267,11 +4285,17 @@ mod tests {
 
     #[test]
     fn undeclared_encoders_report_their_own_reasoning_effort_vocabulary() {
-        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        for (encoder, expected) in [
+            (
+                PromptEncoder::DeepseekV4,
+                &["low", "high", "xhigh", "max"][..],
+            ),
+            (PromptEncoder::DeepseekV41, &["low", "high", "max"][..]),
+        ] {
             let mut frontend = role_frontend("- ");
             frontend.prompt_encoder = encoder;
             let vocabulary = frontend.reasoning_effort_vocabulary();
-            assert_eq!(vocabulary.values, ["low", "high", "xhigh", "max"]);
+            assert_eq!(vocabulary.values, expected);
             assert_eq!(vocabulary.default_value, "high");
             frontend
                 .defaults
@@ -4304,12 +4328,19 @@ mod tests {
         assert!(vocabulary.default_value.is_empty());
         assert!(raw.resolve_effort(&["low", "high"]).is_err());
 
-        // Native encoders reject declared string values they cannot encode, while accepting `none`.
+        // Native encoders reject declared string values they cannot encode, while accepting `none`
+        // (and legacy `"xhigh"` declarations on DeepSeek V4.1 for permanent core compatibility).
         for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
             let mut frontend = role_frontend("- ");
             frontend.prompt_encoder = encoder;
             let valid = frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
-                values: vec!["none".into(), "low".into(), "high".into(), "xhigh".into(), "max".into()],
+                values: vec![
+                    "none".into(),
+                    "low".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
                 default_value: "high".into(),
             }));
             valid.validate_declared_reasoning_effort().unwrap();

@@ -829,6 +829,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 Some(Effort::Medium)
             }
             Some("medium" | "high") => Some(Effort::High),
+            Some("xhigh") if protocol == Protocol::Chat && !chat_nested_effort => {
+                Some(Effort::Xhigh)
+            }
             Some("xhigh" | "max") => Some(Effort::Max),
             _ if protocol == Protocol::Chat && !chat_nested_effort => None,
             _ => return Err("unsupported reasoning effort".into()),
@@ -884,7 +887,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         && (chat_nested_effort
             || matches!(
                 body.get("reasoning_effort").and_then(Value::as_str),
-                Some("none" | "minimal" | "low" | "medium" | "high" | "max")
+                Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
             ));
     for key in [
         "documents",
@@ -910,6 +913,29 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .ok_or("chat_template_kwargs must be an object")?
                 .clone(),
         );
+    }
+    if has_format && options.constraint.is_none() {
+        if options
+            .template
+            .get("json_schema")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(
+                "response_format text conflicts with chat_template_kwargs json_schema".into(),
+            );
+        }
+        if let Some(existing) = options
+            .template
+            .get("response_format")
+            .filter(|v| !v.is_null())
+            && existing != "text"
+            && existing.get("type").and_then(Value::as_str) != Some("text")
+        {
+            return Err(
+                "response_format text conflicts with chat_template_kwargs response_format".into(),
+            );
+        }
+        options.explicit_text_format = true;
     }
     Ok((options, text_format))
 }
@@ -3443,9 +3469,9 @@ mod native_prompt_tests {
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "medium"}})), ds_high);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "high"}})), ds_high);
         let ds_xhigh = prepare_ds(json!({"reasoning_effort": "xhigh"}));
-        assert!(ds_xhigh.contains("Reasoning Effort: 75"));
         let ds_max = prepare_ds(json!({"reasoning_effort": "max"}));
         assert!(ds_max.contains("Reasoning Effort: 100"));
+        assert_eq!(ds_xhigh, ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
     }
@@ -6314,6 +6340,132 @@ SOURCE: /[\s\S]+/
         assert!(!with_obj.rendered_prompt.contains("<schema>"));
         assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
         assert!(with_obj.prompt.grammar.is_some());
+
+        // Cross-key json_object + chat_template_kwargs.json_schema must fail closed
+        // even on a Jinja template that only renders json_schema.
+        let decoded_conflict = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "response_format": {"type": "json_object"},
+                "chat_template_kwargs": {"json_schema": {"type": "array"}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded_conflict.request,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        // Explicit response_format="text" + chat_template_kwargs.json_schema must fail closed.
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "response_format": {"type": "text"},
+                    "chat_template_kwargs": {"json_schema": {"type": "object"}}
+                }),
+                false,
+            )
+            .is_err()
+        );
+
+        // Cross-key response_format=json_schema + conflicting chat_template_kwargs.response_format
+        // must fail closed even on Jinja templates.
+        let decoded_rf_conflict = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "s", "schema": {"type": "object"}}
+                },
+                "chat_template_kwargs": {
+                    "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "array"}}}
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded_rf_conflict.request,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        // Explicit response_format="text" must clear server template_defaults["json_schema"].
+        let root2 = std::env::temp_dir().join(format!(
+            "flare-json-schema-default-text-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root2).unwrap();
+        let asset2 = |name: &str, bytes: &[u8]| {
+            let path = root2.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let mut defaults = serde_json::Map::new();
+        defaults.insert("json_schema".into(), json!({"type": "object"}));
+        let frontend_with_default = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset2("tokenizer.json", &tok_bytes),
+                tokens: Default::default(),
+                chat_template: Some(asset2("chat_template.jinja", template.as_bytes())),
+            },
+            defaults,
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root2).unwrap();
+
+        let decoded_text = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "response_format": {"type": "text"}
+            }),
+            false,
+        )
+        .unwrap();
+        let text_req = crate::server::request::prepare_inference(
+            &frontend_with_default,
+            None,
+            &compiler,
+            &config,
+            &decoded_text.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !text_req.rendered_prompt.contains("<schema>"),
+            "explicit response_format=text must suppress server default json_schema prompt"
+        );
     }
 
     #[test]

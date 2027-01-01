@@ -947,7 +947,12 @@ fn session_turn_reasoning_effort_overrides_the_declared_default() {
         let mut template = serde_json::Map::new();
         crate::server::grpc::set_turn_reasoning_effort(&ds_frontend, &mut template, Some("xhigh"))
             .unwrap();
-        assert_eq!(template["reasoning_effort"], json!("xhigh"), "{encoder:?}");
+        let expected = if encoder == crate::frontend::PromptEncoder::DeepseekV41 {
+            json!("max")
+        } else {
+            json!("xhigh")
+        };
+        assert_eq!(template["reasoning_effort"], expected, "{encoder:?}");
     }
 }
 
