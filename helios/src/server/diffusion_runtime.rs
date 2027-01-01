@@ -2080,8 +2080,7 @@ impl DiffusionWorker {
             if &self.waiting[idx].request.cohort == cohort {
                 let item = self.waiting.remove(idx).unwrap();
                 if !item.is_cancelled() {
-                    item.fail(error.clone());
-                    self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    item.fail(&self.metrics, error.clone());
                 }
             } else {
                 idx += 1;
@@ -2116,8 +2115,8 @@ impl DiffusionWorker {
         }
         // Drop any leading cancelled items before selecting the next cohort.
         while self.waiting.front().is_some_and(IncomingDiffusion::is_cancelled) {
-            self.waiting.pop_front();
             self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            self.waiting.pop_front();
             admitted_any = true;
         }
         let Some(target) = self.waiting.front().map(|item| item.request.cohort.clone()) else {
@@ -6649,6 +6648,7 @@ pub(crate) mod tests {
                     seed: i,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }])
                 .unwrap();
             let mut completed = false;
@@ -6699,6 +6699,7 @@ pub(crate) mod tests {
                     seed: i,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }])
                 .unwrap();
             let mut saw_error = false;
@@ -7194,6 +7195,7 @@ pub(crate) mod tests {
             .pop()
             .unwrap();
         assert!(collect_first_byte(&mut g_bad).await.is_err());
+        assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), 1);
         assert!(runtime.healthy());
 
         // Recoverable Execution error (rolled back to Base, !poisoned, !undrained) must fail only
@@ -7207,6 +7209,7 @@ pub(crate) mod tests {
             collect_first_byte(&mut g_oom).await,
             Err(Error::Execution(_))
         ));
+        assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), 2);
         assert!(runtime.healthy());
 
         // Switching back to Base succeeds (already at Base after rollback, so no new switch needed).
@@ -7225,6 +7228,7 @@ pub(crate) mod tests {
             .pop()
             .unwrap();
         assert!(collect_first_byte(&mut g_poison).await.is_err());
+        assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), 3);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!runtime.healthy());
 
