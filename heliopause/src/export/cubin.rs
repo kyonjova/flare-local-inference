@@ -3206,8 +3206,6 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
 
     let mut stats = ConsolidationStats::default();
     let mut remap: HashMap<String, String> = HashMap::new();
-    let mut new_fat_modules: Vec<(String, Arc<[u8]>)> = Vec::new();
-    let mut consumed_modules: Vec<String> = Vec::new();
     let mut fat_counter = 0usize;
 
     for ((sm_arch, input_flags, ..), mut candidates) in by_arch {
@@ -3272,30 +3270,24 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
                 }
             };
             let mut fat_name = format!("fat-cubin-sm{sm_arch}-{fat_counter}");
-            while modules.contains_key(&fat_name)
-                || new_fat_modules.iter().any(|(n, _)| n == &fat_name)
-            {
+            while modules.contains_key(&fat_name) || remap.contains_key(&fat_name) {
                 fat_counter += 1;
                 fat_name = format!("fat-cubin-sm{sm_arch}-{fat_counter}");
             }
             fat_counter += 1;
             stats.consolidated_modules += bucket.items.len();
             stats.fat_cubins += 1;
+            // Release consumed standalone cubins as each bucket links instead of holding all
+            // pre-link and post-link module images resident simultaneously.
             for item in bucket.items {
-                remap.insert(item.name.clone(), fat_name.clone());
-                consumed_modules.push(item.name);
+                modules.remove(&item.name);
+                remap.insert(item.name, fat_name.clone());
             }
-            new_fat_modules.push((fat_name, Arc::from(cleaned)));
+            modules.insert(fat_name, Arc::from(cleaned));
         }
     }
 
     if !remap.is_empty() {
-        for name in consumed_modules {
-            modules.remove(&name);
-        }
-        for (name, image) in new_fat_modules {
-            modules.insert(name, image);
-        }
         for kernel in kernels.iter_mut() {
             if let Some(target) = remap.get(&kernel.module) {
                 kernel.module.clone_from(target);
