@@ -9077,6 +9077,51 @@ mod tests {
     }
 
     #[test]
+    fn chunk_end_checkpoint_leaves_free_pages_for_running_decode_growth() {
+        // The chunk end and the prompt end each take one free backing page, and the running decode
+        // needs five free pages to grow.
+        const ROWS: usize = 2;
+        const GROWTH: usize = 5;
+        for (free_pages, expected) in [(ROWS + GROWTH, Some(1536)), (ROWS + GROWTH - 1, None)] {
+            let mut scheduler = chunk_end_scheduler(4, false);
+            let backing: Vec<_> = (1020..1024).map(|page| page..page + 1).collect();
+            scheduler.share_snapshot_pages(&backing).unwrap();
+            // Its eviction would free enough pages for both rows and the growth.
+            publish_test_checkpoint(&mut scheduler, None, 50_000, 512, RetentionRole::Endpoint);
+            let handle = scheduler.admit(super::super::tests::spec(1664, 2)).unwrap();
+            let mut fence = 1;
+            plan_chunk_at(&mut scheduler, 1024, &mut fence);
+
+            let mut growing = super::super::tests::spec(64, 400);
+            growing.prompt.fill(70_000);
+            growing.growable_output = true;
+            let decoder = scheduler.admit(growing).unwrap();
+            let request = scheduler.request_mut(decoder).unwrap();
+            request.phase = RequestPhase::Decode;
+            request.consumed_tokens = 383;
+            request.scheduled_consumed = 383;
+            assert_eq!(scheduler.decode_growth_pages(), GROWTH);
+            // Free backing pages have the highest ids.
+            while scheduler.free_pages.len() > free_pages {
+                scheduler.free_pages.pop_first();
+            }
+
+            let step = plan_chunk_at(&mut scheduler, 1024, &mut fence);
+            let cut = step.checkpoint_plans[0].cut.map(|cut| cut.endpoint);
+            assert_eq!(cut, expected, "free_pages={free_pages}");
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            let request = scheduler.request(handle).unwrap();
+            assert_eq!(
+                request.checkpoint_capture.is_some(),
+                expected.is_some(),
+                "free_pages={free_pages}"
+            );
+            assert_eq!(scheduler.stats().checkpoint_skip_storage, 0);
+            assert!(scheduler.take_evictions().is_empty());
+        }
+    }
+
+    #[test]
     fn chunk_end_checkpoint_ends_the_last_full_chunk_before_the_anchor() {
         for (prompt, boundaries, expected) in [
             // One chunk, or two chunks that replay as one pair of frames.
