@@ -8410,11 +8410,10 @@ mod tests {
                 .iter_mut()
                 .find(|l| l.file == "engram/weights-rank-0.safetensors")
                 .unwrap();
-            fs::rename(
-                engram_tp2.join("engram/weights-rank-0.safetensors"),
-                engram_tp2.join("engram/tp1-weights.safetensors"),
-            )
-            .unwrap();
+            crate::core::cache::replace_sealed(
+                &engram_tp2.join("engram/weights-rank-0.safetensors"),
+                &engram_tp2.join("engram/tp1-weights.safetensors"),
+            );
             first_engram.file = "engram/tp1-weights.safetensors".into();
             let manifest = meta.primary().tensor(reader::MANIFEST).unwrap();
             let primary_path = engram_tp2.join("model.safetensors");
@@ -8441,7 +8440,7 @@ mod tests {
             writer.finish().unwrap();
             drop(out);
             drop(meta);
-            fs::rename(temp_primary, primary_path).unwrap();
+            crate::core::cache::replace_sealed(&temp_primary, &primary_path);
         }
         let engram_out = scratch.join("engram-assembled");
         assemble_deployments(&CombineRequest {
@@ -8835,7 +8834,7 @@ mod tests {
             )
             .unwrap();
         writer.finish().unwrap();
-        fs::rename(&temp, &primary_path).unwrap();
+        crate::core::cache::replace_sealed(&temp, &primary_path);
         encoded
     }
 

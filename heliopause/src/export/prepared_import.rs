@@ -1334,6 +1334,24 @@ impl PreparedCoreInner {
             .verified
             .rank(rank)
             .ok_or_else(|| invalid(format!("rank {rank} is not loaded in this prepared core")))?;
+        let alloc = body
+            .allocations
+            .iter()
+            .find(|a| a.name == allocation)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "adapter base span references missing allocation {allocation:?} on rank {rank}"
+                ))
+            })?;
+        let span_end = byte_offset
+            .checked_add(byte_length)
+            .ok_or_else(|| invalid("adapter base span offset overflow"))?;
+        if span_end > alloc.nbytes {
+            return Err(invalid(format!(
+                "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) exceeds allocation bounds ({} bytes)",
+                alloc.nbytes
+            )));
+        }
         let inits = schema::rank_signed_initializers(body)?;
         Ok(schema::base_span_metadata_commitment(
             &inits,
@@ -4400,7 +4418,7 @@ mod tests {
             context: Some(rwire::Context::default()),
             allocations: vec![pwire::Allocation {
                 name: "device-0".into(),
-                nbytes: 4096,
+                nbytes: 8192,
                 alignment: 256,
                 address: Some(0x0800_0000_0000),
                 memory: rwire::Memory::Device as i32,
@@ -4537,20 +4555,39 @@ mod tests {
             true,
         )
         .unwrap();
+        let inits = [schema::SignedInitializerSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0,
+            payload_id: *weight_id.as_bytes(),
+            source_offset: 0,
+            nbytes: 4096,
+        }];
         let got = opened.adapter_span_commitment(0, "device-0", 512, 2048).unwrap();
-        let expected = schema::base_span_metadata_commitment(
-            &[schema::SignedInitializerSpan {
-                allocation: "device-0".into(),
-                destination_offset: 0,
-                payload_id: *weight_id.as_bytes(),
-                source_offset: 0,
-                nbytes: 4096,
-            }],
-            "device-0",
-            512,
-            2048,
-        )
-        .unwrap();
+        let expected =
+            schema::base_span_metadata_commitment(&inits, "device-0", 512, 2048).unwrap();
         assert_eq!(got, expected);
+
+        // Sparse zero-run gaps inside allocation bounds commit deterministically without I/O.
+        let got_sparse = opened
+            .adapter_span_commitment(0, "device-0", 3072, 2048)
+            .unwrap();
+        let expected_sparse =
+            schema::base_span_metadata_commitment(&inits, "device-0", 3072, 2048).unwrap();
+        assert_eq!(got_sparse, expected_sparse);
+        assert_ne!(got_sparse, got);
+
+        let got_all_zero = opened
+            .adapter_span_commitment(0, "device-0", 4096, 4096)
+            .unwrap();
+        let expected_all_zero =
+            schema::base_span_metadata_commitment(&inits, "device-0", 4096, 4096).unwrap();
+        assert_eq!(got_all_zero, expected_all_zero);
+
+        // Missing allocation, out-of-bounds span, offset overflow, and zero length fail closed.
+        assert!(opened.adapter_span_commitment(0, "missing", 0, 64).is_err());
+        assert!(opened.adapter_span_commitment(0, "device-0", 8192, 1).is_err());
+        assert!(opened.adapter_span_commitment(0, "device-0", 4096, 4097).is_err());
+        assert!(opened.adapter_span_commitment(0, "device-0", u64::MAX, 1).is_err());
+        assert!(opened.adapter_span_commitment(0, "device-0", 0, 0).is_err());
     }
 }

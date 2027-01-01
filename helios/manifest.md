@@ -171,9 +171,13 @@ metadata structures:
   span modified by the rank's patch graphs (`allocation`, `fixed_va`,
   `byte_offset`, `byte_length`, and 32-byte `base_payload_sha256`).
   `base_payload_sha256` commits to the covering signed `RankBody.initializers`
-  slices (`(payload_id, source_offset, byte_length)`), allowing both offline
-  adapter core exporters and Helios discovery/loading to verify exact
-  base-weight layout and content compatibility with zero base-weight disk reads.
+  slices (`(payload_id, source_offset, byte_length)`) and omitted sparse zero
+  runs. During discovery and loading, Helios matches each span by GPU
+  virtual-address containment (`[fixed_va + byte_offset, fixed_va + byte_offset
+  + byte_length)`) against mapped non-pinned base allocations and verifies
+  `base_payload_sha256` against the containing allocation's signed initializers,
+  so sequential allocation-name changes across otherwise weight-compatible core
+  builds do not invalidate existing adapters.
 
 Adapter device allocations must occupy a fixed-VA window strictly disjoint from
 the base core's allocations and reservations, while separate adapters may reuse

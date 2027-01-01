@@ -248,21 +248,30 @@ impl DeviceLoadPlan {
     }
 
     /// Build a selective [`DeviceLoadPlan`] containing only the payload slices overlapping
-    /// `dirty_ranges` (half-open GPU VA `[start, end)` intervals).
+    /// `dirty_ranges` (half-open GPU VA `[start, end)` intervals), together with any disjoint
+    /// zero-filled VA intervals inside `dirty_ranges` not covered by payload chunks (sparse zero
+    /// runs omitted from `RankBody.initializers` and unwritten strided chunk holes).
     ///
     /// Every contiguous chunk overlapping any dirty interval is sliced down to the exact overlap
     /// `[ov_start, ov_end)`, preserving `O_DIRECT` alignment guarantees (`sub.read_range().2 <=
-    /// orig.read_range().2`). Any strided chunk overlapping a dirty interval is retained verbatim.
-    /// Fails closed if any byte in `dirty_ranges` is not covered by the reload plan.
-    pub(super) fn subset_for_va_ranges(&self, dirty_ranges: &[(u64, u64)]) -> Result<Self> {
+    /// orig.read_range().2`). Any strided chunk overlapping a dirty interval is retained verbatim
+    /// with `scan_span` cleared. Callers must validate that `dirty_ranges` lie within mapped
+    /// reloadable device allocations before invoking CUDA operations on the returned ranges.
+    pub(super) fn subset_for_va_ranges(
+        &self,
+        dirty_ranges: &[(u64, u64)],
+    ) -> Result<(Self, Vec<(u64, u64)>)> {
         let merged = crate::execution::merge_va_ranges(dirty_ranges.to_vec());
         if merged.is_empty() {
-            return Ok(Self {
-                chunks: Vec::new(),
-                plan: self.plan,
-                scan_spans: Vec::new(),
-                unified_memory: self.unified_memory,
-            });
+            return Ok((
+                Self {
+                    chunks: Vec::new(),
+                    plan: self.plan,
+                    scan_spans: Vec::new(),
+                    unified_memory: self.unified_memory,
+                },
+                Vec::new(),
+            ));
         }
         let mut selected = Vec::new();
         let mut covered: Vec<(u64, u64)> = Vec::new();
@@ -357,17 +366,26 @@ impl DeviceLoadPlan {
             }
         }
         let covered = crate::execution::merge_va_ranges(covered);
-        if covered != merged {
-            return Err(invalid(
-                "dirty adapter base VA ranges are not fully covered by the base reload plan",
-            ));
-        }
-        Ok(Self {
-            chunks: selected,
-            plan: self.plan,
-            scan_spans: Vec::new(),
-            unified_memory: self.unified_memory,
-        })
+        let zero_ranges = subtract_va_ranges(&merged, &covered);
+        Ok((
+            Self {
+                chunks: selected,
+                plan: self.plan,
+                scan_spans: Vec::new(),
+                unified_memory: self.unified_memory,
+            },
+            zero_ranges,
+        ))
+    }
+
+    /// Return all sub-intervals of `target_ranges` not covered by any chunk in this plan
+    /// (sparse zero runs omitted from `RankBody.initializers` and unwritten strided chunk holes).
+    pub(super) fn uncovered_va_ranges(
+        &self,
+        target_ranges: &[(u64, u64)],
+    ) -> Result<Vec<(u64, u64)>> {
+        let (_, zero_ranges) = self.subset_for_va_ranges(target_ranges)?;
+        Ok(zero_ranges)
     }
 
     /// Replace every chunk's container handle with a deduplicated direct-I/O handle so retaining
@@ -391,6 +409,36 @@ impl DeviceLoadPlan {
         }
         Ok(())
     }
+}
+
+/// Subtract sorted disjoint half-open `covered` intervals from sorted disjoint `need` intervals.
+pub(super) fn subtract_va_ranges(need: &[(u64, u64)], covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(n_start, n_end) in need {
+        if n_start >= n_end {
+            continue;
+        }
+        let mut cursor = n_start;
+        let first = covered.partition_point(|&(_, c_end)| c_end <= n_start);
+        for &(c_start, c_end) in &covered[first..] {
+            if c_start >= n_end {
+                break;
+            }
+            if c_start > cursor {
+                out.push((cursor, c_start));
+            }
+            if c_end > cursor {
+                cursor = c_end.min(n_end);
+            }
+            if cursor >= n_end {
+                break;
+            }
+        }
+        if cursor < n_end {
+            out.push((cursor, n_end));
+        }
+    }
+    out
 }
 
 /// Collect exact written virtual-address runs of one strided field overlapping `merged` (sorted,
@@ -8346,7 +8394,7 @@ mod tests {
     }
 
     #[test]
-    fn device_load_plan_subset_for_va_ranges_slices_multi_chunk_and_rejects_gaps() {
+    fn device_load_plan_subset_for_va_ranges_slices_multi_chunk_and_tracks_zero_gaps() {
         let dir = std::env::temp_dir().join(format!(
             "flare-dirty-subset-test-{}-{}",
             std::process::id(),
@@ -8419,13 +8467,14 @@ mod tests {
             unified_memory: false,
         };
 
-        // Empty dirty ranges -> empty plan (0 bytes).
-        let empty = plan.subset_for_va_ranges(&[]).unwrap();
+        // Empty dirty ranges -> empty plan and no zero gaps.
+        let (empty, empty_zeros) = plan.subset_for_va_ranges(&[]).unwrap();
         assert!(empty.chunks.is_empty());
         assert_eq!(empty.planned_bytes(), 0);
+        assert!(empty_zeros.is_empty());
 
         // Two dirty regions: one spanning chunks 0..1 (unaligned) and one inside chunk 3; chunk 2 skipped.
-        let sub = plan
+        let (sub, sub_zeros) = plan
             .subset_for_va_ranges(&[
                 (0x1000_0800, 0x1000_1400), // 3072 bytes across chunks 0 and 1
                 (0x1000_3200, 0x1000_3600), // 1024 bytes inside chunk 3
@@ -8434,6 +8483,7 @@ mod tests {
             .unwrap();
         assert_eq!(sub.chunks.len(), 3);
         assert_eq!(sub.planned_bytes(), 3072 + 1536);
+        assert!(sub_zeros.is_empty());
 
         // Verify exact sliced file offsets, destinations, and read_range bounds.
         assert_eq!(sub.chunks[0].file_offset, 512 + 0x800);
@@ -8446,15 +8496,24 @@ mod tests {
         assert_eq!(sub.chunks[2].nbytes, 0x600);
         assert!(sub.chunks[2].read_range().2 <= plan.chunks[3].read_range().2);
 
-        // Uncovered gap / tail overrun must fail closed.
-        assert!(plan.subset_for_va_ranges(&[(0x1000_3800, 0x1000_5000)]).is_err());
-        assert!(plan.subset_for_va_ranges(&[(0x2000_0000, 0x2000_1000)]).is_err());
+        // Uncovered sparse zero-run spans are returned in zero_ranges rather than rejected.
+        let (tail_sub, tail_zeros) = plan
+            .subset_for_va_ranges(&[(0x1000_3800, 0x1000_5000)])
+            .unwrap();
+        assert_eq!(tail_sub.planned_bytes(), 0x800);
+        assert_eq!(tail_zeros, vec![(0x1000_4000, 0x1000_5000)]);
+
+        let (all_zero_sub, all_zeros) = plan
+            .subset_for_va_ranges(&[(0x2000_0000, 0x2000_1000)])
+            .unwrap();
+        assert_eq!(all_zero_sub.planned_bytes(), 0);
+        assert_eq!(all_zeros, vec![(0x2000_0000, 0x2000_1000)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn subset_for_va_ranges_clears_strided_scan_span_and_rejects_stride_holes() {
+    fn subset_for_va_ranges_clears_strided_scan_span_and_tracks_stride_holes() {
         let dir = std::env::temp_dir().join(format!(
             "flare-subset-strided-test-{}",
             std::process::id()
@@ -8502,11 +8561,12 @@ mod tests {
             unified_memory: false,
         };
 
-        // 1. Exact written sub-run succeeds and clears `scan_span` to `None` while `scan_spans` is empty.
-        let sub = plan
+        // 1. Exact written sub-run succeeds with no zero gaps and clears `scan_span` to `None`.
+        let (sub, sub_zeros) = plan
             .subset_for_va_ranges(&[(0x2010, 0x2018), (0x2040, 0x2048)])
             .unwrap();
         assert!(sub.scan_spans.is_empty());
+        assert!(sub_zeros.is_empty());
         assert_eq!(sub.chunks.len(), 1);
         match &sub.chunks[0].target {
             ChunkTarget::Strided { fields, .. } => {
@@ -8515,13 +8575,26 @@ mod tests {
             other => panic!("expected strided chunk, got {:?}", std::mem::discriminant(other)),
         }
 
-        // 2. Dirty range inside an inter-inner hole or inter-record hole must fail closed.
-        assert!(plan.subset_for_va_ranges(&[(0x2008, 0x2010)]).is_err());
-        assert!(plan.subset_for_va_ranges(&[(0x2018, 0x2040)]).is_err());
-        // Spanning across an uncovered hole inside the outer bounding envelope must also fail closed.
-        assert!(plan.subset_for_va_ranges(&[(0x2000, 0x2018)]).is_err());
+        // 2. Dirty range inside an inter-inner or inter-record hole yields exact zero-fill gaps
+        //    rather than falsely crediting the bounding envelope as covered.
+        let (inner_hole_sub, inner_hole_zeros) =
+            plan.subset_for_va_ranges(&[(0x2008, 0x2010)]).unwrap();
+        assert!(inner_hole_sub.chunks.is_empty());
+        assert_eq!(inner_hole_zeros, vec![(0x2008, 0x2010)]);
 
-        // 3. Interleaved second field filling the inner hole [0x2008..0x2010) allows [0x2000..0x2018).
+        let (rec_hole_sub, rec_hole_zeros) =
+            plan.subset_for_va_ranges(&[(0x2018, 0x2040)]).unwrap();
+        assert!(rec_hole_sub.chunks.is_empty());
+        assert_eq!(rec_hole_zeros, vec![(0x2018, 0x2040)]);
+
+        // Spanning across an uncovered hole inside the outer bounding envelope selects the strided
+        // chunk and reports the exact inner hole for zeroing.
+        let (span_sub, span_zeros) = plan.subset_for_va_ranges(&[(0x2000, 0x2018)]).unwrap();
+        assert_eq!(span_sub.chunks.len(), 1);
+        assert_eq!(span_zeros, vec![(0x2008, 0x2010)]);
+
+        // 3. Interleaved second field filling the inner hole [0x2008..0x2010) leaves no zero gaps
+        //    for [0x2000..0x2018).
         let filler_field = StridedChunkField {
             destination_base: 0x2008,
             destination_stride: 64,
@@ -8549,22 +8622,23 @@ mod tests {
             scan_spans: vec![(0x2000, 0x2058)],
             unified_memory: false,
         };
-        let ok = interleaved_plan
+        let (ok, ok_zeros) = interleaved_plan
             .subset_for_va_ranges(&[(0x2000, 0x2018)])
             .unwrap();
         assert_eq!(ok.chunks.len(), 1);
+        assert!(ok_zeros.is_empty());
         match &ok.chunks[0].target {
             ChunkTarget::Strided { fields, .. } => {
                 assert!(fields.iter().all(|f| f.scan_span.is_none()));
             }
             _ => unreachable!(),
         }
-        // Inter-record hole [0x2018..0x2040) is still uncovered and fails closed.
-        assert!(
-            interleaved_plan
-                .subset_for_va_ranges(&[(0x2000, 0x2048)])
-                .is_err()
-        );
+        // Inter-record hole [0x2018..0x2040) is still uncovered and reported in zero_ranges.
+        let (inter_sub, inter_zeros) = interleaved_plan
+            .subset_for_va_ranges(&[(0x2000, 0x2048)])
+            .unwrap();
+        assert_eq!(inter_sub.chunks.len(), 1);
+        assert_eq!(inter_zeros, vec![(0x2018, 0x2040)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

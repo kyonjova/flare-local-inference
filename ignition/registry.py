@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
+from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -98,12 +99,22 @@ def snapshot_directory(
     if not hub_cache.is_dir():
         return exact
     for snapshot in revision_snapshots(hub_cache / name / "snapshots", checkpoint.revision):
-        if _snapshot_cached(snapshot, checkpoint.overlay, shard_names=shard_names):
+        if _snapshot_cached(
+            snapshot,
+            checkpoint.overlay,
+            shard_names=shard_names,
+            allow_patterns=checkpoint.allow_patterns,
+        ):
             return snapshot
     for repository in sorted(hub_cache.iterdir()):
         if repository.name != name and repository.name.casefold() == name.casefold():
             for snapshot in revision_snapshots(repository / "snapshots", checkpoint.revision):
-                if _snapshot_cached(snapshot, checkpoint.overlay, shard_names=shard_names):
+                if _snapshot_cached(
+                    snapshot,
+                    checkpoint.overlay,
+                    shard_names=shard_names,
+                    allow_patterns=checkpoint.allow_patterns,
+                ):
                     return snapshot
     return exact
 
@@ -171,6 +182,7 @@ def _snapshot_cached(
     overlay: CheckpointOverlay | None = None,
     *,
     shard_names: Callable[[Path], Sequence[str] | None] | None = None,
+    allow_patterns: Sequence[str] = (),
 ) -> bool:
     """Report whether every checkpoint file required by `snapshot` (and `overlay`, when set) is present.
 
@@ -194,7 +206,9 @@ def _snapshot_cached(
             inspect_indexed_checkpoint(snapshot)
             return True
         if _is_diffusers_snapshot(snapshot):
-            _diffusers_stored_bytes(snapshot, str(snapshot), require_complete=True)
+            _diffusers_stored_bytes(
+                snapshot, str(snapshot), require_complete=True, allow_patterns=allow_patterns
+            )
             return True
         from ignition.preparation.checkpoint import (
             parse_safetensors_index,
@@ -311,7 +325,12 @@ class ResolvedModel:
             _csf_stored_bytes(container, snapshot)
             return
         if _is_diffusers_snapshot(snapshot):
-            _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
+            _verify_diffusers_snapshot(
+                snapshot,
+                str(snapshot),
+                require_complete=require_complete,
+                allow_patterns=self.checkpoint.allow_patterns,
+            )
             return
         from ignition.preparation.checkpoint import (
             parse_safetensors_index,
@@ -349,6 +368,7 @@ class ResolvedModel:
             self.snapshot(hub_cache),
             self.checkpoint.overlay,
             shard_names=self.recipe.shard_names,
+            allow_patterns=self.checkpoint.allow_patterns,
         )
 
 
@@ -556,7 +576,33 @@ def _is_diffusers_snapshot(snapshot: Path) -> bool:
     return not (snapshot / "config.json").exists() and (snapshot / "model_index.json").is_file()
 
 
-def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
+def _diffusers_component_allowed(directory: str, allow_patterns: Sequence[str]) -> bool:
+    """Report whether any file under `directory/` can match `allow_patterns`."""
+    if not allow_patterns:
+        return True
+    for raw in allow_patterns:
+        pattern = raw.replace("\\", "/")
+        if pattern.endswith("/"):
+            pattern = f"{pattern}*"
+        if "/" in pattern:
+            first_segment, _ = pattern.split("/", 1)
+            if fnmatchcase(directory, first_segment):
+                return True
+        if (
+            fnmatchcase(f"{directory}/config.json", pattern)
+            or fnmatchcase(f"{directory}/model.safetensors", pattern)
+            or fnmatchcase(f"{directory}/diffusion_pytorch_model.safetensors", pattern)
+        ):
+            return True
+    return False
+
+
+def _diffusers_component_dirs(
+    snapshot: Path,
+    source: str,
+    *,
+    allow_patterns: Sequence[str] = (),
+) -> tuple[str, ...]:
     """Return validated single-segment component directory names declared in `model_index.json`."""
     from ignition.declaration import validate_relative_path
 
@@ -571,11 +617,21 @@ def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
     for name, component in metadata.items():
         if isinstance(name, str) and name.startswith("_"):
             continue
-        if (
+        is_standard = (
             isinstance(component, list)
             and len(component) == 2
             and all(isinstance(part, str) and part.strip() for part in component)
-        ):
+        )
+        is_modular = (
+            isinstance(component, list)
+            and len(component) == 3
+            and isinstance(component[0], str)
+            and bool(component[0].strip())
+            and isinstance(component[1], str)
+            and bool(component[1].strip())
+            and isinstance(component[2], dict)
+        )
+        if is_standard or is_modular:
             try:
                 canonical = validate_relative_path(name, "model_index.json component")
             except ValueError as error:
@@ -586,7 +642,8 @@ def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
                 raise UsageError(
                     f"{source} has invalid model_index.json component {name!r}: must be a single directory name"
                 )
-            components.append(canonical)
+            if _diffusers_component_allowed(canonical, allow_patterns):
+                components.append(canonical)
     return tuple(dict.fromkeys(components))
 
 
@@ -613,14 +670,22 @@ def _diffusers_dir_is_weight_bearing(entries: Sequence[Path]) -> bool:
     )
 
 
-def _verify_diffusers_snapshot(snapshot: Path, source: str, *, require_complete: bool) -> None:
+def _verify_diffusers_snapshot(
+    snapshot: Path,
+    source: str,
+    *,
+    require_complete: bool,
+    allow_patterns: Sequence[str] = (),
+) -> None:
     """Validate `model_index.json` and component weight indexes (and completeness when requested)."""
     if require_complete:
-        _diffusers_stored_bytes(snapshot, source, require_complete=True)
+        _diffusers_stored_bytes(
+            snapshot, source, require_complete=True, allow_patterns=allow_patterns
+        )
         return
     from ignition.preparation.checkpoint import parse_safetensors_index
 
-    component_dirs = _diffusers_component_dirs(snapshot, source)
+    component_dirs = _diffusers_component_dirs(snapshot, source, allow_patterns=allow_patterns)
     for directory in ("", *component_dirs):
         base = snapshot / directory if directory else snapshot
         if not base.is_dir():
@@ -658,9 +723,10 @@ def _diffusers_stored_bytes(
     hub_revision: str | None = None,
     hub_cache: Path | None = None,
     require_complete: bool = False,
+    allow_patterns: Sequence[str] = (),
 ) -> int:
     """Size native Diffusers root and declared component weights without downloading tensor payloads."""
-    component_dirs = _diffusers_component_dirs(snapshot, source)
+    component_dirs = _diffusers_component_dirs(snapshot, source, allow_patterns=allow_patterns)
     scan_dirs = ("", *component_dirs)
     total = 0
     found = False
@@ -1052,7 +1118,12 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
             if container is not None:
                 stored = _csf_stored_bytes(container, directory)
             elif _is_diffusers_snapshot(directory):
-                stored = _diffusers_stored_bytes(directory, str(directory), require_complete=True)
+                stored = _diffusers_stored_bytes(
+                    directory,
+                    str(directory),
+                    require_complete=True,
+                    allow_patterns=qualified.allow_patterns,
+                )
             elif (index := safetensors_index_path(directory)) is not None:
                 stored = _stored_bytes(index, str(directory))
             elif (single := safetensors_single_path(directory)) is not None:
@@ -1167,6 +1238,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                             hub_repository=repository,
                             hub_revision=hub_revision,
                             hub_cache=hub_cache,
+                            allow_patterns=qualified.allow_patterns,
                         )
                         if is_model_index else
                         _stored_bytes(index_path, model, hub_repository=repository, hub_revision=hub_revision)

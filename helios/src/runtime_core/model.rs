@@ -3888,6 +3888,7 @@ impl NativeModel {
                         vmm.adapter_view()
                             .fixed_allocations
                             .iter()
+                            .filter(|a| !a.pinned && a.nbytes > 0)
                             .map(|a| (a.name.clone(), (a.address, a.nbytes)))
                             .collect()
                     })

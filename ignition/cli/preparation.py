@@ -203,8 +203,11 @@ def fetch(model: ResolvedModel, hub_cache, *, progress_bars: bool = True) -> str
 
         if not progress_bars:
             disable_progress_bars()
+        kwargs = {}
+        if model.checkpoint.allow_patterns:
+            kwargs["allow_patterns"] = list(model.checkpoint.allow_patterns)
         return snapshot_download(model.checkpoint.repository, revision=model.checkpoint.revision,
-                                 cache_dir=hub_cache)
+                                 cache_dir=hub_cache, **kwargs)
     except Exception as error:  # noqa: BLE001 - Network, authorization, and disk failures share one exit code.
         raise FetchError(f"cannot download {model.checkpoint.repository} at revision"
                          f" {model.checkpoint.revision[:8]}: {error}") from error

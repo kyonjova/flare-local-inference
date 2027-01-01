@@ -711,7 +711,8 @@ pub struct NativeAdapterController {
     base_architecture: [i32; 2],
     base_tensor_parallel: u32,
     ranks: Vec<Weak<Mutex<RankVmmState>>>,
-    base_allocations: Vec<HashMap<String, (u64, usize)>>,
+    /// Per-rank mapped non-pinned fixed allocations sorted by ascending base virtual address.
+    base_allocations: Vec<Vec<(String, u64, usize)>>,
     base_reservations: Vec<Vec<(u64, u64)>>,
     base_initializers: Vec<Vec<SignedInitializerSpan>>,
     adapter_roots: Vec<PathBuf>,
@@ -734,6 +735,18 @@ impl NativeAdapterController {
         trust: AdapterTrustPolicy,
     ) -> Arc<Self> {
         let rank_count = ranks.len();
+        let base_allocations: Vec<Vec<(String, u64, usize)>> = base_allocations
+            .into_iter()
+            .map(|rank_map| {
+                let mut sorted: Vec<(String, u64, usize)> = rank_map
+                    .into_iter()
+                    .filter(|(_, (_, nbytes))| *nbytes > 0)
+                    .map(|(name, (addr, nbytes))| (name, addr, nbytes))
+                    .collect();
+                sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                sorted
+            })
+            .collect();
         Arc::new(Self {
             base_model_identity,
             base_architecture,
@@ -755,14 +768,21 @@ impl NativeAdapterController {
         })
     }
 
-    /// Verify every `AdapterBaseSpan` for one rank against its fixed allocations and signed
-    /// initializer metadata commitments, returning merged touched base VA intervals.
+    /// Verify every `AdapterBaseSpan` for one rank against its mapped non-pinned fixed
+    /// allocations (sorted by ascending base virtual address) and signed initializer metadata
+    /// commitments, returning merged touched base VA intervals.
+    ///
+    /// Spans resolve by virtual-address containment (`[fixed_va + byte_offset, fixed_va +
+    /// byte_offset + byte_length)`) rather than allocation name so an adapter exported against one
+    /// core build remains compatible with another build of the same weights whenever the patched
+    /// weight bytes occupy the exact same GPU virtual addresses, even if sequential allocation
+    /// names changed because of added resolution or scratch allocations.
     fn verify_rank_base_spans(
         &self,
         adapter_id: &str,
         rank_idx: usize,
         base_spans: &[super::protobuf::wire::AdapterBaseSpan],
-        base_allocs: &HashMap<&str, (u64, usize)>,
+        base_allocs: &[(&str, u64, usize)],
     ) -> Result<Vec<(u64, u64)>> {
         if base_spans.is_empty() {
             return Err(Error::admission(
@@ -778,42 +798,42 @@ impl NativeAdapterController {
         })?;
         let mut raw_base_va_spans = Vec::with_capacity(base_spans.len());
         for span in base_spans {
-            let &(base_va, base_nbytes) =
-                base_allocs.get(span.allocation.as_str()).ok_or_else(|| {
+            if span.byte_length == 0 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("adapter '{adapter_id}' declares empty base span on rank {rank_idx}"),
+                ));
+            }
+            let va_start = span
+                .fixed_va
+                .checked_add(span.byte_offset)
+                .ok_or_else(|| invalid("adapter base span VA overflow"))?;
+            let va_end = va_start
+                .checked_add(span.byte_length)
+                .ok_or_else(|| invalid("adapter base span VA end overflow"))?;
+            let idx = base_allocs.partition_point(|&(_, base_va, _)| base_va <= va_start);
+            let (alloc_name, alloc_va, _alloc_nbytes) = idx
+                .checked_sub(1)
+                .and_then(|i| base_allocs.get(i).copied())
+                .filter(|&(_, base_va, base_nbytes)| {
+                    base_va
+                        .checked_add(base_nbytes as u64)
+                        .is_some_and(|base_end| va_start >= base_va && va_end <= base_end)
+                })
+                .ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Invalid,
                         format!(
-                            "adapter '{adapter_id}' references missing base allocation {:?} on rank {rank_idx}",
-                            span.allocation
+                            "adapter '{adapter_id}' base span [0x{va_start:x}..0x{va_end:x}) ({:?}+0x{:x}, {} bytes) is not contained in any mapped base allocation on rank {rank_idx}",
+                            span.allocation, span.byte_offset, span.byte_length
                         ),
                     )
                 })?;
-            if base_va != span.fixed_va {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    format!(
-                        "adapter '{adapter_id}' base allocation {:?} fixed VA mismatch: expected 0x{:x}, base has 0x{:x}",
-                        span.allocation, span.fixed_va, base_va
-                    ),
-                ));
-            }
-            let span_end_off = span
-                .byte_offset
-                .checked_add(span.byte_length)
-                .ok_or_else(|| invalid("adapter base span offset overflow"))?;
-            if span_end_off > base_nbytes as u64 {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    format!(
-                        "adapter '{adapter_id}' base span exceeds allocation {:?} bounds ({span_end_off} > {base_nbytes})",
-                        span.allocation
-                    ),
-                ));
-            }
+            let actual_offset = va_start - alloc_va;
             let expected = base_span_metadata_commitment(
                 rank_inits,
-                &span.allocation,
-                span.byte_offset,
+                alloc_name,
+                actual_offset,
                 span.byte_length,
             )
             .map_err(|err| {
@@ -826,17 +846,11 @@ impl NativeAdapterController {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
                     format!(
-                        "adapter '{adapter_id}' base weight metadata commitment mismatch on {:?}+0x{:x} ({} bytes)",
-                        span.allocation, span.byte_offset, span.byte_length
+                        "adapter '{adapter_id}' base weight metadata commitment mismatch at [0x{va_start:x}..0x{va_end:x}) in base allocation {alloc_name:?}+0x{actual_offset:x} ({} bytes)",
+                        span.byte_length
                     ),
                 ));
             }
-            let va_start = base_va
-                .checked_add(span.byte_offset)
-                .ok_or_else(|| invalid("adapter base span VA overflow"))?;
-            let va_end = va_start
-                .checked_add(span.byte_length)
-                .ok_or_else(|| invalid("adapter base span VA end overflow"))?;
             raw_base_va_spans.push((va_start, va_end));
         }
         Ok(merge_va_ranges(raw_base_va_spans))
@@ -909,9 +923,9 @@ impl NativeAdapterController {
         // incompatible builds (e.g. BF16 vs MXFP8 sharing base_model_identity) are filtered out.
         for (rank_idx, rank_body) in ranks.iter().enumerate() {
             let base_alloc_owned = self.base_allocations.get(rank_idx)?;
-            let base_allocs: HashMap<&str, (u64, usize)> = base_alloc_owned
+            let base_allocs: Vec<(&str, u64, usize)> = base_alloc_owned
                 .iter()
-                .map(|(name, &spec)| (name.as_str(), spec))
+                .map(|(name, addr, nbytes)| (name.as_str(), *addr, *nbytes))
                 .collect();
             self.verify_rank_base_spans(&id, rank_idx, &rank_body.adapter_base_spans, &base_allocs)
                 .ok()?;
@@ -1109,12 +1123,14 @@ impl NativeAdapterController {
                     "cannot load adapter on a poisoned base rank",
                 ));
             }
-            // 1. Build base fixed-allocation map & forbidden VA intervals for this rank.
-            let base_allocs: HashMap<&str, (u64, usize)> = view
+            // 1. Build sorted patchable base fixed-allocation table & forbidden VA intervals.
+            let mut base_allocs: Vec<(&str, u64, usize)> = view
                 .fixed_allocations
                 .iter()
-                .map(|a| (a.name.as_str(), (a.address, a.nbytes)))
+                .filter(|a| !a.pinned && a.nbytes > 0)
+                .map(|a| (a.name.as_str(), a.address, a.nbytes))
                 .collect();
+            base_allocs.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             let mut forbidden_va: Vec<(u64, u64)> = view
                 .fixed_allocations
                 .iter()
@@ -1124,8 +1140,8 @@ impl NativeAdapterController {
                 forbidden_va.extend(res_list.iter().copied());
             }
 
-            // 2. Verify every AdapterBaseSpan matches the loaded base rank's exact allocation,
-            // fixed VA, bounds, and signed initializer metadata commitment (zero disk I/O).
+            // 2. Verify every AdapterBaseSpan matches the loaded base rank by GPU virtual address
+            // containment and signed initializer metadata commitment (zero disk I/O).
             let base_va_spans =
                 self.verify_rank_base_spans(&info.id, rank_idx, &base_spans, &base_allocs)?;
 
@@ -3058,5 +3074,95 @@ mod tests {
         fs::write(tmp.0.join("b/model.safetensors"), b"stub2").unwrap();
         let refreshed = ctrl.discover_compatible();
         assert!(refreshed.is_empty());
+    }
+
+    #[test]
+    fn verify_rank_base_spans_matches_by_virtual_address_across_allocation_renames() {
+        let payload_id = [0xab; 32];
+        // Base rank stores weights at 0x880_0000_0000 under `device-124`, while the adapter's old
+        // export-time allocation name `device-109` now belongs to a scratch buffer at another VA.
+        let inits = vec![SignedInitializerSpan {
+            allocation: "device-124".into(),
+            destination_offset: 0,
+            payload_id,
+            source_offset: 4096,
+            nbytes: 16384,
+        }];
+        let ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            1,
+            Vec::new(),
+            vec![HashMap::from([
+                ("device-109".to_owned(), (0x802_cb40_0000, 0x20_0000)),
+                ("device-124".to_owned(), (0x880_0000_0000, 16384)),
+            ])],
+            Vec::new(),
+            vec![inits.clone()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        );
+        let base_allocs: Vec<(&str, u64, usize)> = ctrl.base_allocations[0]
+            .iter()
+            .map(|(n, a, s)| (n.as_str(), *a, *s))
+            .collect();
+
+        let digest = base_span_metadata_commitment(&inits, "device-124", 1024, 4096).unwrap();
+
+        // 1. Renamed allocation (`device-109` -> `device-124`) at exact VA succeeds even when
+        //    `device-109` now names a different scratch allocation at another address.
+        let renamed_span = super::super::protobuf::wire::AdapterBaseSpan {
+            allocation: "device-109".into(),
+            fixed_va: 0x880_0000_0000,
+            byte_offset: 1024,
+            byte_length: 4096,
+            base_payload_sha256: digest.to_vec(),
+        };
+        let va_ranges = ctrl
+            .verify_rank_base_spans("style-a", 0, &[renamed_span.clone()], &base_allocs)
+            .unwrap();
+        assert_eq!(va_ranges, vec![(0x880_0000_0400, 0x880_0000_1400)]);
+
+        // 2. Shifted arena base VA with identical effective GPU VA [va_start, va_end) succeeds.
+        let shifted_base_span = super::super::protobuf::wire::AdapterBaseSpan {
+            allocation: "old-arena".into(),
+            fixed_va: 0x880_0000_0200,
+            byte_offset: 512,
+            byte_length: 4096,
+            base_payload_sha256: digest.to_vec(),
+        };
+        assert_eq!(
+            ctrl.verify_rank_base_spans("style-a", 0, &[shifted_base_span], &base_allocs)
+                .unwrap(),
+            vec![(0x880_0000_0400, 0x880_0000_1400)]
+        );
+
+        // 3. Altered weight commitment at the same VA fails closed.
+        let mut bad_digest = renamed_span.clone();
+        bad_digest.base_payload_sha256[0] ^= 0xff;
+        assert!(
+            ctrl.verify_rank_base_spans("style-a", 0, &[bad_digest], &base_allocs)
+                .is_err()
+        );
+
+        // 4. Span pointing to an unmapped VA, extending past allocation end, or zero length fails.
+        let unmapped = super::super::protobuf::wire::AdapterBaseSpan {
+            fixed_va: 0x900_0000_0000,
+            ..renamed_span.clone()
+        };
+        assert!(ctrl.verify_rank_base_spans("style-a", 0, &[unmapped], &base_allocs).is_err());
+
+        let overrun = super::super::protobuf::wire::AdapterBaseSpan {
+            byte_offset: 14000,
+            byte_length: 4096,
+            ..renamed_span.clone()
+        };
+        assert!(ctrl.verify_rank_base_spans("style-a", 0, &[overrun], &base_allocs).is_err());
+
+        let empty = super::super::protobuf::wire::AdapterBaseSpan {
+            byte_length: 0,
+            ..renamed_span
+        };
+        assert!(ctrl.verify_rank_base_spans("style-a", 0, &[empty], &base_allocs).is_err());
     }
 }

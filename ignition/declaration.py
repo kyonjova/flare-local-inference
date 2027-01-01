@@ -175,6 +175,9 @@ class Checkpoint:
     # Overlay packaging specification when this checkpoint packages sidecar files under an
     # overlay manifest beside carrier assets (at the checkpoint root or in `assets_subdir`).
     overlay: CheckpointOverlay | None = None
+    # Optional Hub filename glob allowlist narrowing snapshot downloads and Diffusers
+    # component completeness checks when a repository stores duplicate model partitions.
+    allow_patterns: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.context is not None and (
@@ -183,6 +186,10 @@ class Checkpoint:
             raise ValueError("checkpoint context must be a 64-aligned positive int32")
         if self.overlay is not None and not isinstance(self.overlay, CheckpointOverlay):
             raise ValueError("checkpoint overlay must be a CheckpointOverlay or None")
+        if not isinstance(self.allow_patterns, tuple) or any(
+            not isinstance(pattern, str) or not pattern.strip() for pattern in self.allow_patterns
+        ):
+            raise ValueError("checkpoint allow_patterns must be a tuple of nonempty pattern strings")
         for field_name in ("scale_compressed_device_bytes", "online_quantized_device_bytes"):
             mapping = getattr(self, field_name)
             if not isinstance(mapping, Mapping):

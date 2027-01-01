@@ -1939,9 +1939,13 @@ impl RankVmmState {
     /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
     /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
     ///
-    /// When `dirty_ranges` is `Some(ranges)`, reloads only the payload slices and relocations
-    /// overlapping `ranges` (returning `Ok(0)` immediately when `ranges` is empty). When `None`,
-    /// reloads every device payload chunk and relocation. Returns the total base bytes reloaded.
+    /// When `dirty_ranges` is `Some(ranges)`, validates that every byte lies inside mapped
+    /// non-pinned fixed allocations, zeros any sparse zero-initialized gaps or unwritten strided
+    /// holes within `ranges`, and reloads only the overlapping payload slices and relocations
+    /// (returning `Ok(0)` immediately when `ranges` is empty). When `None`, zeros uncovered sparse
+    /// weight gaps in payload-backed (`!pinned && preserve_in_level1`) allocations while preserving
+    /// runtime-published `capacity_target` and `tuning_output_spans`, then reloads every device
+    /// payload chunk and relocation. Returns the total base bytes restored (payload plus zeroed).
     pub(super) fn reload_base_weights_in_place(
         &mut self,
         dirty_ranges: Option<&[(u64, u64)]>,
@@ -1962,14 +1966,71 @@ impl RankVmmState {
             .reload_plan
             .as_ref()
             .ok_or_else(|| invalid("base core lacks retained payload reload plan"))?;
-        let merged_dirty = dirty_ranges.map(|ranges| crate::execution::merge_va_ranges(ranges.to_vec()));
-        let selective_plan = match merged_dirty.as_deref() {
+        let merged_dirty =
+            dirty_ranges.map(|ranges| crate::execution::merge_va_ranges(ranges.to_vec()));
+        let (selective_plan, zero_ranges) = match merged_dirty.as_deref() {
             Some([]) => return Ok(0),
-            Some(ranges) => Some(reload.device_plan.subset_for_va_ranges(ranges)?),
-            None => None,
+            Some(ranges) => {
+                let mapped_fixed_ranges = crate::execution::merge_va_ranges(
+                    self.fixed_allocations
+                        .iter()
+                        .filter(|alloc| !alloc.pinned && alloc.nbytes > 0)
+                        .filter_map(|alloc| {
+                            alloc
+                                .address
+                                .checked_add(alloc.nbytes as u64)
+                                .map(|end| (alloc.address, end))
+                        })
+                        .collect(),
+                );
+                if !payload::subtract_va_ranges(ranges, &mapped_fixed_ranges).is_empty() {
+                    return Err(invalid(
+                        "dirty adapter base VA ranges extend outside mapped fixed allocations",
+                    ));
+                }
+                let (plan, zeros) = reload.device_plan.subset_for_va_ranges(ranges)?;
+                (Some(plan), zeros)
+            }
+            None => {
+                let weight_alloc_ranges = crate::execution::merge_va_ranges(
+                    self.fixed_allocations
+                        .iter()
+                        .filter(|alloc| !alloc.pinned && alloc.preserve_in_level1 && alloc.nbytes > 0)
+                        .filter_map(|alloc| {
+                            alloc
+                                .address
+                                .checked_add(alloc.nbytes as u64)
+                                .map(|end| (alloc.address, end))
+                        })
+                        .collect(),
+                );
+                let mut preserved_runtime_spans =
+                    Vec::with_capacity(reload.tuning_output_spans.len() + 1);
+                if let Some((addr, _)) = reload.capacity_target {
+                    preserved_runtime_spans.push((addr, addr.saturating_add(16)));
+                }
+                for span in &reload.tuning_output_spans {
+                    if span.nbytes > 0 {
+                        preserved_runtime_spans.push((
+                            span.address,
+                            span.address.saturating_add(span.nbytes as u64),
+                        ));
+                    }
+                }
+                let preserved_runtime_spans =
+                    crate::execution::merge_va_ranges(preserved_runtime_spans);
+                let raw_zeros = reload
+                    .device_plan
+                    .uncovered_va_ranges(&weight_alloc_ranges)?;
+                let zeros = payload::subtract_va_ranges(&raw_zeros, &preserved_runtime_spans);
+                (None, zeros)
+            }
         };
         let active_plan = selective_plan.as_ref().unwrap_or(&reload.device_plan);
-        let bytes_reloaded = active_plan.planned_bytes();
+        let zero_bytes: u64 = zero_ranges
+            .iter()
+            .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+        let bytes_reloaded = active_plan.planned_bytes().saturating_add(zero_bytes);
         if bytes_reloaded == 0 && selective_plan.is_some() {
             return Ok(0);
         }
@@ -1983,6 +2044,22 @@ impl RankVmmState {
                 "cuCtxSynchronize(pre_adapter_base_reload)",
                 (self.driver.context_sync)(),
             )?;
+            for &(z_start, z_end) in &zero_ranges {
+                let z_len = usize::try_from(z_end - z_start)
+                    .map_err(|_| invalid("dirty zero-fill range exceeds address space"))?;
+                self.driver.check(
+                    "cuMemsetD8_v2(adapter_base_zero_gap)",
+                    (self.driver.zero)(z_start, 0, z_len),
+                )?;
+            }
+            if !zero_ranges.is_empty() {
+                // `cuMemsetD8_v2` runs on the legacy default stream while
+                // `load_device_plan_direct` copies on `CU_STREAM_NON_BLOCKING` streams.
+                self.driver.check(
+                    "cuCtxSynchronize(post_adapter_base_zero_gap)",
+                    (self.driver.context_sync)(),
+                )?;
+            }
             payload::load_device_plan_direct(&self.driver, &reload.source_path, active_plan)?;
             for reloc in &reload.relocations {
                 let apply = match merged_dirty.as_deref() {
@@ -13244,5 +13321,115 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         // Full reload (`None`) succeeds with 0 planned bytes and runs pre + post context sync.
         assert_eq!(rank_with_plan.reload_base_weights_in_place(None).unwrap(), 0);
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before + 2);
+    }
+
+    #[test]
+    fn reload_base_weights_in_place_zeros_sparse_gaps_and_preserves_runtime_spans() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        static SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ZERO_CALLS: Mutex<Vec<(u64, u8, usize)>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn record_sync() -> std::ffi::c_int {
+            SYNC_CALLS.fetch_add(1, AtomicOrdering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn record_zero(dst: u64, val: u8, nbytes: usize) -> std::ffi::c_int {
+            ZERO_CALLS.lock().unwrap().push((dst, val, nbytes));
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.context_sync = record_sync;
+        stub.zero = record_zero;
+        let driver = Arc::new(stub);
+
+        // Allocation layout:
+        //   - "weights" [0x10000..0x14000): preserve_in_level1=true, zero_on_level2_wake=true
+        //       payload covers nothing in this empty-plan test; capacity_target at [0x11000..0x11010)
+        //       and tuning_output_spans at [0x12000..0x12100) must be excluded on full reload.
+        //   - "scratch" [0x20000..0x22000): preserve_in_level1=false (never zeroed on full reload).
+        //   - "roce"    [0x30000..0x31000): pinned=true (rejected on selective, skipped on full).
+        let mut rank = RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            null_mut(),
+            null_mut(),
+            0,
+            vec![
+                FixedVmmAllocation {
+                    name: "weights".into(),
+                    address: 0x10000,
+                    nbytes: 0x4000,
+                    pinned: false,
+                    preserve_in_level1: true,
+                    zero_on_level2_wake: true,
+                },
+                FixedVmmAllocation {
+                    name: "scratch".into(),
+                    address: 0x20000,
+                    nbytes: 0x2000,
+                    pinned: false,
+                    preserve_in_level1: false,
+                    zero_on_level2_wake: true,
+                },
+                FixedVmmAllocation {
+                    name: "roce".into(),
+                    address: 0x30000,
+                    nbytes: 0x1000,
+                    pinned: true,
+                    preserve_in_level1: false,
+                    zero_on_level2_wake: false,
+                },
+            ],
+            Some(DeviceReloadPlan {
+                source_path: PathBuf::from("/nonexistent"),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: Some((0x11000, [1, 2])),
+                tuning_output_spans: vec![TuningOutputSpan {
+                    address: 0x12000,
+                    nbytes: 0x100,
+                    replayed_on_cold_wake: false,
+                }],
+                cold_wake: None,
+            }),
+        );
+
+        // 1. Selective reload rejects pinned and out-of-bounds ranges before touching CUDA.
+        ZERO_CALLS.lock().unwrap().clear();
+        let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        assert!(rank.reload_base_weights_in_place(Some(&[(0x30000, 0x30100)])).is_err());
+        assert!(rank.reload_base_weights_in_place(Some(&[(0x13800, 0x14800)])).is_err());
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before);
+        assert!(ZERO_CALLS.lock().unwrap().is_empty());
+
+        // 2. Selective reload inside mapped fixed allocation zeros the exact sparse zero gap and
+        //    executes pre-reload, post-zero, and post-reload context syncs (3 total).
+        let restored = rank
+            .reload_base_weights_in_place(Some(&[(0x10200, 0x10600)]))
+            .unwrap();
+        assert_eq!(restored, 0x400);
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
+        assert_eq!(
+            *ZERO_CALLS.lock().unwrap(),
+            vec![(0x10200, 0, 0x400)]
+        );
+
+        // 3. Full reload (`None`) zeros only uncovered gaps inside `!pinned && preserve_in_level1`
+        //    allocations, skips scratch and pinned allocations, and excludes `capacity_target` and
+        //    `tuning_output_spans`.
+        ZERO_CALLS.lock().unwrap().clear();
+        let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        let full_restored = rank.reload_base_weights_in_place(None).unwrap();
+        assert_eq!(full_restored, 0x4000 - 0x10 - 0x100);
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
+        assert_eq!(
+            *ZERO_CALLS.lock().unwrap(),
+            vec![
+                (0x10000, 0, 0x1000),
+                (0x11010, 0, 0x0ff0),
+                (0x12100, 0, 0x1f00),
+            ]
+        );
     }
 }
