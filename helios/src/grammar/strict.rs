@@ -12519,6 +12519,7 @@ SOURCE: /[\s\S]+/
                     tools: Vec::new(),
                 },
                 structured_allows_tools: false,
+                allow_undeclared_tools: false,
             })
             .unwrap()
         };
