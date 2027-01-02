@@ -5286,7 +5286,7 @@ fn visit_node_references(
     node: &wire::Node,
     kernels: &[Kernel],
     reach: &Reachability,
-    mut visit: impl FnMut(&str, u64, u64, bool),
+    mut visit: impl FnMut(&str, u64, u64, bool, bool),
 ) {
     use wire::node::Operation;
     match &node.operation {
@@ -5297,7 +5297,7 @@ fn visit_node_references(
             for (pos, blob) in kernel.arguments.iter().enumerate() {
                 for reloc in &blob.relocations {
                     if let Some(target) = reloc.target.as_ref() {
-                        visit(&target.allocation, target.offset, 1, true);
+                        visit(&target.allocation, target.offset, 1, true, false);
                     }
                 }
                 let numeric = kernel_args
@@ -5310,14 +5310,22 @@ fn visit_node_references(
                         .map(|&(start, end)| (start as u64, end as u64))
                         .collect(),
                 );
+                // CUDA 64-bit pointer parameters are 8-byte aligned. Scanning unaligned
+                // byte offsets (`windows(8)`) inside opaque parameter structs (such as
+                // cuBLASLt `nvjet_*` kernels) aliases adjacent 32-bit integers into the
+                // mapped-host address window (`0x0c00_0000_0000`).
                 for (start, end) in
                     super::reachability::subtract_ranges(0, blob.data.len() as u64, &excluded)
                 {
-                    for bytes in blob.data[start as usize..end as usize].windows(8) {
-                        let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
+                    let mut off = ((start + 7) & !7) as usize;
+                    let end_usize = end as usize;
+                    while off + 8 <= end_usize {
+                        let pointer =
+                            u64::from_le_bytes(blob.data[off..off + 8].try_into().unwrap());
                         if let Some((allocation, offset)) = reach.resolve_address(pointer) {
-                            visit(allocation, offset, 1, true);
+                            visit(allocation, offset, 1, true, true);
                         }
+                        off += 8;
                     }
                 }
             }
@@ -5325,7 +5333,7 @@ fn visit_node_references(
                 if let Some(blob) = attr.value.as_ref() {
                     for reloc in &blob.relocations {
                         if let Some(target) = reloc.target.as_ref() {
-                            visit(&target.allocation, target.offset, 1, false);
+                            visit(&target.allocation, target.offset, 1, false, false);
                         }
                     }
                 }
@@ -5334,10 +5342,10 @@ fn visit_node_references(
         Some(Operation::Copy(copy)) => {
             let extent = copy.nbytes.max(1);
             if let Some(src) = copy.source.as_ref() {
-                visit(&src.allocation, src.offset, extent, false);
+                visit(&src.allocation, src.offset, extent, false, false);
             }
             if let Some(dst) = copy.destination.as_ref() {
-                visit(&dst.allocation, dst.offset, extent, true);
+                visit(&dst.allocation, dst.offset, extent, true, false);
             }
         }
         Some(Operation::Memset(memset)) => {
@@ -5346,7 +5354,7 @@ fn visit_node_references(
                 .saturating_mul(memset.height)
                 .max(1);
             if let Some(dst) = memset.destination.as_ref() {
-                visit(&dst.allocation, dst.offset, extent, true);
+                visit(&dst.allocation, dst.offset, extent, true, false);
             }
         }
         Some(Operation::BatchMemOp(batch)) => {
@@ -5354,7 +5362,7 @@ fn visit_node_references(
                 if let Some(addr) = op.address.as_ref() {
                     let may_write = matches!(op.operation, 2 | 5);
                     let width = if matches!(op.operation, 4 | 5) { 8 } else { 4 };
-                    visit(&addr.allocation, addr.offset, width, may_write);
+                    visit(&addr.allocation, addr.offset, width, may_write, false);
                 }
             }
         }
@@ -5377,8 +5385,19 @@ fn reference_hits_span(
     allocation: &str,
     offset: u64,
     nbytes: u64,
+    raw_kernel_arg: bool,
     span: &EngramRequestBufferSpan,
 ) -> bool {
+    if raw_kernel_arg {
+        // Raw kernel parameter structs on Linux can carry 8-byte aligned 32-bit integer
+        // dimension pairs `(small_dim, 3072)` whose bit pattern `0x0000_0c00_0000_xxxx`
+        // collides with interior offsets of `HOST_BASE` (`0x0c00_0000_0000`). Real Engram
+        // request kernels pass either the mailbox base pointer (`span.start`) or the
+        // trailing 8-byte sequence-flag word (`span.end - 8`).
+        return allocation == span.allocation
+            && (offset == span.start
+                || (span.end >= span.start + 8 && offset == span.end - 8));
+    }
     reference_hits_range(allocation, offset, nbytes, &span.allocation, span.start, span.end)
 }
 
@@ -5415,34 +5434,39 @@ impl PendingEngramPublishCheck {
         for (idx, node) in nodes.iter().enumerate() {
             seen_node_allocs.clear();
             touched_spans.fill(false);
-            visit_node_references(node, kernels, reach, |alloc, offset, nbytes, may_write| {
-                if seen_node_allocs.insert(alloc.to_owned()) {
-                    node_allocs[idx].push(alloc.to_owned());
-                }
-                if direct_span_cross_rank[idx].is_none()
-                    && let Some(hit) = cross_rank_spans.iter().find(|span| {
-                        reference_hits_range(
-                            alloc,
-                            offset,
-                            nbytes,
-                            &span.allocation,
-                            span.start,
-                            span.end,
-                        )
-                    })
-                {
-                    direct_span_cross_rank[idx] = Some(hit.allocation.clone());
-                }
-                if may_write {
-                    for (span_idx, span) in request_buffers.iter().enumerate() {
-                        if !touched_spans[span_idx]
-                            && reference_hits_span(alloc, offset, nbytes, span)
-                        {
-                            touched_spans[span_idx] = true;
+            visit_node_references(
+                node,
+                kernels,
+                reach,
+                |alloc, offset, nbytes, may_write, raw_kernel_arg| {
+                    if seen_node_allocs.insert(alloc.to_owned()) {
+                        node_allocs[idx].push(alloc.to_owned());
+                    }
+                    if direct_span_cross_rank[idx].is_none()
+                        && let Some(hit) = cross_rank_spans.iter().find(|span| {
+                            reference_hits_range(
+                                alloc,
+                                offset,
+                                nbytes,
+                                &span.allocation,
+                                span.start,
+                                span.end,
+                            )
+                        })
+                    {
+                        direct_span_cross_rank[idx] = Some(hit.allocation.clone());
+                    }
+                    if may_write {
+                        for (span_idx, span) in request_buffers.iter().enumerate() {
+                            if !touched_spans[span_idx]
+                                && reference_hits_span(alloc, offset, nbytes, raw_kernel_arg, span)
+                            {
+                                touched_spans[span_idx] = true;
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             for (span_idx, &touched) in touched_spans.iter().enumerate() {
                 if touched {
                     publish_nodes_by_span[span_idx].push(idx);
@@ -10642,5 +10666,94 @@ extern "C" __global__ void plain_noop(int* out) {
         assert!(err_prologue_split.contains("node 3"), "{err_prologue_split}");
         assert!(err_prologue_split.contains("node 2"), "{err_prologue_split}");
         assert!(err_prologue_split.contains("peer_buf"), "{err_prologue_split}");
+
+        // 14. Opaque cuBLASLt-style kernel parameter structs containing adjacent 32-bit
+        // integers (such as `(4, 12)` at an unaligned byte offset or `(128, 3072)` /
+        // `(1, 3072)` / `(3072, 3072)` colliding with interior offsets of `HOST_BASE`
+        // `0x0c00_0000_0000`) must not be misclassified as Engram mailbox publications,
+        // while a deferred publish passing the exact base or flag word still fails.
+        let mut allocs_host0 = allocs.clone();
+        allocs_host0.push(allocation("host-0", 0x0c00_0000_0000, 0x6_1000));
+        let reach_host0 = Reachability::new(&allocs_host0, &[], &[], &[]).unwrap();
+        let spans_host0 = vec![
+            EngramRequestBufferSpan {
+                buffer_name: "engram_1_requests".into(),
+                allocation: "host-0".into(),
+                start: 0,
+                end: 0x6_0008,
+            },
+            EngramRequestBufferSpan {
+                buffer_name: "engram_14_requests".into(),
+                allocation: "host_mb".into(),
+                start: 4096,
+                end: 8192,
+            },
+        ];
+        // Build a 64-byte opaque parameter struct reproducing:
+        // - bytes 24..32 = 0, bytes 32..40 = (4u32, 12u32) -> unaligned offset 31 = 0x0c00_0000_0400
+        // - bytes 40..48 = (128u32, 3072u32) -> aligned 0x0c00_0000_0080 (interior host-0 + 0x80)
+        // - bytes 48..56 = (1u32, 3072u32) -> aligned 0x0c00_0000_0001 (interior host-0 + 0x1)
+        // - bytes 56..64 = (3072u32, 3072u32) -> aligned 0x0c00_0000_0c00 (interior host-0 + 0xc00)
+        let mut nvjet_param = vec![0u8; 64];
+        nvjet_param[32..36].copy_from_slice(&4u32.to_le_bytes());
+        nvjet_param[36..40].copy_from_slice(&12u32.to_le_bytes());
+        nvjet_param[40..44].copy_from_slice(&128u32.to_le_bytes());
+        nvjet_param[44..48].copy_from_slice(&3072u32.to_le_bytes());
+        nvjet_param[48..52].copy_from_slice(&1u32.to_le_bytes());
+        nvjet_param[52..56].copy_from_slice(&3072u32.to_le_bytes());
+        nvjet_param[56..60].copy_from_slice(&3072u32.to_le_bytes());
+        nvjet_param[60..64].copy_from_slice(&3072u32.to_le_bytes());
+        let make_nvjet_node = || wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![1, 1, 1],
+                block: vec![1, 1, 1],
+                shared: 0,
+                arguments: vec![wire::Blob {
+                    data: nvjet_param.clone(),
+                    relocations: vec![],
+                }],
+                attributes: vec![],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        };
+        let nodes_nvjet_ok = vec![
+            make_raw_kernel2(2, 0x0c00_0000_0000, 0x5000_1000), // 0: fused publish L1 + L14
+            make_raw_kernel2(2, 0x4000, 0x8_3008),              // 1: Layer 0 RoCE collective
+            make_nvjet_node(),                                  // 2: Layer 20 cuBLASLt GEMM
+        ];
+        validate_graph_engram_publish_ordering(
+            "packed-terminal-prefill-b16-w128-p2048",
+            &nodes_nvjet_ok,
+            &[edge(0, 1), edge(1, 2)],
+            &kernels,
+            &reach_host0,
+            &spans_host0,
+            &cross_rank,
+        )
+        .unwrap();
+
+        // A real deferred flag-word write (`span.end - 8` = 0x0c00_0006_0000) after RoCE work
+        // is still rejected.
+        let nodes_deferred_flag = vec![
+            make_raw_kernel(0, 0x5000_1000),      // 0: publish L14
+            make_raw_kernel2(2, 0x4000, 0x8_3008), // 1: Layer 0 RoCE collective
+            make_raw_kernel(0, 0x0c00_0006_0000), // 2: deferred L1 flag-word publish
+        ];
+        let err_flag = validate_graph_engram_publish_ordering(
+            "packed-terminal-prefill-b16-w128-p2048",
+            &nodes_deferred_flag,
+            &[edge(0, 1), edge(1, 2)],
+            &kernels,
+            &reach_host0,
+            &spans_host0,
+            &cross_rank,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_flag.contains("engram_1_requests"), "{err_flag}");
+        assert!(err_flag.contains("node 2"), "{err_flag}");
     }
 }
