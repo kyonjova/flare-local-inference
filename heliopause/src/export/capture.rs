@@ -5388,6 +5388,7 @@ fn reference_hits_span(
 struct PendingEngramPublishCheck {
     graph_name: String,
     preds: Vec<Vec<usize>>,
+    succs: Vec<Vec<usize>>,
     node_allocs: Vec<Vec<String>>,
     direct_span_cross_rank: Vec<Option<String>>,
     publish_spans: Vec<(String, Vec<usize>)>,
@@ -5458,16 +5459,19 @@ impl PendingEngramPublishCheck {
             return None;
         }
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for edge in edges {
             let src = edge.source as usize;
             let dst = edge.destination as usize;
             if src < nodes.len() && dst < nodes.len() {
                 preds[dst].push(src);
+                succs[src].push(dst);
             }
         }
         Some(Self {
             graph_name: graph_name.to_owned(),
             preds,
+            succs,
             node_allocs,
             direct_span_cross_rank,
             publish_spans,
@@ -5494,13 +5498,38 @@ impl PendingEngramPublishCheck {
         if cross_rank_nodes.iter().all(Option::is_none) {
             return Ok(());
         }
+        // Mark every node strictly reachable after any Engram request-mailbox publication.
+        // Pre-decoder collectives (such as `PreparedGeneration.validation` before `batch.begin`)
+        // precede all Engram publications and therefore have `after_engram_publish[node] == false`.
+        // Rejecting cross-rank nodes with `after_engram_publish[node] == true` ahead of a later
+        // Engram publication catches mid-graph split-publish without rejecting prologue validation.
+        let mut after_engram_publish = vec![false; self.node_allocs.len()];
+        let mut fwd_stack = Vec::new();
+        for (_, publish_nodes) in &self.publish_spans {
+            for &pub_node in publish_nodes {
+                for &next in &self.succs[pub_node] {
+                    if !after_engram_publish[next] {
+                        after_engram_publish[next] = true;
+                        fwd_stack.push(next);
+                    }
+                }
+            }
+        }
+        while let Some(cur) = fwd_stack.pop() {
+            for &next in &self.succs[cur] {
+                if !after_engram_publish[next] {
+                    after_engram_publish[next] = true;
+                    fwd_stack.push(next);
+                }
+            }
+        }
         let mut visited = vec![false; self.node_allocs.len()];
         let mut stack = Vec::new();
         for (buffer_name, publish_nodes) in &self.publish_spans {
             visited.fill(false);
             stack.clear();
             for &pub_node in publish_nodes {
-                if !visited[pub_node] {
+                if after_engram_publish[pub_node] && !visited[pub_node] {
                     visited[pub_node] = true;
                     stack.push((pub_node, pub_node));
                 }
@@ -5508,12 +5537,12 @@ impl PendingEngramPublishCheck {
             while let Some((cur, pub_node)) = stack.pop() {
                 if let Some(peer_alloc) = cross_rank_nodes[cur] {
                     return Err(invalid(format!(
-                        "graph {:?} publishes Engram request mailbox {:?} at node {pub_node} after cross-rank peer/collective node {cur} (allocation {peer_alloc:?}); publish all Engram request mailboxes before cross-rank P2P or collective work",
+                        "graph {:?} defers Engram request mailbox {:?} at node {pub_node} after cross-rank peer/collective node {cur} (allocation {peer_alloc:?}); publish all Engram request mailboxes together without intervening cross-rank P2P or collective work",
                         self.graph_name, buffer_name
                     )));
                 }
                 for &prev in &self.preds[cur] {
-                    if !visited[prev] {
+                    if after_engram_publish[prev] && !visited[prev] {
                         visited[prev] = true;
                         stack.push((prev, pub_node));
                     }
@@ -5524,10 +5553,11 @@ impl PendingEngramPublishCheck {
     }
 }
 
-/// Reject captured graphs that place an Engram request-mailbox publication transitively
-/// behind cross-rank P2P or collective work. Deferring request publication behind
+/// Reject captured graphs that split Engram request-mailbox publication across
+/// cross-rank P2P or collective work. Deferring a later request publication behind
 /// multi-stream cross-rank fan-out can alias hardware work queues under transfer-stream
-/// wait scheduling.
+/// wait scheduling, while pre-decoder validation collectives preceding all Engram
+/// publications remain permitted.
 #[cfg(test)]
 fn validate_graph_engram_publish_ordering(
     graph_name: &str,
@@ -10455,15 +10485,16 @@ extern "C" __global__ void plain_noop(int* out) {
         assert!(err_raw.contains("node 1"), "{err_raw}");
         assert!(err_raw.contains("payload_peer_table"), "{err_raw}");
 
-        // 8. Direct Copy into imported `memory == "peer"` allocation before raw publish -> rejected.
+        // 8. Direct Copy into imported `memory == "peer"` allocation between Engram publishes -> rejected.
         let nodes_imported_copy = vec![
+            make_raw_kernel(0, 0x5000_0000),
             make_copy("local_buf", "imported_peer"),
             make_raw_kernel(0, 0x5000_1000),
         ];
         let err_imported = validate_graph_engram_publish_ordering(
             "prefill512",
             &nodes_imported_copy,
-            &[edge(0, 1)],
+            &[edge(0, 1), edge(1, 2)],
             &kernels,
             &reach,
             &spans,
@@ -10473,15 +10504,16 @@ extern "C" __global__ void plain_noop(int* out) {
         .to_string();
         assert!(err_imported.contains("imported_peer"), "{err_imported}");
 
-        // 9. Numeric kernel argument bytes matching a peer address are ignored.
+        // 9. Numeric kernel argument bytes matching a peer address between publishes are ignored.
         let nodes_numeric_arg = vec![
+            make_raw_kernel(0, 0x5000_0000), // publish layer 1
             make_raw_kernel(1, 0x6000),      // function 1 marks bytes 0..8 numeric
             make_raw_kernel(0, 0x5000_1000), // publish layer 14
         ];
         validate_graph_engram_publish_ordering(
             "prefill512",
             &nodes_numeric_arg,
-            &[edge(0, 1)],
+            &[edge(0, 1), edge(1, 2)],
             &kernels,
             &reach,
             &spans,
@@ -10552,5 +10584,63 @@ extern "C" __global__ void plain_noop(int* out) {
         .unwrap_err()
         .to_string();
         assert!(err_roce_dir.contains("roce_counter_dir"), "{err_roce_dir}");
+
+        // 13. Pre-decoder batch validation collective (`PreparedGeneration.validation`) before
+        // all Engram mailboxes publish together (fused or sequential) is accepted, while an
+        // intervening Layer 0 cross-rank collective between Layer 1 and Layer 14 still fails.
+        let nodes_prologue_validation_fused = vec![
+            make_raw_kernel2(2, 0x4000, 0x8_3008),       // 0: prologue g.validation RoCE AllReduce
+            make_raw_kernel2(2, 0x5000_0000, 0x5000_1000), // 1: fused 2-layer Engram publish
+            make_raw_kernel2(2, 0x4000, 0x8_3008),       // 2: Layer 0 RoCE collective
+        ];
+        validate_graph_engram_publish_ordering(
+            "scored_prefill8192",
+            &nodes_prologue_validation_fused,
+            &[edge(0, 1), edge(1, 2)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap();
+
+        let nodes_prologue_validation_seq = vec![
+            make_raw_kernel2(2, 0x4000, 0x8_3008),      // 0: prologue g.validation RoCE AllReduce
+            make_raw_kernel2(2, 0x5000_0000, 0x8_1000), // 1: publish layer 1
+            make_raw_kernel2(2, 0x5000_1000, 0x8_2000), // 2: publish layer 14 immediately after
+            make_raw_kernel2(2, 0x4000, 0x8_3008),      // 3: Layer 0 RoCE collective
+        ];
+        validate_graph_engram_publish_ordering(
+            "scored_prefill8192",
+            &nodes_prologue_validation_seq,
+            &[edge(0, 1), edge(1, 2), edge(2, 3)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap();
+
+        let nodes_prologue_plus_split = vec![
+            make_raw_kernel2(2, 0x4000, 0x8_3008),      // 0: prologue g.validation RoCE AllReduce
+            make_raw_kernel2(2, 0x5000_0000, 0x8_1000), // 1: publish layer 1
+            make_copy("local_buf", "peer_buf"),         // 2: Layer 0 P2P work between publishes
+            make_raw_kernel2(2, 0x5000_1000, 0x8_2000), // 3: deferred publish layer 14
+        ];
+        let err_prologue_split = validate_graph_engram_publish_ordering(
+            "scored_prefill8192",
+            &nodes_prologue_plus_split,
+            &[edge(0, 1), edge(1, 2), edge(2, 3)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_prologue_split.contains("engram_14_requests"), "{err_prologue_split}");
+        assert!(err_prologue_split.contains("node 3"), "{err_prologue_split}");
+        assert!(err_prologue_split.contains("node 2"), "{err_prologue_split}");
+        assert!(err_prologue_split.contains("peer_buf"), "{err_prologue_split}");
     }
 }
